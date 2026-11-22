@@ -11,6 +11,8 @@ pub mod lod;
 pub mod manifest;
 pub mod paint_graph;
 pub mod raster_layers;
+pub mod raster_pixels;
+pub mod strokes;
 pub mod text;
 
 pub use clip::{ClipPath, ClipPaths, D512_SCALE, FillRule};
@@ -20,6 +22,7 @@ pub use lod::Lod;
 pub use manifest::{Manifest, SceneManifest, SectionDesc};
 pub use paint_graph::{BlendMode, Bounds, Group, MaskSubtype, PaintGraph, PaintNode, SoftMask};
 pub use raster_layers::{Atlas, RasterLayer, RasterLayers, Storage};
+pub use strokes::{StrokeSegment, Strokes};
 pub use text::{GlyphMeta, GlyphSegments, Segment, Text, TextInstances};
 
 use crate::container::HepFile;
@@ -44,6 +47,10 @@ pub struct DecodedScene {
     pub lod: Option<Lod>,
     /// Filled paths, when present.
     pub fills: Option<Fills>,
+    /// Stroked segments, when present.
+    pub strokes: Option<Strokes>,
+    /// Decoded raster pixels, aligned with the raster layer list.
+    pub rasters: Vec<Option<crate::scene::raster_pixels::RasterImage>>,
 }
 
 impl DecodedScene {
@@ -118,6 +125,11 @@ impl DecodedScene {
         let text = Text::load(file, &manifest)?;
         let lod = Lod::load(file, &manifest)?;
         let fills = Fills::load(file, &manifest)?;
+        let strokes = Strokes::load(file, &manifest)?;
+        let rasters = match &raster_layers {
+            Some(layers) => layers.load_pixels(file)?,
+            None => Vec::new(),
+        };
 
         Ok(Self {
             manifest,
@@ -128,6 +140,8 @@ impl DecodedScene {
             text,
             lod,
             fills,
+            strokes,
+            rasters,
         })
     }
 
@@ -254,3 +268,4 @@ mod tests {
         }
     }
 }
+

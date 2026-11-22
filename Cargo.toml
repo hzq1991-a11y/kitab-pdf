@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kitab-hep", "crates/kitab-pdf-scene", "crates/kitab-render-cpu", "crates/kitab-hep-cli"]
+members = ["crates/kitab-hep", "crates/kitab-pdf-scene", "crates/kitab-render-cpu", "crates/kitab-hep-cli", "crates/kitab-viewer"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,7 +10,10 @@ license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
 kitab-hep = { path = "crates/kitab-hep" }
+kitab-render-cpu = { path = "crates/kitab-render-cpu" }
 vello_cpu = "0.3"
+gpui = { path = "../spike/kitab/vendor/gpui-0.2.2" }
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 crc32fast = "1"
 miniz_oxide = "0.8"
 serde = { version = "1", features = ["derive"] }

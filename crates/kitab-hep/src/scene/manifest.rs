@@ -131,6 +131,44 @@ pub struct TextureDesc {
     pub column_byte_lengths: [u32; 4],
 }
 
+/// `manifest.strokeGeometry`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StrokeGeometryDesc {
+    /// Entry holding the chained endpoints.
+    #[serde(default, rename = "endpointsFile")]
+    pub endpoints_file: String,
+    /// Entry holding the bitset, style words and control points.
+    #[serde(default, rename = "metaFile")]
+    pub meta_file: String,
+    /// Segment count.
+    #[serde(default, rename = "segmentCount")]
+    pub segment_count: u32,
+    /// Segments that are quadratics.
+    #[serde(default, rename = "curveCount")]
+    pub curve_count: u32,
+    /// Per-channel quantization minimum of `[startX, startY, endX, endY]`.
+    #[serde(default, rename = "quantizationMin")]
+    pub quantization_min: [f32; 4],
+    /// Per-channel quantization maximum of `[startX, startY, endX, endY]`.
+    #[serde(default, rename = "quantizationMax")]
+    pub quantization_max: [f32; 4],
+    /// Quantization range of the control points.
+    #[serde(default, rename = "ctrlQuantizationMin")]
+    pub ctrl_quantization_min: [f32; 2],
+    /// Quantization range of the control points.
+    #[serde(default, rename = "ctrlQuantizationMax")]
+    pub ctrl_quantization_max: [f32; 2],
+    /// Byte length of each endpoint column.
+    #[serde(default, rename = "endpointColumnByteLengths")]
+    pub endpoint_column_byte_lengths: [u32; 4],
+    /// Sparse clip boxes entry, when any segment is clipped.
+    #[serde(default, rename = "clipBoundsFile")]
+    pub clip_bounds_file: Option<String>,
+    /// Number of segments carrying a clip box.
+    #[serde(default, rename = "clippedSegmentCount")]
+    pub clipped_segment_count: u32,
+}
+
 /// `manifest.textInstances`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TextInstancesDesc {
@@ -189,6 +227,9 @@ pub struct Manifest {
     /// Text outline descriptor.
     #[serde(default, rename = "textGlyphSegments")]
     pub text_glyph_segments: Option<TextSegmentsDesc>,
+    /// Stroke geometry descriptor.
+    #[serde(default, rename = "strokeGeometry")]
+    pub stroke_geometry: Option<StrokeGeometryDesc>,
     /// LOD index references.
     #[serde(default)]
     pub lod: Option<crate::scene::lod::LodManifest>,

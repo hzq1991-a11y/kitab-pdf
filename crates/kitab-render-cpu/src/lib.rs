@@ -12,7 +12,7 @@
 pub mod plan;
 
 use kitab_hep::scene::{DecodedScene, RunKind, Text};
-use vello_cpu::kurbo::{Affine, BezPath};
+use vello_cpu::kurbo::{Affine, BezPath, Stroke};
 use vello_cpu::peniko::Color;
 use vello_cpu::peniko::Fill;
 use vello_cpu::{Pixmap, RenderContext, Resources};
@@ -128,7 +128,6 @@ pub fn plan_page(scene: &DecodedScene, page: u32) -> Result<RenderPlan, RenderEr
     }
     let rect = page_rect(scene, page).ok_or(RenderError::EmptyPage { page })?;
     let mut plan = RenderPlan::new(rect);
-    let range = scene.manifest.scene.page_primitive_range(page);
     // Documents with nothing but text carry no draw runs: the page's text window is the
     // drawing order in that case.
     let Some(runs) = &scene.draw_runs else {
@@ -137,17 +136,13 @@ pub fn plan_page(scene: &DecodedScene, page: u32) -> Result<RenderPlan, RenderEr
         }
         return Ok(plan);
     };
+    // Pages are tiled side by side in one atlas coordinate space, so every run can be
+    // submitted for every page: another page's content falls outside this page's raster
+    // and is clipped away. `pagePrimitiveRanges` cannot partition runs because it counts
+    // primitives in paint order while run `first` values index the per-kind stores (see
+    // `docs/hep-fill-stroke-format.md` trap 10).
     for run in &runs.runs {
-        let first = run.first;
-        let end = first.saturating_add(run.count);
-        if let Some(range) = range {
-            // Runs are emitted per page, so anything outside the page's primitive window
-            // belongs to another page.
-            if end <= range.0 || first >= range.1 {
-                continue;
-            }
-        }
-        plan.push(run.kind, first, run.count, run.clip);
+        plan.push(run.kind, run.first, run.count, run.clip);
     }
     Ok(plan)
 }
@@ -270,8 +265,17 @@ fn render_plan_with(
                 }
             }
             // Strokes and rasters are added once their section decoders land.
-            RunKind::Stroke | RunKind::Raster | RunKind::GradientFill | RunKind::GradientStroke => {
+            RunKind::Stroke => {
+                if let Some(strokes) = &scene.strokes {
+                    draw_strokes(&mut ctx, strokes, item.first, item.count);
+                }
             }
+            RunKind::Raster => {
+                if let Some(layers) = &scene.raster_layers {
+                    draw_rasters(&mut ctx, layers, &scene.rasters, item.first, item.count);
+                }
+            }
+            RunKind::GradientFill | RunKind::GradientStroke => {}
         }
     }
     ctx.flush();
@@ -281,6 +285,102 @@ fn render_plan_with(
 }
 
 /// Draw `count` filled paths starting at `first`.
+/// Premultiply straight RGBA8 pixels in place, which is what `Pixmap` stores.
+fn premultiply(rgba: &mut [u8]) {
+    for pixel in rgba.chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Draw `count` stroked segments starting at `first`.
+fn draw_strokes(ctx: &mut RenderContext, strokes: &kitab_hep::scene::Strokes, first: u32, count: u32) {
+    for segment in strokes.run(first, count) {
+        let mut path = BezPath::new();
+        path.move_to((f64::from(segment.start[0]), f64::from(segment.start[1])));
+        let end = (f64::from(segment.end[0]), f64::from(segment.end[1]));
+        if segment.is_quad {
+            path.quad_to((f64::from(segment.ctrl[0]), f64::from(segment.ctrl[1])), end);
+        } else {
+            path.line_to(end);
+        }
+        // Caps and joins are not stored; the producer bakes dashes, so a round cap is the
+        // closest match to the analytic renderer's segment coverage.
+        let width = f64::from((2.0 * segment.half_width).max(0.05));
+        ctx.set_stroke(Stroke::new(width));
+        let [r, g, b] = segment.color;
+        ctx.set_paint(Color::from_rgba8(
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (segment.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ));
+        ctx.stroke_path(&path);
+    }
+}
+
+/// Draw `count` raster layers starting at `first`.
+fn draw_rasters(
+    ctx: &mut RenderContext,
+    layers: &kitab_hep::scene::raster_layers::RasterLayers,
+    images: &[Option<kitab_hep::scene::raster_pixels::RasterImage>],
+    first: u32,
+    count: u32,
+) {
+    let end = (first + count).min(layers.layers.len() as u32);
+    for index in first..end {
+        let Some(layer) = layers.layers.get(index as usize) else { continue };
+        let Some(image) = images.get(index as usize).and_then(|image| image.as_ref()) else { continue };
+        let (width, height) = (image.width.max(1), image.height.max(1));
+        let mut pixmap = Pixmap::new(width as u16, height as u16);
+        pixmap.data_as_u8_slice_mut().copy_from_slice(&image.rgba);
+        premultiply(pixmap.data_as_u8_slice_mut());
+
+        let mut brush = vello_cpu::peniko::ImageBrush {
+            image: vello_cpu::ImageSource::Pixmap(std::sync::Arc::new(pixmap)),
+            sampler: vello_cpu::peniko::ImageSampler::default()
+                .with_extend(vello_cpu::peniko::Extend::Pad)
+                .with_quality(vello_cpu::peniko::ImageQuality::Medium),
+        };
+        if let Some(alpha) = layer.opacity {
+            brush = brush.with_alpha(alpha as f32);
+        }
+
+        // The layer matrix maps the unit square (image space normalised to 0..1) to page
+        // space, so the paint transform maps image pixels through 1/width, 1/height.
+        let m = layer.matrix;
+        let paint_transform = Affine::new([
+            f64::from(m[0]) / f64::from(width),
+            f64::from(m[1]) / f64::from(width),
+            f64::from(m[2]) / f64::from(height),
+            f64::from(m[3]) / f64::from(height),
+            f64::from(m[4]),
+            f64::from(m[5]),
+        ]);
+        // vello encodes the paint at set_paint time, so the transform must be in place.
+        ctx.set_paint_transform(paint_transform);
+        ctx.set_paint(brush);
+
+        let mut quad = BezPath::new();
+        for (corner, (x, y)) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].iter().enumerate() {
+            let px = f64::from(m[0]) * x + f64::from(m[2]) * y + f64::from(m[4]);
+            let py = f64::from(m[1]) * x + f64::from(m[3]) * y + f64::from(m[5]);
+            if corner == 0 {
+                quad.move_to((px, py));
+            } else {
+                quad.line_to((px, py));
+            }
+        }
+        quad.close_path();
+        ctx.fill_path(&quad);
+        ctx.reset_paint_transform();
+    }
+}
+
+/// Draw `count` filled paths starting at `first`.
+/// Draw count filled paths starting at irst.
 fn draw_fills(ctx: &mut RenderContext, fills: &kitab_hep::scene::Fills, first: u32, count: u32) {
     let end = (first + count).min(fills.paths.len() as u32);
     for index in first..end {

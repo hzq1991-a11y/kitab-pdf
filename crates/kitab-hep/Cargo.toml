@@ -11,3 +11,4 @@ crc32fast.workspace = true
 miniz_oxide.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+image = { version = "0.25", default-features = false, features = ["webp", "png"] }

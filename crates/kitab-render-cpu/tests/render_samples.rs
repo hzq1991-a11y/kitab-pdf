@@ -200,6 +200,26 @@ fn form_page_draws_filled_fields() {
 }
 
 #[test]
+fn scanned_page_draws_its_raster() {
+    let Some(archive) = sample("10-scanned-and-images-parsed-data.hep") else { return };
+    let file = HepFile::parse(&archive).unwrap();
+    let scene = DecodedScene::load(&file).unwrap();
+    assert_eq!(scene.rasters.len(), 4);
+    assert!(scene.rasters[0].is_some(), "scan layer decodes");
+
+    let plan = plan_page(&scene, 0).unwrap();
+    assert!(plan.items.iter().any(|item| item.kind == kitab_hep::scene::RunKind::Raster), "page 0 has a raster run");
+
+    let pixmap = render_page(&scene, 0, &RenderOptions { scale: 1.0, white_background: true }).unwrap();
+    // The scan's paper is light grey, so count clearly dark pixels rather than "not white".
+    let data = pixmap.data_as_u8_slice();
+    let dark = data.chunks_exact(4).filter(|pixel| pixel[0] < 160).count();
+    let ratio = dark as f64 / (data.len() / 4) as f64;
+    assert!(ratio > 0.02, "scan page only {:.2}% dark pixels", ratio * 100.0);
+    assert!(ratio < 0.6, "scan page looks like a solid fill ({:.1}% dark)", ratio * 100.0);
+}
+
+#[test]
 fn rejects_pages_out_of_range() {
     let Some(archive) = sample("01-text-outline-parsed-data.hep") else {
         return;

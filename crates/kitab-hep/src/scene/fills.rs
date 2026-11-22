@@ -228,6 +228,18 @@ pub fn read_q16dc_texture(
     Ok(out)
 }
 
+/// Quantize one value onto a `u16` grid: `round(clamp01((v-min)/range) * 65535)`.
+///
+/// A degenerate axis maps everything to 0, matching the writer.
+pub fn encode_u16_range(value: f32, min: f32, max: f32) -> u16 {
+    let range = max - min;
+    if range.abs() <= 1e-20 {
+        return 0;
+    }
+    let normalized = ((value - min) / range).clamp(0.0, 1.0);
+    (normalized * 65535.0).round() as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
