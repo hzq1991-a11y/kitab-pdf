@@ -197,10 +197,26 @@ impl<'a> Device<'a> for TextDevice {
     }
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _draw_mode: &DrawMode) {
+        let mut previous: Option<kurbo::Rect> = None;
         for glyph in run.glyphs() {
             let matrix = props.transform * glyph.transform();
-            let Some(rect) = glyph_box(glyph, matrix) else { continue };
             let ch = glyph.as_unicode().and_then(first_char).unwrap_or(' ');
+            // A space has no outline, so it has no box either: keep it as a zero-width
+            // character at its origin, otherwise "Chapter 1" copies as "Chapter1".
+            let rect = match glyph_box(glyph, matrix) {
+                Some(rect) => rect,
+                None if ch.is_whitespace() => {
+                    // Spaces carry no box of their own; borrow the vertical extent of the
+                    // glyph before them so line clustering keeps them on that line.
+                    let origin = matrix * kurbo::Point::new(0.0, 0.0);
+                    match previous {
+                        Some(rect) => kurbo::Rect::new(origin.x, rect.y0, origin.x, rect.y1),
+                        None => kurbo::Rect::new(origin.x, origin.y, origin.x, origin.y),
+                    }
+                }
+                None => continue,
+            };
+            previous = Some(rect);
             self.chars.push(GlyphChar {
                 ch,
                 x: rect.x0 as f32,
