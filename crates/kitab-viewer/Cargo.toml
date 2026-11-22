@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 kitab-hep.workspace = true
 kitab-render-cpu.workspace = true
+kitab-pdf-scene.workspace = true
 gpui.workspace = true
 image.workspace = true
 vello_cpu.workspace = true

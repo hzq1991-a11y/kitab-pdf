@@ -64,3 +64,28 @@ cargo run --release --bin hep -- render ..\spike\hep\01-text-outline-parsed-data
   不是 `HEP_CONTAINER.md` 的文字描述；两者冲突时以 JS 为准（见 `pdf/specs/03-hep-scene.md` §9.2、决策 D9）。
 - 文本段的逐字段说明在 `docs/hep-text-lod-format.md`（从 JS 逐行提取）。
 - 本项目 AGPL-3.0-or-later（fork kitab 的壳），后续接 `kitab-mupdf` 做写路径与回退。
+
+## P2 里程碑：原生 PDF（2026-11-22）
+
+`crates/kitab-pdf-scene` 用 hayro 0.9 的 `Device` 把 PDF 页编译成中性的 `PageScene`
+（fill / stroke / glyph outline / image / clip / group），`kitab-render-cpu::native` 直接
+栅格化 —— **不再需要 HEPR CLI 预转 `.hep`**。
+
+| 命令 | 作用 |
+|---|---|
+| `hep render-pdf <pdf> --page N --scale S --out p.png` | 原生 PDF 出图（另有 `--items` 打印图元） |
+| `hep compare-pdf <pdf> --page N --scale S` | 与 `hayro::render` 逐像素比对（mean / over8 / over32） |
+| `kitab-viewer <pdf 或 hep>` | 两种源共用同一个窗口路径 |
+
+实测（scale 1，对比 hayro 自己的光栅器）：
+
+| 夹具 | 图元 | mean_abs | over32 |
+|---|---|---|---|
+| 11-form-two-pages p1 | 31 | 0.037 | 0.03% |
+| 07-unicode-rtl p0 | 198 | 0.845 | 0.93% |
+| 01-text-outline p0 | 1,825 | 2.028 | 1.80% |
+| 10-scanned-and-images p0 | 3 | 2.355 | 1.85% |
+| 02-mixed-page-sizes p0（纯矢量） | 39 | 0.050 | 0.04% |
+
+差异集中在文字与图像的抗锯齿边缘（我们填未 hint 的轮廓，hayro 会 hint）。`crates/kitab-render-cpu/tests/native_parity.rs`
+把这组数字固化成回归门禁。

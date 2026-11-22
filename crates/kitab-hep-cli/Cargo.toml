@@ -1,6 +1,6 @@
 [package]
 name = "kitab-hep-cli"
-description = "Command line inspector for HEP archives"
+description = "Command line inspector and renderer for HEP archives and PDFs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,5 +11,7 @@ name = "hep"
 path = "src/main.rs"
 
 [dependencies]
-kitab-render-cpu = { path = "../kitab-render-cpu" }
+kitab-render-cpu.workspace = true
+kitab-pdf-scene.workspace = true
 kitab-hep.workspace = true
+hayro.workspace = true

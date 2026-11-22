@@ -1,12 +1,178 @@
-//! PDF -> scene compiler (placeholder for P2).
+//! A neutral drawing scene compiled from a PDF page, and the hayro `Device` that builds it.
 //!
-//! This crate will implement `hayro_interpret::Device` and turn the command stream into
-//! a `kitab_core`-shaped scene, following `pdf/specs/06-device-scene.md`. It is empty on
-//! purpose right now: P1 draws HEP archives only, and the shared scene model lands with
-//! `pdf/specs/09-scene-model.md`.
+//! The point of this crate is to drop the "pre-convert with the HEPR CLI" requirement: open a
+//! PDF with [`hayro_syntax`], hand the page to [`SceneDevice`] through
+//! `hayro_interpret`, and hand the resulting [`PageScene`] to a renderer. Nothing here
+//! depends on the `.hep` container.
+//!
+//! Coordinates are **page pixels at scale 1, y down, origin at the top-left of the crop
+//! box**: the interpreter is given `page.initial_transform(true)`, so device callbacks
+//! already carry that mapping. A renderer only has to apply a uniform scale.
 
-#![forbid(unsafe_code)]
-#![deny(missing_docs)]
+use kurbo::{Affine, BezPath};
 
-/// Marker for the crate's eventual entry point; removed once the compiler lands.
-pub const PENDING_P2: &str = "kitab-pdf-scene is filled in during P2 (spec 06)";
+pub mod device;
+
+pub use hayro::hayro_syntax;
+
+pub use device::SceneDevice;
+
+/// Straight sRGB colour with alpha in `0..=1`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color {
+    /// Red, green, blue and alpha components.
+    pub rgba: [f32; 4],
+}
+
+impl Color {
+    /// Black, the PDF default.
+    pub const BLACK: Self = Self {
+        rgba: [0.0, 0.0, 0.0, 1.0],
+    };
+
+    /// Build a colour from 8-bit components.
+    pub fn from_rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self {
+            rgba: [
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                f32::from(a) / 255.0,
+            ],
+        }
+    }
+}
+
+/// How a path or glyph is painted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Paint {
+    /// A solid colour.
+    Solid(Color),
+    /// A raster image: straight RGBA8 rows plus the matrix that maps its **unit square**
+    /// onto the page.
+    Image {
+        /// Pixel width.
+        width: u32,
+        /// Pixel height.
+        height: u32,
+        /// Straight, non-premultiplied RGBA8 rows.
+        rgba: Vec<u8>,
+        /// Matrix mapping `(0,0)..(1,1)` onto the page.
+        matrix: [f32; 6],
+    },
+}
+
+/// Which rule decides whether a point is inside a filled path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillRule {
+    /// Non-zero winding.
+    NonZero,
+    /// Even-odd.
+    EvenOdd,
+}
+
+/// One drawing operation, in paint order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    /// Fill a path.
+    Fill {
+        /// Path in page space.
+        path: BezPath,
+        /// Fill paint.
+        paint: Paint,
+        /// Winding rule.
+        rule: FillRule,
+    },
+    /// Stroke a path.
+    Stroke {
+        /// Path in page space.
+        path: BezPath,
+        /// Stroke paint.
+        paint: Paint,
+        /// Stroke width in page units.
+        width: f64,
+    },
+    /// Fill a glyph outline; `transform` maps the outline's font units onto the page.
+    Glyph {
+        /// Outline in font units (1000 per em).
+        outline: BezPath,
+        /// Font-unit to page-space matrix.
+        transform: Affine,
+        /// Fill paint.
+        paint: Paint,
+    },
+    /// Draw a raster image.
+    Image {
+        /// Pixel width.
+        width: u32,
+        /// Pixel height.
+        height: u32,
+        /// Straight RGBA8 rows.
+        rgba: Vec<u8>,
+        /// Matrix mapping the unit square onto the page.
+        matrix: [f32; 6],
+    },
+    /// Intersect the clip with `path`.
+    PushClip(BezPath),
+    /// Undo the most recent [`Item::PushClip`].
+    PopClip,
+    /// Begin a transparency group (only the constant alpha is honoured for now).
+    PushGroup {
+        /// Group opacity in `0..=1`.
+        alpha: f32,
+    },
+    /// End the most recent [`Item::PushGroup`].
+    PopGroup,
+}
+
+/// Everything needed to rasterize one page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageScene {
+    /// Page width in pixels at scale 1.
+    pub width: f32,
+    /// Page height in pixels at scale 1.
+    pub height: f32,
+    /// Drawing operations in paint order.
+    pub items: Vec<Item>,
+}
+
+impl PageScene {
+    /// Compile one page of `pdf` into a scene.
+    ///
+    /// `page_index` is zero-based. The interpreter is fed `page.initial_transform(true)` so
+    /// every callback arrives in page pixels with y pointing down.
+    pub fn compile(pdf: &hayro_syntax::Pdf, page_index: usize) -> Result<Self, SceneError> {
+        device::compile_page(pdf, page_index).map(|(scene, _skipped)| scene)
+    }
+
+    /// Compile every page.
+    pub fn compile_all(pdf: &hayro_syntax::Pdf) -> Result<Vec<Self>, SceneError> {
+        (0..pdf.pages().len())
+            .map(|index| Self::compile(pdf, index))
+            .collect()
+    }
+}
+
+/// Failures while compiling a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SceneError {
+    /// The requested page does not exist.
+    PageOutOfRange {
+        /// Requested index.
+        page: usize,
+        /// Number of pages in the document.
+        count: usize,
+    },
+}
+
+impl std::fmt::Display for SceneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PageOutOfRange { page, count } => {
+                write!(f, "page {page} is out of range ({count} pages)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SceneError {}

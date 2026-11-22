@@ -1,11 +1,13 @@
-//! Minimal GPUI viewer for HEP documents: the first-frame milestone of P1.
+//! Minimal GPUI viewer: one document, one page at a time, rasterized on the CPU.
 //!
-//! It opens one `.hep` file, rasterizes a page with `kitab-render-cpu` and hands the
-//! pixels to GPUI as a `RenderImage`. That is the whole S1 bridge: no GPU plumbing, no
-//! patches, no MuPDF — the same path the real reader will use once `kitab-ui` adopts it.
+//! Two sources are supported and they share everything after the render call:
+//!
+//! * `.hep` — a pre-baked archive decoded by `kitab-hep`;
+//! * `.pdf` — compiled on the fly through `hayro` (`kitab-pdf-scene`), which is the P2 path
+//!   that removes the HEPR CLI from the loop.
 //!
 //! ```text
-//! kitab-viewer <file.hep> [--page N] [--scale S]
+//! kitab-viewer <file.hep|file.pdf> [--page N] [--scale S]
 //! ```
 
 use gpui::{
@@ -14,8 +16,10 @@ use gpui::{
 };
 use kitab_hep::container::HepFile;
 use kitab_hep::scene::DecodedScene;
+use kitab_pdf_scene::hayro_syntax::Pdf;
+use kitab_render_cpu::native::{SceneOptions, render_scene};
 use kitab_render_cpu::{RenderOptions, render_page};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn main() {
@@ -42,10 +46,9 @@ fn main() {
         }
     }
     let Some(path) = path else {
-        eprintln!("usage: kitab-viewer <file.hep> [--page N] [--scale S]");
+        eprintln!("usage: kitab-viewer <file.hep|file.pdf> [--page N] [--scale S]");
         std::process::exit(2);
     };
-    // Decode before the window opens: the first frame is then a plain bitmap upload.
     let viewer = Viewer::load(&path, page, scale).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
@@ -72,30 +75,55 @@ fn main() {
     });
 }
 
-/// What the window shows: one rasterized page plus the navigation state.
+/// Where the pixels come from.
+enum Source {
+    /// A pre-baked HEP archive.
+    Hep(DecodedScene),
+    /// A PDF compiled through hayro.
+    Pdf(Pdf),
+}
+
+/// The window contents: one rasterized page plus navigation state.
 struct Viewer {
-    scene: DecodedScene,
+    source: Source,
     page: u32,
     scale: f64,
     image: Arc<gpui::RenderImage>,
 }
 
 impl Viewer {
-    /// Load the document and rasterize the requested page.
-    fn load(path: &PathBuf, page: u32, scale: f64) -> Result<Self, String> {
-        // The archive outlives the scene only while we decode it, and `DecodedScene` owns
-        // everything it keeps, so a leaked buffer keeps lifetimes trivial for the process.
+    /// Load a document and rasterize the requested page before the window opens.
+    fn load(path: &Path, page: u32, scale: f64) -> Result<Self, String> {
+        // Both backends keep the file bytes alive for the lifetime of the document, and the
+        // process is a viewer, so leaking one buffer is the simplest correct choice.
         let bytes: &'static [u8] = Box::leak(
             std::fs::read(path)
                 .map_err(|error| format!("{}: {error}", path.display()))?
                 .into_boxed_slice(),
         );
-        let file = HepFile::parse(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
-        let scene =
-            DecodedScene::load(&file).map_err(|error| format!("{}: {error}", path.display()))?;
-        let image = rasterize(&scene, page, scale)?;
+        let source = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("hep") => {
+                let file = HepFile::parse(bytes)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                Source::Hep(
+                    DecodedScene::load(&file)
+                        .map_err(|error| format!("{}: {error}", path.display()))?,
+                )
+            }
+            Some("pdf") => Source::Pdf(
+                Pdf::new(bytes.to_vec())
+                    .map_err(|error| format!("{}: {error:?}", path.display()))?,
+            ),
+            other => {
+                return Err(format!(
+                    "{}: unsupported extension {other:?} (want .hep or .pdf)",
+                    path.display()
+                ));
+            }
+        };
+        let image = rasterize(&source, page, scale)?;
         Ok(Self {
-            scene,
+            source,
             page,
             scale,
             image,
@@ -106,33 +134,49 @@ impl Viewer {
         viewer
     }
 
+    fn page_count(&self) -> u32 {
+        match &self.source {
+            Source::Hep(scene) => scene.manifest.scene.page_count,
+            Source::Pdf(pdf) => pdf.pages().len() as u32,
+        }
+    }
+
     fn show(&mut self, page: u32) {
-        if let Ok(image) = rasterize(&self.scene, page, self.scale) {
+        if let Ok(image) = rasterize(&self.source, page, self.scale) {
             self.page = page;
             self.image = image;
         }
     }
 }
 
-/// Rasterize one page and convert it into a GPUI image.
-fn rasterize(
-    scene: &DecodedScene,
-    page: u32,
-    scale: f64,
-) -> Result<Arc<gpui::RenderImage>, String> {
-    let pixmap = render_page(
-        scene,
-        page,
-        &RenderOptions {
-            scale,
-            white_background: true,
-        },
-    )
-    .map_err(|error| error.to_string())?;
+/// Rasterize one page from either backend.
+fn rasterize(source: &Source, page: u32, scale: f64) -> Result<Arc<gpui::RenderImage>, String> {
+    let pixmap = match source {
+        Source::Hep(scene) => render_page(
+            scene,
+            page,
+            &RenderOptions {
+                scale,
+                white_background: true,
+            },
+        ),
+        Source::Pdf(pdf) => {
+            let (scene, _skipped) = kitab_pdf_scene::device::compile_page(pdf, page as usize)
+                .map_err(|error| error.to_string())?;
+            Ok(render_scene(
+                &scene,
+                &SceneOptions {
+                    scale,
+                    white_background: true,
+                },
+            ))
+        }
+    }
+    .map_err(|error: kitab_render_cpu::RenderError| error.to_string())?;
     Ok(pixmap_to_render_image(pixmap))
 }
 
-/// Convert a vello_cpu pixmap (premultiplied RGBA8) into a GPUI `RenderImage` (RGBA8).
+/// Convert a vello_cpu pixmap (premultiplied RGBA8) into a GPUI `RenderImage` (BGRA8).
 fn pixmap_to_render_image(pixmap: vello_cpu::Pixmap) -> Arc<gpui::RenderImage> {
     let (width, height) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
     let mut bytes = pixmap.data_as_u8_slice().to_vec();
@@ -154,6 +198,7 @@ fn pixmap_to_render_image(pixmap: vello_cpu::Pixmap) -> Arc<gpui::RenderImage> {
 
 impl Render for Viewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page_count = self.page_count();
         div()
             .size_full()
             .bg(gpui::white())
@@ -162,8 +207,7 @@ impl Render for Viewer {
             .justify_center()
             .child(img(gpui::ImageSource::Render(self.image.clone())).max_w_full())
             .on_key_down(cx.listener(
-                |this: &mut Viewer, event: &gpui::KeyDownEvent, _window, cx| {
-                    let page_count = this.scene.manifest.scene.page_count;
+                move |this: &mut Viewer, event: &gpui::KeyDownEvent, _window, cx| {
                     match event.keystroke.key.as_str() {
                         "pagedown" | "right" | "space" if this.page + 1 < page_count => {
                             this.show(this.page + 1);

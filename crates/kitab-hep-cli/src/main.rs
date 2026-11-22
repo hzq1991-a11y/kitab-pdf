@@ -22,8 +22,22 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    if command == "render" {
-        return match render(files) {
+    if command == "compare-pdf" {
+        return match compare_pdf(files) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if command == "render" || command == "render-pdf" {
+        let result = if command == "render" {
+            render(files)
+        } else {
+            render_pdf(files)
+        };
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
@@ -321,5 +335,207 @@ fn render(args: &[String]) -> Result<(), String> {
             "{input}: {width}x{height} page={page} scale={scale} in {elapsed:?} rect={rect:?}"
         ),
     }
+    Ok(())
+}
+
+fn render_pdf(args: &[String]) -> Result<(), String> {
+    let mut input = None;
+    let mut page = 0usize;
+    let mut scale = 1.0f64;
+    let mut output = None;
+    let mut items_debug = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--items" => {
+                items_debug = true;
+                index += 1;
+            }
+            "--page" => {
+                page = args
+                    .get(index + 1)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("--page needs a number")?;
+                index += 2;
+            }
+            "--scale" => {
+                scale = args
+                    .get(index + 1)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("--scale needs a number")?;
+                index += 2;
+            }
+            "--out" => {
+                output = Some(args.get(index + 1).ok_or("--out needs a path")?.clone());
+                index += 2;
+            }
+            value if !value.starts_with("--") => {
+                input = Some(value.to_string());
+                index += 1;
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let input = input.ok_or("render-pdf needs a PDF path")?;
+    let bytes = std::fs::read(&input).map_err(|error| format!("{input}: {error}"))?;
+    let pdf = kitab_pdf_scene::hayro_syntax::Pdf::new(bytes)
+        .map_err(|error| format!("{input}: {error:?}"))?;
+    let started = std::time::Instant::now();
+    let (scene, skipped) = kitab_pdf_scene::device::compile_page(&pdf, page)
+        .map_err(|error| format!("{input}: {error}"))?;
+    let compiled = started.elapsed();
+    if items_debug {
+        for (index, item) in scene.items.iter().enumerate().take(40) {
+            match item {
+                kitab_pdf_scene::Item::Image {
+                    width,
+                    height,
+                    rgba,
+                    matrix,
+                } => {
+                    let dark = rgba.chunks_exact(4).filter(|pixel| pixel[0] < 128).count();
+                    let alpha_zero = rgba.chunks_exact(4).filter(|pixel| pixel[3] == 0).count();
+                    println!(
+                        "  [{index}] image {width}x{height} {} bytes dark={dark} alpha0={alpha_zero} matrix={matrix:?}",
+                        rgba.len()
+                    );
+                }
+                other => println!("  [{index}] {other:?}"),
+            }
+        }
+        println!(
+            "  ... {} items total, {} skipped",
+            scene.items.len(),
+            skipped
+        );
+    }
+    let render_started = std::time::Instant::now();
+    let pixmap = kitab_render_cpu::native::render_scene(
+        &scene,
+        &kitab_render_cpu::native::SceneOptions {
+            scale,
+            white_background: true,
+        },
+    );
+    let rendered = render_started.elapsed();
+    let (width, height) = (pixmap.width(), pixmap.height());
+    match output {
+        Some(path) => {
+            let png = kitab_render_cpu::to_png(pixmap).map_err(|error| format!("png: {error}"))?;
+            std::fs::write(&path, &png).map_err(|error| format!("{path}: {error}"))?;
+            println!(
+                "{path}: {width}x{height} page={page} scale={scale} items={} skipped={skipped} compile={compiled:?} render={rendered:?} ({} bytes)",
+                scene.items.len(),
+                png.len()
+            );
+        }
+        None => println!(
+            "{input}: {width}x{height} page={page} items={} skipped={skipped} compile={compiled:?} render={rendered:?}",
+            scene.items.len()
+        ),
+    }
+    Ok(())
+}
+/// Render a page twice — through `hayro`'s own rasterizer and through the scene compiler —
+/// and report how far apart the two agree.
+fn compare_pdf(args: &[String]) -> Result<(), String> {
+    let mut input = None;
+    let mut page = 0usize;
+    let mut scale = 1.0f64;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--page" => {
+                page = args
+                    .get(index + 1)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("--page needs a number")?;
+                index += 2;
+            }
+            "--scale" => {
+                scale = args
+                    .get(index + 1)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("--scale needs a number")?;
+                index += 2;
+            }
+            value if !value.starts_with("--") => {
+                input = Some(value.to_string());
+                index += 1;
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let input = input.ok_or("compare-pdf needs a PDF path")?;
+    let bytes = std::fs::read(&input).map_err(|error| format!("{input}: {error}"))?;
+    let pdf = kitab_pdf_scene::hayro_syntax::Pdf::new(bytes)
+        .map_err(|error| format!("{input}: {error:?}"))?;
+
+    // Reference: hayro's own CPU rasterizer.
+    let cache = hayro::RenderCache::new();
+    let settings = hayro::RenderSettings::default();
+    let pixmap_settings = hayro::PixmapSettings {
+        x_scale: scale as f32,
+        y_scale: scale as f32,
+        bg_color: hayro::vello_cpu::peniko::Color::WHITE,
+    };
+    let page_ref = pdf
+        .pages()
+        .get(page)
+        .ok_or_else(|| format!("{input}: page {page} is out of range"))?;
+    let reference = hayro::render(
+        page_ref,
+        &cache,
+        &hayro::hayro_interpret::InterpreterSettings::default(),
+        &settings,
+        &pixmap_settings,
+    );
+
+    let (scene, skipped) = kitab_pdf_scene::device::compile_page(&pdf, page)
+        .map_err(|error| format!("{input}: {error}"))?;
+    let ours = kitab_render_cpu::native::render_scene(
+        &scene,
+        &kitab_render_cpu::native::SceneOptions {
+            scale,
+            white_background: true,
+        },
+    );
+
+    let (width, height) = (
+        reference.width().min(ours.width()),
+        reference.height().min(ours.height()),
+    );
+    let reference_data = reference.data_as_u8_slice();
+    let our_data = ours.data_as_u8_slice();
+    let reference_stride = usize::from(reference.width()) * 4;
+    let our_stride = usize::from(ours.width()) * 4;
+    let (mut sum, mut over_8, mut over_32, mut total) = (0u64, 0u64, 0u64, 0u64);
+    for row in 0..usize::from(height) {
+        for column in 0..usize::from(width) {
+            let a = row * reference_stride + column * 4;
+            let b = row * our_stride + column * 4;
+            let mut pixel_max = 0i32;
+            for channel in 0..3 {
+                let difference =
+                    i32::from(reference_data[a + channel]) - i32::from(our_data[b + channel]);
+                pixel_max = pixel_max.max(difference.abs());
+                sum += difference.unsigned_abs() as u64;
+            }
+            if pixel_max > 8 {
+                over_8 += 1;
+            }
+            if pixel_max > 32 {
+                over_32 += 1;
+            }
+            total += 1;
+        }
+    }
+    let mean = sum as f64 / (total.max(1) * 3) as f64;
+    let pct_8 = 100.0 * over_8 as f64 / total.max(1) as f64;
+    let pct_32 = 100.0 * over_32 as f64 / total.max(1) as f64;
+    println!(
+        "{input} page={page} scale={scale} {width}x{height} items={} skipped={skipped} mean_abs={mean:.3} over8={pct_8:.2}% over32={pct_32:.2}%",
+        scene.items.len()
+    );
     Ok(())
 }

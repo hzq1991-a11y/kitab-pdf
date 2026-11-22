@@ -8,5 +8,9 @@ license.workspace = true
 
 [dependencies]
 kitab-hep.workspace = true
+kitab-pdf-scene.workspace = true
 vello_cpu = { workspace = true, features = ["png"] }
 rayon = "1"
+
+[dev-dependencies]
+hayro.workspace = true

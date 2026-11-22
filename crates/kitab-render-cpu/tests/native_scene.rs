@@ -1,0 +1,93 @@
+//! Native-scene rendering tests: synthetic items isolate the renderer from the PDF compiler.
+
+use kitab_pdf_scene::{Color, FillRule, Item, PageScene, Paint};
+use kitab_render_cpu::native::{SceneOptions, render_scene};
+use vello_cpu::kurbo::BezPath;
+
+fn inked(pixmap: &vello_cpu::Pixmap) -> usize {
+    pixmap
+        .data_as_u8_slice()
+        .chunks_exact(4)
+        .filter(|pixel| pixel[0] < 200)
+        .count()
+}
+
+#[test]
+fn fills_a_rect() {
+    let mut path = BezPath::new();
+    path.move_to((10.0, 10.0));
+    path.line_to((90.0, 10.0));
+    path.line_to((90.0, 90.0));
+    path.line_to((10.0, 90.0));
+    path.close_path();
+    let scene = PageScene {
+        width: 100.0,
+        height: 100.0,
+        items: vec![Item::Fill {
+            path,
+            paint: Paint::Solid(Color::BLACK),
+            rule: FillRule::NonZero,
+        }],
+    };
+    let pixmap = render_scene(
+        &scene,
+        &SceneOptions {
+            scale: 1.0,
+            white_background: true,
+        },
+    );
+    let count = inked(&pixmap);
+    assert!(
+        count > 5000 && count < 7000,
+        "filled {count} pixels, expected about 6400"
+    );
+}
+
+#[test]
+fn draws_a_checkerboard_image() {
+    // 2x2 checkerboard stretched over 40x40 page pixels: both colours must survive.
+    let mut rgba = Vec::with_capacity(2 * 2 * 4);
+    for (index, value) in [0u8, 255, 255, 0].into_iter().enumerate() {
+        rgba.extend_from_slice(&[value, value, value, 255]);
+        let _ = index;
+    }
+    let mut quad_items = vec![Item::Image {
+        width: 2,
+        height: 2,
+        rgba,
+        // Pixels map through this matrix: a 2x2 image becomes a 40x40 box at (20, 20).
+        matrix: [20.0, 0.0, 0.0, 20.0, 20.0, 20.0],
+    }];
+    // Clip to the page so nothing spills.
+    quad_items.insert(
+        0,
+        Item::PushClip({
+            let mut clip = BezPath::new();
+            clip.move_to((0.0, 0.0));
+            clip.line_to((100.0, 0.0));
+            clip.line_to((100.0, 100.0));
+            clip.line_to((0.0, 100.0));
+            clip.close_path();
+            clip
+        }),
+    );
+    let scene = PageScene {
+        width: 100.0,
+        height: 100.0,
+        items: quad_items,
+    };
+    let pixmap = render_scene(
+        &scene,
+        &SceneOptions {
+            scale: 1.0,
+            white_background: true,
+        },
+    );
+    let data = pixmap.data_as_u8_slice();
+    let at = |x: usize, y: usize| data[(y * 100 + x) * 4];
+    // Image spans (20,20)..(60,60): top-left cell black, top-right cell white.
+    assert_eq!(at(25, 25), 0, "top-left cell should be black");
+    assert_eq!(at(55, 25), 255, "top-right cell should be white");
+    assert_eq!(at(25, 55), 255, "bottom-left cell should be white");
+    assert_eq!(at(55, 55), 0, "bottom-right cell should be black");
+}

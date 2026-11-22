@@ -9,6 +9,8 @@
 //! in the HEPR page space (y up, pages tiled into an atlas). The device transform
 //! translates the page corner to the origin and flips y.
 
+pub mod native;
+
 pub mod plan;
 
 use kitab_hep::scene::{DecodedScene, RunKind, Text};
