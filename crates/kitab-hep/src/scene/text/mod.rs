@@ -251,7 +251,9 @@ fn load_colors(
         });
     }
     Ok(bytes[..expected]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| [c[0], c[1], c[2], c[3]])
         .collect())
 }
@@ -270,7 +272,9 @@ fn load_glyph_meta(file: &HepFile<'_>, manifest: &Manifest) -> Result<Vec<GlyphM
         }
         Ok(Some(
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect(),
         ))
@@ -345,7 +349,7 @@ mod tests {
         let first = 1.0f32.to_bits();
         let second = 2.0f32.to_bits();
         let deltas = [first, second ^ first];
-        let mut bytes = vec![0u8; 8];
+        let mut bytes = [0u8; 8];
         for (i, word) in deltas.iter().enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
         }

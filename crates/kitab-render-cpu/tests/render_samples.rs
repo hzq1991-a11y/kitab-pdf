@@ -24,7 +24,7 @@ fn sample(name: &str) -> Option<Vec<u8>> {
 fn inked_pixels(pixmap: &vello_cpu::Pixmap) -> (usize, usize) {
     let data = pixmap.data_as_u8_slice();
     let mut inked = 0usize;
-    for pixel in data.chunks_exact(4) {
+    for pixel in data.as_chunks::<4>().0 {
         // Premultiplied RGBA; anything darker than 250 in a channel counts as ink.
         if pixel[0] < 250 || pixel[1] < 250 || pixel[2] < 250 {
             inked += 1;

@@ -124,7 +124,9 @@ fn load_matrix(
     let bytes = file.read(&texture.file)?;
     let values = decode_xor_delta_byte_shuffled_f32(&bytes, count * 4)?;
     Ok(values
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| [c[0], c[1], c[2], c[3]])
         .collect())
 }
@@ -151,12 +153,16 @@ fn load_glyph_indices(
     }
     Ok(if width == 2 {
         bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u32::from(u16::from_le_bytes([c[0], c[1]])))
             .collect()
     } else {
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     })
@@ -194,7 +200,7 @@ fn load_origins(
             let scale = matrix[index - 1][0];
             let previous_glyph = glyph[index - 1];
             let predicted = model.predict(scale, previous_glyph);
-            let step = (advance_reader.zigzag()? as i64 + i64::from(predicted)) as i32;
+            let step = (advance_reader.zigzag()? + i64::from(predicted)) as i32;
             e += i64::from(step);
             model.observe(scale, previous_glyph, step);
         } else {
@@ -288,7 +294,7 @@ mod tests {
             let (mut e, mut f) = (0i64, 0i64);
             let mut origins = Vec::new();
             let (mut fr, mut ar, mut jr) = (0usize, 0usize, 0usize);
-            let mut read = |buf: &[u8], cursor: &mut usize| -> i64 {
+            let read = |buf: &[u8], cursor: &mut usize| -> i64 {
                 let (value, used) = crate::codec::read_varint(buf, *cursor).unwrap();
                 *cursor += used;
                 ((value >> 1) as i64) ^ -((value & 1) as i64)

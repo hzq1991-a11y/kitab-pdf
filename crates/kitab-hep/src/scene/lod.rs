@@ -215,10 +215,10 @@ fn validate_vector(index: &LodVectorIndex, declared_version: u32) -> Result<(), 
     if !(1..=5).contains(&version) {
         return Err(invalid(section, format!("version {version} outside 1..=5")));
     }
-    if let Some(file) = &index.file {
-        if file != "lod-vector/index.json" {
-            return Err(invalid(section, format!("file is {file:?}")));
-        }
+    if let Some(file) = &index.file
+        && file != "lod-vector/index.json"
+    {
+        return Err(invalid(section, format!("file is {file:?}")));
     }
     if version >= 3 && index.tile_indexes.as_deref() != Some("rebuild") {
         return Err(invalid(
@@ -232,10 +232,10 @@ fn validate_vector(index: &LodVectorIndex, declared_version: u32) -> Result<(), 
     if version < 5 && index.point_recipes.is_some() {
         return Err(invalid(section, "pointRecipes before version 5"));
     }
-    if let Some(literals) = &index.literals {
-        if literals.segment_count > 0x3fff_ffff {
-            return Err(invalid(section, "segmentCount exceeds 0x3fffffff"));
-        }
+    if let Some(literals) = &index.literals
+        && literals.segment_count > 0x3fff_ffff
+    {
+        return Err(invalid(section, "segmentCount exceeds 0x3fffffff"));
     }
     Ok(())
 }
