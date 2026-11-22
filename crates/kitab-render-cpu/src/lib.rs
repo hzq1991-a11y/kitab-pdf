@@ -296,13 +296,21 @@ fn premultiply(rgba: &mut [u8]) {
 }
 
 /// Draw `count` stroked segments starting at `first`.
-fn draw_strokes(ctx: &mut RenderContext, strokes: &kitab_hep::scene::Strokes, first: u32, count: u32) {
+fn draw_strokes(
+    ctx: &mut RenderContext,
+    strokes: &kitab_hep::scene::Strokes,
+    first: u32,
+    count: u32,
+) {
     for segment in strokes.run(first, count) {
         let mut path = BezPath::new();
         path.move_to((f64::from(segment.start[0]), f64::from(segment.start[1])));
         let end = (f64::from(segment.end[0]), f64::from(segment.end[1]));
         if segment.is_quad {
-            path.quad_to((f64::from(segment.ctrl[0]), f64::from(segment.ctrl[1])), end);
+            path.quad_to(
+                (f64::from(segment.ctrl[0]), f64::from(segment.ctrl[1])),
+                end,
+            );
         } else {
             path.line_to(end);
         }
@@ -331,8 +339,12 @@ fn draw_rasters(
 ) {
     let end = (first + count).min(layers.layers.len() as u32);
     for index in first..end {
-        let Some(layer) = layers.layers.get(index as usize) else { continue };
-        let Some(image) = images.get(index as usize).and_then(|image| image.as_ref()) else { continue };
+        let Some(layer) = layers.layers.get(index as usize) else {
+            continue;
+        };
+        let Some(image) = images.get(index as usize).and_then(|image| image.as_ref()) else {
+            continue;
+        };
         let (width, height) = (image.width.max(1), image.height.max(1));
         let mut pixmap = Pixmap::new(width as u16, height as u16);
         pixmap.data_as_u8_slice_mut().copy_from_slice(&image.rgba);
@@ -364,7 +376,10 @@ fn draw_rasters(
         ctx.set_paint(brush);
 
         let mut quad = BezPath::new();
-        for (corner, (x, y)) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].iter().enumerate() {
+        for (corner, (x, y)) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .iter()
+            .enumerate()
+        {
             let px = f64::from(m[0]) * x + f64::from(m[2]) * y + f64::from(m[4]);
             let py = f64::from(m[1]) * x + f64::from(m[3]) * y + f64::from(m[5]);
             if corner == 0 {

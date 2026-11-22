@@ -7,6 +7,7 @@
 crates/kitab-hep        HEP 容器 v1–v4、codec 0–3、场景段（clip / draw-runs / raster / paint-graph / text / lod 索引）
 crates/kitab-render-cpu 场景 → 位图（vello_cpu 0.3），按页出 RenderPlan
 crates/kitab-hep-cli    `hep` 命令行：info / names / verify / scene / render
+crates/kitab-viewer     GPUI 单页查看器：HEP -> 位图 -> RenderImage（首帧里程碑）
 crates/kitab-pdf-scene  PDF → 场景（P2 占位，接 hayro `Device`）
 ```
 
@@ -27,12 +28,15 @@ crates/kitab-pdf-scene  PDF → 场景（P2 占位，接 hayro `Device`）
 | `lod-vector` / `lod-text` 索引 | 解析 + 校验（载荷不解码，见 §LOD） | 02 样本 v4 向量索引、01 样本文本索引 |
 | 渲染：文本页 | 完成 | `hep render` 出 1191×1684 PNG，与 hayro 参考渲染同版式；release 下 A4@2x 全页 5.0 ms、512 px 分块并行 7.0 ms（debug 306 ms，勿用 debug 判断容量） |
 | `textures/fill-*`（路径元数据 + q16dc 段） | 完成 | 03-forms 样本：10 条路径 / 64 段，字段颜色与透明度正确 |
-| 渲染：填充 | 完成 | `hep render` 出表单页（字段底色、勾选、单选点）；A4@2x 2.7 ms |`n| `textures/stroke-*` + `geometry/stroke-*`（端点列 + bitset/style/ctrl 预测） | 完成 | 03-forms：字段边框、勾选框、单选圆全部出现 |`n| 渲染：光栅图（WebP/PNG/1-bit） | 完成 | 10-scanned：1240×1754 扫描页 + 300×200 掩膜层，与 hayro 参考同图 |`n| GPUI 首帧 | 进行中：`kitab-viewer`（RenderImage 直传） | — |
+| 渲染：填充 | 完成 | `hep render` 出表单页（字段底色、勾选、单选点）；A4@2x 2.7 ms |
+| `textures/stroke-*` + `geometry/stroke-*`（端点列 + bitset/style/ctrl 预测） | 完成 | 03-forms：字段边框、勾选框、单选圆全部出现 |
+| 渲染：光栅图（WebP/PNG/1-bit） | 完成 | 10-scanned：1240×1754 扫描页 + 300×200 掩膜层，与 hayro 参考同图 |
+| GPUI 首帧 | 完成：`crates/kitab-viewer`（HEP → vello_cpu → `RenderImage` → 窗口） | `pdf/spike/results/gpui-first-frame-bgra.png`、`gpui-text-page2.png` |
 
 ## 命令
 
 ```powershell
-cargo test                        # 57 个测试（单测 + 真实样本回归；样本在 ../../spike/hep，缺失则跳过）
+cargo test                        # 68 个测试（单测 + 真实样本回归；样本在 ../../spike/hep，缺失则跳过）
 cargo run --release --bin hep -- info  ..\spike\hep\01-text-outline-parsed-data.hep
 cargo run --release --bin hep -- scene ..\spike\hep\10-scanned-and-images-parsed-data.hep
 cargo run --release --bin hep -- render ..\spike\hep\01-text-outline-parsed-data.hep --page 0 --scale 2 --out page.png

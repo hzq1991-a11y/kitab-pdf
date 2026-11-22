@@ -2933,6 +2933,7 @@ dependencies = [
  "image",
  "kitab-hep",
  "kitab-render-cpu",
+ "vello_cpu",
 ]
 
 [[package]]

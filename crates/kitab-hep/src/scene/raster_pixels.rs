@@ -51,14 +51,24 @@ impl RasterLayers {
                             detail: format!("layer {index}: {} bytes for {expected}", bytes.len()),
                         });
                     }
-                    Some(RasterImage { width: layer.width, height: layer.height, rgba: bytes[..expected].to_vec() })
+                    Some(RasterImage {
+                        width: layer.width,
+                        height: layer.height,
+                        rgba: bytes[..expected].to_vec(),
+                    })
                 }
                 Storage::Png | Storage::Webp => {
-                    let bytes = file.read(&format!("raster/layer-{index}.{}", layer.storage.extension()))?;
+                    let bytes = file.read(&format!(
+                        "raster/layer-{index}.{}",
+                        layer.storage.extension()
+                    ))?;
                     decode_with_image_crate(&bytes).ok()
                 }
                 Storage::Binary | Storage::Mono => {
-                    let bytes = file.read(&format!("raster/layer-{index}.{}", layer.storage.extension()))?;
+                    let bytes = file.read(&format!(
+                        "raster/layer-{index}.{}",
+                        layer.storage.extension()
+                    ))?;
                     Some(unpack_1bit(&bytes, layer.width, layer.height))
                 }
                 // Atlas cells need the atlas texture; JBIG2/JPX need their codecs.
@@ -73,7 +83,11 @@ impl RasterLayers {
 fn decode_with_image_crate(bytes: &[u8]) -> Result<RasterImage, String> {
     let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
     let rgba = image.to_rgba8();
-    Ok(RasterImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
+    Ok(RasterImage {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    })
 }
 
 /// Unpack MSB-first 1-bit rows into opaque black/white RGBA.
@@ -93,7 +107,11 @@ pub fn unpack_1bit(bytes: &[u8], width: u32, height: u32) -> RasterImage {
             }
         }
     }
-    RasterImage { width, height, rgba }
+    RasterImage {
+        width,
+        height,
+        rgba,
+    }
 }
 
 #[cfg(test)]
@@ -109,7 +127,12 @@ mod tests {
         assert_eq!(image.height, 2);
         let pixel = |index: usize| {
             let offset = index * 4;
-            [image.rgba[offset], image.rgba[offset + 1], image.rgba[offset + 2], image.rgba[offset + 3]]
+            [
+                image.rgba[offset],
+                image.rgba[offset + 1],
+                image.rgba[offset + 2],
+                image.rgba[offset + 3],
+            ]
         };
         assert_eq!(pixel(0), [0, 0, 0, 255]);
         assert_eq!(pixel(1), [0, 0, 0, 255]);

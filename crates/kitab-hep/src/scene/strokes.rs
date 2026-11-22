@@ -97,7 +97,9 @@ impl Strokes {
     /// Segment range of one draw run, clamped to the store.
     pub fn run(&self, first: u32, count: u32) -> &[StrokeSegment] {
         let start = (first as usize).min(self.segments.len());
-        let end = start.saturating_add(count as usize).min(self.segments.len());
+        let end = start
+            .saturating_add(count as usize)
+            .min(self.segments.len());
         &self.segments[start..end]
     }
 }
@@ -116,7 +118,11 @@ struct Meta {
 
 fn decode_endpoints(file: &HepFile<'_>, desc: &StrokeGeometryDesc) -> Result<Endpoints, HepError> {
     let payload = file.read(&desc.endpoints_file)?;
-    let lengths: Vec<usize> = desc.endpoint_column_byte_lengths.iter().map(|v| *v as usize).collect();
+    let lengths: Vec<usize> = desc
+        .endpoint_column_byte_lengths
+        .iter()
+        .map(|v| *v as usize)
+        .collect();
     if lengths.len() != 4 || lengths.iter().sum::<usize>() != payload.len() {
         return Err(HepError::InvalidValue {
             section: "stroke-endpoints",
@@ -155,7 +161,8 @@ fn decode_endpoints(file: &HepFile<'_>, desc: &StrokeGeometryDesc) -> Result<End
                 });
             }
         }
-        let point = |value: i64, channel: usize| dequantize_u16(value as u16, min[channel], max[channel]);
+        let point =
+            |value: i64, channel: usize| dequantize_u16(value as u16, min[channel], max[channel]);
         start.push([point(sx, 0), point(sy, 1)]);
         end.push([point(ex, 2), point(ey, 3)]);
         previous_end_x = ex;
@@ -164,7 +171,11 @@ fn decode_endpoints(file: &HepFile<'_>, desc: &StrokeGeometryDesc) -> Result<End
     Ok(Endpoints { start, end })
 }
 
-fn decode_meta(file: &HepFile<'_>, desc: &StrokeGeometryDesc, endpoints: &Endpoints) -> Result<Meta, HepError> {
+fn decode_meta(
+    file: &HepFile<'_>,
+    desc: &StrokeGeometryDesc,
+    endpoints: &Endpoints,
+) -> Result<Meta, HepError> {
     let payload = file.read(&desc.meta_file)?;
     let count = desc.segment_count as usize;
     let bitset_len = count.div_ceil(8);
@@ -175,7 +186,9 @@ fn decode_meta(file: &HepFile<'_>, desc: &StrokeGeometryDesc, endpoints: &Endpoi
             detail: format!("{} bytes, need at least {expected}", payload.len()),
         });
     }
-    let is_quad: Vec<bool> = (0..count).map(|index| payload[index >> 3] & (1 << (index & 7)) != 0).collect();
+    let is_quad: Vec<bool> = (0..count)
+        .map(|index| payload[index >> 3] & (1 << (index & 7)) != 0)
+        .collect();
     let mut alpha = Vec::with_capacity(count);
     let mut flags = Vec::with_capacity(count);
     for index in 0..count {
@@ -202,15 +215,26 @@ fn decode_meta(file: &HepFile<'_>, desc: &StrokeGeometryDesc, endpoints: &Endpoi
         let delta_y = reader.zigzag()?;
         let qx = (i64::from(predicted_x) + delta_x).rem_euclid(65536) as u16;
         let qy = (i64::from(predicted_y) + delta_y).rem_euclid(65536) as u16;
-        ctrl[index] = [dequantize_u16(qx, ctrl_min[0], ctrl_max[0]), dequantize_u16(qy, ctrl_min[1], ctrl_max[1])];
+        ctrl[index] = [
+            dequantize_u16(qx, ctrl_min[0], ctrl_max[0]),
+            dequantize_u16(qy, ctrl_min[1], ctrl_max[1]),
+        ];
     }
     reader.expect_end()?;
     let decoded_curves = is_quad.iter().filter(|value| **value).count();
     if decoded_curves != desc.curve_count as usize {
         return Err(HepError::InvalidValue {
             section: "stroke-meta",
-            detail: format!("{decoded_curves} curves, manifest says {}", desc.curve_count),
+            detail: format!(
+                "{decoded_curves} curves, manifest says {}",
+                desc.curve_count
+            ),
         });
     }
-    Ok(Meta { is_quad, alpha, flags, ctrl })
+    Ok(Meta {
+        is_quad,
+        alpha,
+        flags,
+        ctrl,
+    })
 }
