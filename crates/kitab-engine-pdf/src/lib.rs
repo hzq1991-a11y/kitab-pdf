@@ -125,6 +125,20 @@ impl DocEngine for PdfSceneEngine {
         }
         let (scene, _skipped) = kitab_pdf_scene::device::compile_page(&doc.pdf, req.page as usize)
             .map_err(|error| error.to_string())?;
+        if let Some(path) = std::env::var_os("KITAB_PDF_TRACE") {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = writeln!(
+                    file,
+                    "page={} scale={:.3} rotation={} tile={:?}",
+                    req.page, req.scale, req.rotation, req.tile
+                );
+            }
+        }
         let scale = f64::from(req.scale.max(0.01));
         let pixmap = match (req.rotation % 360, req.tile) {
             // A tile is given in device pixels, so the region shrinks by the scale.

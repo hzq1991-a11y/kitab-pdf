@@ -1,0 +1,14 @@
+﻿[package]
+name = "kitab-pdf-app"
+description = "Kitab Reader's UI with the hayro scene engine and no MuPDF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
+kitab-theme = { path = "../../../spike/kitab/crates/kitab-theme" }
+kitab-ui = { path = "../../../spike/kitab/crates/kitab-ui" }
+kitab-engine-pdf.workspace = true

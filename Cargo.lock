@@ -3124,6 +3124,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitab-pdf-app"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "kitab-core",
+ "kitab-engine-pdf",
+ "kitab-theme",
+ "kitab-ui",
+]
+
+[[package]]
 name = "kitab-pdf-scene"
 version = "0.1.0"
 dependencies = [

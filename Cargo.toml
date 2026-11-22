@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kitab-hep", "crates/kitab-pdf-scene", "crates/kitab-render-cpu", "crates/kitab-hep-cli", "crates/kitab-viewer", "crates/kitab-engine-pdf"]
+members = ["crates/kitab-hep", "crates/kitab-pdf-scene", "crates/kitab-render-cpu", "crates/kitab-hep-cli", "crates/kitab-viewer", "crates/kitab-engine-pdf", "crates/kitab-pdf-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ license = "AGPL-3.0-or-later"
 [workspace.dependencies]
 kitab-hep = { path = "crates/kitab-hep" }
 kitab-render-cpu = { path = "crates/kitab-render-cpu" }
+kitab-engine-pdf = { path = "crates/kitab-engine-pdf" }
 kitab-pdf-scene = { path = "crates/kitab-pdf-scene" }
 hayro = "0.9"
 kurbo = "0.13"

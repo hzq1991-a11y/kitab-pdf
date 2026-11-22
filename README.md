@@ -112,3 +112,17 @@ cargo run --release --bin hep -- render ..\spike\hep\01-text-outline-parsed-data
 `MSB4175: 未能从程序集 Microsoft.Build.Tasks.v4.0 加载任务工厂 XamlTaskFactory。客户端没有所需的特权。`
 （.NET 4.0 任务要求中等完整性令牌）。所以"在 kitab-ui 里滚动 PDF"这一步停在这：引擎与路由已按 UI 的真实接口编译并通过测试，
 但把它塞进 `kitab.exe` 需要一次非沙箱的 MuPDF 构建。`kitab-ui` 本身（不依赖 MuPDF）已在本工作区编过，gpui 通过 `[patch.crates-io]` 指向 kitab 的 vendored 补丁版。
+## kitab-ui 端到端（2026-11-22，`crates/kitab-pdf-app`）
+
+`kitab-pdf-app` 是**真正的 kitab-ui 壳**（标签栏、Contents 侧栏、阅读器、滚动、瓦片缓存全用 kitab-ui 自己的代码）配
+`PdfSceneEngine`，不链接 MuPDF。用法：`kitab-pdf-app <file.pdf>`。
+
+- 证据：`pdf/spike/results/kitab-ui-pdf-engine-pw.png`（打开 01-text-outline，第 1 页、"Chapter 1"、正文、
+  "This document has no contents list."）；`kitab-ui-pdf-wheel.png`（滚轮连续滚动到页中部）。
+- 引擎侧补充了 `KITAB_PDF_TRACE=<file>` 环境变量：每收到一次渲染请求就往该文件追加
+  `page=… scale=… rotation=… tile=…`，便于核对 UI 到底要什么。实测打开后是 `page=0..2 scale≈2.2 tile=None`
+  （整页请求，瓦片尚未触发）。
+- **未验证**：kitab-ui 的深缩放瓦片路径（页 > 40 MPix 才启用）。我在窗口里连发 ctrl+滚轮时出现过整页空白，
+  原因未定位——最可能是引擎按 `req.scale` 直接分配整页 pixmap（深缩放时上百 MB），也可能是瓦片请求与
+  整页请求混发时被 generation 丢弃。下一步：给引擎加像素预算（超过阈值就只接受 `tile` 请求，并用低倍
+  替身图），再复测深缩放。
