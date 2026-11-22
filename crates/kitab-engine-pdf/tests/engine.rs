@@ -423,3 +423,52 @@ fn reports_which_pages_need_the_fallback() {
         "03-forms page 0 carries widget annotations"
     );
 }
+
+#[test]
+fn zoom_renders_reuse_the_compiled_scene() {
+    let Some(path) = fixture_named("01-text-outline.pdf") else { return };
+    let engine = PdfSceneEngine::new();
+    let (handle, _info) = engine.open(&path, None).unwrap();
+    let render = |scale: f32, tile: Option<kitab_core::TilePx>| {
+        let started = std::time::Instant::now();
+        let bitmap = engine
+            .render(handle, RenderRequest { page: 0, scale, rotation: 0, tile, generation: 0 })
+            .unwrap()
+            .expect("renders");
+        eprintln!("  scale={scale} tile={tile:?} -> {:?} ({}x{})", started.elapsed(), bitmap.width, bitmap.height);
+        started.elapsed()
+    };
+    eprintln!("cold page:");
+    let cold = render(2.0, None);
+    eprintln!("warm page:");
+    let warm = render(2.0, None);
+    let mut tiles = Vec::new();
+    eprintln!("tiles at 4x:");
+    for tile in [(0, 0), (1024, 0), (0, 1024), (1024, 1024)] {
+        tiles.push(render(4.0, Some(kitab_core::TilePx { x: tile.0, y: tile.1, w: 512, h: 512 })));
+    }
+    eprintln!("cold {cold:?}, warm {warm:?}, tiles max {:?}", tiles.iter().max().unwrap());
+    assert!(warm < cold, "a warm render should not pay compilation again");
+    engine.close(handle);
+}
+#[test]
+fn huge_pages_render_within_a_pixel_budget() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../spike/fixtures/a0-poster.pdf");
+    if !path.is_file() {
+        return;
+    }
+    let engine = PdfSceneEngine::new();
+    let (handle, _info) = engine.open(&path, None).unwrap();
+    let started = std::time::Instant::now();
+    let bitmap = engine
+        .render(handle, RenderRequest { page: 0, scale: 4.0, rotation: 0, tile: None, generation: 0 })
+        .unwrap()
+        .expect("renders");
+    let took = started.elapsed();
+    let pixels = u64::from(bitmap.width) * u64::from(bitmap.height);
+    eprintln!("A0 at 4x -> {}x{} ({pixels} px) in {took:?}", bitmap.width, bitmap.height);
+    // 2384x3370 at 4x would be 128 MPix and half a gigabyte; the cap keeps it near 24 MPix.
+    assert!(pixels <= 25_000_000, "page bitmap was not capped: {pixels} px");
+    assert!(took.as_millis() < 400, "capped render still took {took:?}");
+    engine.close(handle);
+}

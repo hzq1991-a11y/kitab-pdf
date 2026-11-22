@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Kitab Reader's real UI, wired to the hayro scene engine instead of MuPDF.
 //!
 //! This binary is the end-to-end proof of the P1.5 integration: it builds the same

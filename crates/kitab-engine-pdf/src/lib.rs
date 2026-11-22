@@ -35,6 +35,8 @@ struct Doc {
     annotated_pages: Vec<bool>,
     /// Extracted characters per page, so selection and search do not re-run the interpreter.
     text: Mutex<HashMap<u32, Arc<Vec<TextChar>>>>,
+    /// Compiled scenes, keyed by page: zooming re-renders one page many times.
+    scenes: Mutex<SceneCache>,
 }
 
 /// Renders PDFs through `kitab-pdf-scene` instead of MuPDF.
@@ -149,6 +151,7 @@ impl DocEngine for PdfSceneEngine {
             path: path.to_path_buf(),
             annotated_pages,
             text: Mutex::new(HashMap::new()),
+            scenes: Mutex::new(SceneCache::default()),
         });
         Ok((self.insert(doc), info))
     }
@@ -161,8 +164,7 @@ impl DocEngine for PdfSceneEngine {
         if req.generation < doc.generation.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let (scene, _skipped) = kitab_pdf_scene::device::compile_page(&doc.pdf, req.page as usize)
-            .map_err(|error| error.to_string())?;
+        let scene = compiled_scene(&doc, req.page)?;
         if let Some(path) = std::env::var_os("KITAB_PDF_TRACE") {
             use std::io::Write as _;
             if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -201,13 +203,7 @@ impl DocEngine for PdfSceneEngine {
                 // offsets and cannot rescale them.
                 crop_to(pixmap, tile.w, tile.h)
             }
-            _ => render_scene(
-                &scene,
-                &SceneOptions {
-                    scale,
-                    white_background: true,
-                },
-            ),
+            _ => capped_render(&scene, scale),
         };
         Ok(Some(to_bitmap(&pixmap)))
     }
@@ -784,3 +780,66 @@ fn lines_with_range(chars: &[TextChar]) -> Vec<LineText> {
 fn strip_diacritics(text: &str) -> String {
     text.chars().filter(|ch| !('\u{0300}'..='\u{036f}').contains(ch)).collect()
 }
+
+/// A few compiled pages kept around, oldest evicted first.
+///
+/// A scene for a text page is a few thousand paths, so this is bounded by count rather than
+/// bytes; four pages covers the visible row plus the neighbours a scroll touches.
+#[derive(Default)]
+struct SceneCache {
+    pages: HashMap<u32, Arc<kitab_pdf_scene::PageScene>>,
+    order: Vec<u32>,
+}
+
+const SCENE_CACHE_PAGES: usize = 4;
+
+fn compiled_scene(doc: &Doc, page: u32) -> Result<Arc<kitab_pdf_scene::PageScene>, String> {
+    if let Ok(cache) = doc.scenes.lock()
+        && let Some(scene) = cache.pages.get(&page)
+    {
+        return Ok(scene.clone());
+    }
+    let started = std::time::Instant::now();
+    let (scene, _skipped) = kitab_pdf_scene::device::compile_page(&doc.pdf, page as usize).map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    if elapsed.as_millis() > 30
+        && let Some(path) = std::env::var_os("KITAB_PDF_TRACE")
+    {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(file, "compile page={page} in {elapsed:?}");
+        }
+    }
+    let scene = Arc::new(scene);
+    if let Ok(mut cache) = doc.scenes.lock() {
+        cache.pages.insert(page, scene.clone());
+        cache.order.push(page);
+        while cache.order.len() > SCENE_CACHE_PAGES {
+            let oldest = cache.order.remove(0);
+            cache.pages.remove(&oldest);
+        }
+    }
+    Ok(scene)
+}
+/// Whole-page renders above this many pixels are drawn smaller and scaled up.
+///
+/// A 40 MPix page at 4 bytes per pixel is a 160 MB buffer and tens of milliseconds, which the
+/// reader shows as a blank page while it renders. The UI switches to sharp 512 px tiles past
+/// 40 MPix anyway, so capping only trades a little softness for a frame that arrives.
+const MAX_PAGE_PIXELS: f64 = 24_000_000.0;
+
+fn capped_render(scene: &kitab_pdf_scene::PageScene, scale: f64) -> vello_cpu::Pixmap {
+    let width = f64::from(scene.width) * scale;
+    let height = f64::from(scene.height) * scale;
+    if width * height <= MAX_PAGE_PIXELS {
+        return render_scene(scene, &SceneOptions { scale, white_background: true });
+    }
+    let shrink = (MAX_PAGE_PIXELS / (width * height)).sqrt();
+    // The UI stretches whatever it gets to the page rectangle, so returning the smaller
+    // picture is enough: scaling it back up here would cost the memory this cap avoids.
+    render_scene(
+        scene,
+        &SceneOptions { scale: scale * shrink, white_background: true },
+    )
+}
+
