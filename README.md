@@ -152,3 +152,16 @@ PDF 的 `sh` 着色按 hayro 自己的做法处理：用 `EncodedShadingPattern:
 PDF 级对照：`smask-luminosity.pdf` / `smask-alpha.pdf` 与 `hayro::render` 的 mean_abs 都是 **0.000**，
 `crates/kitab-render-cpu/tests/soft_mask_parity.rs` 固化了这两条对照。关键细节：mask 的 Form 必须自带
 `/Group << /S /Transparency /CS ... >>`，否则 hayro 把整条 `/SMask` 解析成 `None`（参考渲染会画成未遮罩）。
+## 性能基准（2026-11-22）
+
+`cargo test --release -p kitab-engine-pdf --test bench -- --nocapture` 输出编页/整页/瓦片/引擎四条时间。最近的数字（5 次中位数）：
+
+| 夹具 | 图元 | 编页 | 场景@2x | 4x 瓦片 | 引擎@2x |
+|---|---|---|---|---|---|
+| 01-text-outline | 1825 | 0.93 | 4.41 | 0.29 | 5.07 |
+| 03-forms | 167 | 0.27 | 2.44 | 0.11 | 3.14 |
+| 07-unicode-rtl | 198 | 9.56 | 2.56 | 0.18 | 1.61 |
+| 10-scanned-and-images | 3 | 6.18 | 11.90 | 5.52 | 12.09 |
+| a0-poster | 50 | 0.06 | 38.24 | 0.08 | 39.74 |
+
+要点：整页渲染现在直接写进 `Bitmap` 缓冲（`native::render_into`），零拷贝；场景按页 LRU 缓存 4 页；整页上限 2400 万像素。
