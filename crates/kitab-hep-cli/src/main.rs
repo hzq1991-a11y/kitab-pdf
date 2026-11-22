@@ -250,6 +250,7 @@ fn render(args: &[String]) -> Result<(), String> {
     let mut page = 0u32;
     let mut scale = 1.0f64;
     let mut output = None;
+    let mut tiled = 0u16;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -267,6 +268,10 @@ fn render(args: &[String]) -> Result<(), String> {
                     .ok_or("--scale needs a value")?
                     .parse()
                     .map_err(|e| format!("--scale: {e}"))?;
+                index += 2;
+            }
+            "--tiled" => {
+                tiled = args.get(index + 1).ok_or("--tiled needs a tile size")?.parse().map_err(|e| format!("--tiled: {e}"))?;
                 index += 2;
             }
             "--out" => {
@@ -287,14 +292,15 @@ fn render(args: &[String]) -> Result<(), String> {
     let rect =
         page_rect(&scene, page).ok_or_else(|| format!("{input}: page {page} has no rect"))?;
     let started = std::time::Instant::now();
-    let pixmap = render_page(
-        &scene,
-        page,
-        &RenderOptions {
-            scale,
-            white_background: true,
-        },
-    )
+    let options = RenderOptions {
+        scale,
+        white_background: true,
+    };
+    let pixmap = if tiled > 0 {
+        kitab_render_cpu::render_page_tiled(&scene, page, &options, tiled)
+    } else {
+        render_page(&scene, page, &options)
+    }
     .map_err(|e| format!("{input}: {e}"))?;
     let elapsed = started.elapsed();
     let (width, height) = (pixmap.width(), pixmap.height());

@@ -129,6 +129,25 @@ fn rendering_is_deterministic() {
 }
 
 #[test]
+fn tiled_render_matches_full_page() {
+    let Some(archive) = sample("01-text-outline-parsed-data.hep") else { return };
+    let file = HepFile::parse(&archive).unwrap();
+    let scene = DecodedScene::load(&file).unwrap();
+    let options = RenderOptions { scale: 1.0, white_background: true };
+    let full = render_page(&scene, 0, &options).unwrap();
+    for tile in [64u16, 128, 512] {
+        let tiled = kitab_render_cpu::render_page_tiled(&scene, 0, &options, tile).unwrap();
+        assert_eq!(tiled.width(), full.width(), "tile {tile} width");
+        assert_eq!(tiled.height(), full.height(), "tile {tile} height");
+        let a = full.data_as_u8_slice();
+        let b = tiled.data_as_u8_slice();
+        let differing = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        // Tile seams may differ by a subpixel of antialiasing, nothing more.
+        assert!(differing * 1_000 < a.len(), "tile {tile}: {differing} of {} bytes differ", a.len());
+    }
+}
+
+#[test]
 fn rejects_pages_out_of_range() {
     let Some(archive) = sample("01-text-outline-parsed-data.hep") else {
         return;

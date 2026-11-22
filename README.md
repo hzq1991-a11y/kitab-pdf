@@ -1,49 +1,62 @@
-# kitab-pdf —— 替换 kitab 的 PDF 内核（P1 进行中）
+# kitab-pdf — 替换 kitab 的 PDF 内核（P1 进行中）
 
-这是 `pdf/pdf.md` 路线 B 的代码落地。当前只有 `kitab-hep` 可用（HEP 容器 + 场景解码），
-`kitab-pdf-scene` 还是空壳（P2 填 hayro `Device` 实现）。
+这是 `pdf/pdf.md` 路线 B 的代码落地：HEP 归档读取器 + CPU 渲染后端，后续用 hayro 做
+原生 PDF → 场景（P2），并把渲染结果接到 GPUI。
 
 ```
-crates/kitab-hep       HEP 容器 v1-v4 + codec 0-3 + 场景段（clip/draw-runs/raster/manifest）
-crates/kitab-hep-cli   `hep` 命令行：info / names / verify / scene
-crates/kitab-pdf-scene PDF → 场景（P2 占位）
+crates/kitab-hep        HEP 容器 v1–v4、codec 0–3、场景段（clip / draw-runs / raster / paint-graph / text / lod 索引）
+crates/kitab-render-cpu 场景 → 位图（vello_cpu 0.3），按页出 RenderPlan
+crates/kitab-hep-cli    `hep` 命令行：info / names / verify / scene / render
+crates/kitab-pdf-scene  PDF → 场景（P2 占位，接 hayro `Device`）
 ```
 
 ## 状态
 
 | 模块 | 状态 | 证据 |
 |---|---|---|
-| 容器解析 + 校验（头、index CRC、entry、payload、逐 chunk CRC） | 完成 | 32 个单测；`hep verify` 对 4 个真实 `.hep` 全 OK |
+| 容器解析 + 校验（头、index CRC、entry、payload、逐 chunk CRC） | 完成 | 45 个单测；`hep verify` 对 4 个真实 `.hep` 全 OK |
 | codec 0/1（stored / zlib） | 完成 | 真实样本 |
-| codec 2/3（palette / int-varint） | 完成 | 单测（无真实样本：writer 只产出 codec 0/1） |
+| codec 2/3（palette / int-varint） | 完成 | 单测（真实发行包只产 codec 0/1） |
 | codec 4（connected-paths） | **未实现**（返回 `UnsupportedCodec`） | 需要 v4 样本；语义见 spec 02 §4.5 |
-| `manifest.json` | 完成（只建模校验需要的字段） | 4 个样本 |
-| `clip-paths.d512` | 完成（varint 增量列） | 07 样本 bbox = A4 内 56..539 × 56..786 pt |
-| `draw-runs.varint` | 完成 | 10 样本: Raster/Text/Raster，span 53 |
-| `raster-layers.varint` | 完成（含 atlas cell / shared / byte-shuffled 矩阵） | 10 样本矩阵解出 A4 缩放 |
-| `paint-graph` / `text/*` / `lod-*` / JPX / JBIG2 | 未开始 | P1 后续 |
+| `manifest.json` | 完成（建模到渲染所需字段） | 4 个真实样本 |
+| `clip-paths.d512` | 完成 | 07 样本 bbox = A4 内 56..539 × 56..786 pt |
+| `draw-runs.varint` | 完成 | 10 样本 3 runs，span 53 |
+| `raster-layers.varint` | 完成（atlas cell / shared / 字节打乱矩阵） | 10 样本解出 `a=595.002, d=-841.639`（A4 + y 翻转） |
+| `paint-graph.varint` | 完成（含 repeated group 展开） | 3 个 HEPR 自产夹具 + 5 个 oracle 测试 |
+| `text/*`（instances、ef 预测、字形段、颜色、meta） | 完成 | 与 HEPR 自己的解码器逐值对齐：61,235 个 origin 最大误差 < 1e-3 |
+| `lod-vector` / `lod-text` 索引 | 解析 + 校验（载荷不解码，见 §LOD） | 02 样本 v4 向量索引、01 样本文本索引 |
+| 渲染：文本页 | 完成 | `hep render` 出 1191×1684 PNG，与 hayro 参考渲染同版式；release 下 A4@2x 全页 5.0 ms、512 px 分块并行 7.0 ms（debug 306 ms，勿用 debug 判断容量） |
+| 渲染：填充 / 描边 / 光栅图 | 待接（fills 规格已提取，rasers 需解码 WebP/PNG/1-bit） | — |
+| GPUI 首帧 | 未开始 | — |
 
 ## 命令
 
 ```powershell
-cargo test                       # 单测 + 真实样本回归（样本在 ../../spike/hep，缺失则跳过）
-cargo run --release --bin hep -- info   ..\spike\hep\01-text-outline-parsed-data.hep
-cargo run --release --bin hep -- scene  ..\spike\hep\10-scanned-and-images-parsed-data.hep
-cargo run --release --bin hep -- verify ..\spike\hep\*.hep
+cargo test                        # 57 个测试（单测 + 真实样本回归；样本在 ../../spike/hep，缺失则跳过）
+cargo run --release --bin hep -- info  ..\spike\hep\01-text-outline-parsed-data.hep
+cargo run --release --bin hep -- scene ..\spike\hep\10-scanned-and-images-parsed-data.hep
+cargo run --release --bin hep -- render ..\spike\hep\01-text-outline-parsed-data.hep --page 0 --scale 2 --out page.png
 ```
 
-`scene` 会打印 manifest 计数、clip 的边数与 bbox、draw run 的种类分布、raster 层的
-尺寸/页号/矩阵，用来和 HEPR 自己的渲染结果对拍。
+`render` 当前输出一页 PNG；P1 的目标是同一份 `RenderPlan` 直接喂 GPU 后端与 GPUI。
+
+## LOD
+
+`lod-vector` / `lod-text` 是**缓存**：HEPR 读失败只 `console.warn`，现场重建。我们的渲染器
+从场景自己生成 LOD（spec 09 的 `RenderPlan`），所以本阶段只解析索引 JSON、校验版本与计数
+一致性，不解码残差载荷（决策 D10）。要做"和 HEPR 的 LOD 逐级对比"时再实现，属 P3 质量任务。
 
 ## 约定
 
 - `#![forbid(unsafe_code)]`；所有失败都是 `HepError`，不 panic（`Reader` 做边界检查）。
-- 任何 section 解码后必须**恰好**消费完 payload，多余字节算错误（`expect_end`）。
-- 解码出的计数必须与 `manifest.json` 的描述符一致，否则拒绝。
-- 版本锁定：`hayro*` 0.9.0、`vello_cpu` 0.3（`kitab-pdf-scene` 会用）。
+- 每个 section 解码后必须**恰好**消费完 payload，多余字节算错误（`expect_end`）。
+- 解出的计数必须与 `manifest.json` 的描述符一致，否则拒绝。
+- 坐标约定：页空间 y 向上、页矩形来自 `scene.pageRects`；设备变换在 `device_transform` 里翻转 y。
+- 版本锁定：`hayro*` 0.9.0、`vello_cpu` 0.3（GPU 后端上 wgpu 时再评估）。
 
 ## 与上游的关系
 
 - 格式权威是 `@soadzoor/hepr` 发行包里的 `dist/bundler/*.js`（带注释、有硬校验），
-  不是 `HEP_CONTAINER.md` 的文字描述；两者冲突时以 JS 为准（见 `pdf/specs/03-hep-scene.md` §9.2）。
-- 本项目 AGPL-3.0-or-later（fork kitab 的壳，后续接 `kitab-mupdf` 做回退）。
+  不是 `HEP_CONTAINER.md` 的文字描述；两者冲突时以 JS 为准（见 `pdf/specs/03-hep-scene.md` §9.2、决策 D9）。
+- 文本段的逐字段说明在 `docs/hep-text-lod-format.md`（从 JS 逐行提取）。
+- 本项目 AGPL-3.0-or-later（fork kitab 的壳），后续接 `kitab-mupdf` 做写路径与回退。

@@ -151,7 +151,7 @@ pub fn plan_page(scene: &DecodedScene, page: u32) -> Result<RenderPlan, RenderEr
     Ok(plan)
 }
 
-/// Rasterize `page` of `scene`.
+/// Rasterize `page` of `scene` on the calling thread.
 pub fn render_page(
     scene: &DecodedScene,
     page: u32,
@@ -161,9 +161,88 @@ pub fn render_page(
     let rect = plan.rect;
     let width = (rect.width() * options.scale).round().max(1.0) as u16;
     let height = (rect.height() * options.scale).round().max(1.0) as u16;
+    Ok(render_plan(&plan, scene, options, width, height))
+}
 
+/// Rasterize `page` in square tiles across a rayon pool.
+///
+/// Every tile gets its own `RenderContext` whose transform is pre-translated by the tile
+/// origin, so all tiles see the page through the same mapping. This is the shape a
+/// virtualized viewer wants: repaint only the tiles that changed.
+pub fn render_page_tiled(
+    scene: &DecodedScene,
+    page: u32,
+    options: &RenderOptions,
+    tile_size: u16,
+) -> Result<Pixmap, RenderError> {
+    use rayon::prelude::*;
+
+    let plan = plan_page(scene, page)?;
+    let rect = plan.rect;
+    let width = (rect.width() * options.scale).round().max(1.0) as u16;
+    let height = (rect.height() * options.scale).round().max(1.0) as u16;
+    let tile = tile_size.max(64) as u32;
+    let columns = u32::from(width).div_ceil(tile);
+    let rows = u32::from(height).div_ceil(tile);
+    let tiles: Vec<(u32, u32)> = (0..columns * rows)
+        .map(|index| (index % columns, index / columns))
+        .collect();
+
+    let rendered: Vec<((u16, u16), Pixmap)> = tiles
+        .into_par_iter()
+        .map(|(column, row)| {
+            let x0 = (column * tile) as u16;
+            let y0 = (row * tile) as u16;
+            let tile_width = tile.min(u32::from(width - x0)) as u16;
+            let tile_height = tile.min(u32::from(height - y0)) as u16;
+            let transform = Affine::translate((-f64::from(x0), -f64::from(y0)));
+            let pixmap = render_plan_with(&plan, scene, options, tile_width, tile_height, transform);
+            ((x0, y0), pixmap)
+        })
+        .collect();
+
+    let mut out = Pixmap::new(width.max(1), height.max(1));
+    if options.white_background {
+        out.data_as_u8_slice_mut().fill(255);
+    }
+    let stride = usize::from(width) * 4;
+    for ((x0, y0), tile) in rendered {
+        let tile_stride = usize::from(tile.width()) * 4;
+        let source = tile.data_as_u8_slice();
+        let destination = out.data_as_u8_slice_mut();
+        for row in 0..usize::from(tile.height()) {
+            let source_start = row * tile_stride;
+            let destination_start = (usize::from(y0) + row) * stride + usize::from(x0) * 4;
+            destination[destination_start..destination_start + tile_stride]
+                .copy_from_slice(&source[source_start..source_start + tile_stride]);
+        }
+    }
+    Ok(out)
+}
+
+/// Render a plan into a `width x height` pixmap; `origin_shift` is applied after the
+/// page-to-device transform (used to place a tile).
+fn render_plan(
+    plan: &RenderPlan,
+    scene: &DecodedScene,
+    options: &RenderOptions,
+    width: u16,
+    height: u16,
+) -> Pixmap {
+    render_plan_with(plan, scene, options, width, height, Affine::IDENTITY)
+}
+
+fn render_plan_with(
+    plan: &RenderPlan,
+    scene: &DecodedScene,
+    options: &RenderOptions,
+    width: u16,
+    height: u16,
+    origin_shift: Affine,
+) -> Pixmap {
+    let rect = plan.rect;
     let mut ctx = RenderContext::new(width.max(1), height.max(1));
-    ctx.set_transform(device_transform(rect, options.scale));
+    ctx.set_transform(origin_shift * device_transform(rect, options.scale));
     if options.white_background {
         ctx.set_paint(Color::from_rgba8(255, 255, 255, 255));
         let mut background = BezPath::new();
@@ -194,7 +273,7 @@ pub fn render_page(
     ctx.flush();
     let mut pixmap = Pixmap::new(width.max(1), height.max(1));
     ctx.render(pixmap.as_mut(), &mut resources);
-    Ok(pixmap)
+    pixmap
 }
 
 fn draw_text(ctx: &mut RenderContext, text: &Text, first: u32, count: u32) {

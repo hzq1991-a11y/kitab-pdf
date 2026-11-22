@@ -9,3 +9,4 @@ license.workspace = true
 [dependencies]
 kitab-hep.workspace = true
 vello_cpu = { workspace = true, features = ["png"] }
+rayon = "1"
