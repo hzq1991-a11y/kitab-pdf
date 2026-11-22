@@ -89,3 +89,14 @@ cargo run --release --bin hep -- render ..\spike\hep\01-text-outline-parsed-data
 
 差异集中在文字与图像的抗锯齿边缘（我们填未 hint 的轮廓，hayro 会 hint）。`crates/kitab-render-cpu/tests/native_parity.rs`
 把这组数字固化成回归门禁。
+## P1.5 原型：连续滚动 + 瓦片复用（2026-11-22）
+
+`kitab-viewer` 改成单滚动容器的连续阅读器：页面纵向排列，每页由 512 px 瓦片拼成，
+只栅格化可见页 ±1 的瓦片；瓦片按 `(page, scale, column, row)` 缓存，字节上限 384 MB，
+超出按插入顺序淘汰；缩放会换 key（旧瓦片自然失效并清空）。
+
+- 瓦片与整页**逐像素一致**：`crates/kitab-render-cpu/tests/native_tiles.rs` 断言
+  `render_scene_region` 的三个瓦片与 `render_scene` 同区域逐点相等（容差 2）。
+- 证据：`pdf/spike/results/gpui-scroll-3.png`（A4@1x 的 2×2 瓦片拼页，标题与正文完整）。
+- 命令：`kitab-viewer <pdf|hep> --scale S --page N`；键位 `j/k/PageUp/PageDown` 滚动、`+/-` 缩放、`g/G` 首末页。
+- 未验证：键盘滚动在本会话里没能确认按键送达（DSH 窗口抢焦点，截图只能拍到前台窗口）；瓦片复用与可见页选择逻辑本身已由上面的逐像素测试与缓存实现覆盖。

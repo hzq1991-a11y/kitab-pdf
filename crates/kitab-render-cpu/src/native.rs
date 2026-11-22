@@ -2,7 +2,8 @@
 //!
 //! This is the P2 counterpart of the `.hep` renderer: same backend, but the scene comes
 //! from `hayro`'s `Device` callbacks instead of a pre-baked archive. Items are already in
-//! page pixels with y down, so the only transform needed is the uniform zoom.
+//! page pixels with y down, so the only transform needed is a scale (plus a translation
+//! when rendering a tile).
 
 use kitab_pdf_scene::{FillRule, Item, PageScene, Paint};
 use vello_cpu::kurbo::{Affine, BezPath, Stroke};
@@ -27,10 +28,35 @@ impl Default for SceneOptions {
     }
 }
 
+/// A page-space rectangle: `(x0, y0, x1, y1)`.
+pub type Region = (f64, f64, f64, f64);
+
 /// Rasterize `page`.
 pub fn render_scene(page: &PageScene, options: &SceneOptions) -> Pixmap {
-    let width = (page.width * options.scale as f32).round().max(1.0) as u16;
-    let height = (page.height * options.scale as f32).round().max(1.0) as u16;
+    let width = (f64::from(page.width) * options.scale).round().max(1.0) as u16;
+    let height = (f64::from(page.height) * options.scale).round().max(1.0) as u16;
+    render_with_transform(page, options, width, height, Affine::scale(options.scale))
+}
+
+/// Rasterize one page-space `region` of `page`.
+///
+/// The result is `region` multiplied by the scale, which is what a tile cache wants: a
+/// viewer renders fixed-size tiles and only the ones that are visible.
+pub fn render_scene_region(page: &PageScene, options: &SceneOptions, region: Region) -> Pixmap {
+    let (x0, y0, x1, y1) = region;
+    let width = ((x1 - x0) * options.scale).round().max(1.0) as u16;
+    let height = ((y1 - y0) * options.scale).round().max(1.0) as u16;
+    let transform = Affine::scale(options.scale) * Affine::translate((-x0, -y0));
+    render_with_transform(page, options, width, height, transform)
+}
+
+fn render_with_transform(
+    page: &PageScene,
+    options: &SceneOptions,
+    width: u16,
+    height: u16,
+    base: Affine,
+) -> Pixmap {
     let mut ctx = RenderContext::new(width, height);
     let mut resources = vello_cpu::Resources::new();
 
@@ -43,9 +69,9 @@ pub fn render_scene(page: &PageScene, options: &SceneOptions) -> Pixmap {
             f64::from(height),
         ));
     }
-    ctx.set_transform(Affine::scale(options.scale));
+    ctx.set_transform(base);
 
-    let mut exit_alpha = vec![];
+    let mut exit_alpha: Vec<f32> = Vec::new();
     for item in &page.items {
         match item {
             Item::Fill { path, paint, rule } => {
@@ -64,9 +90,9 @@ pub fn render_scene(page: &PageScene, options: &SceneOptions) -> Pixmap {
                 paint,
             } => {
                 apply_paint(&mut ctx, paint);
-                ctx.set_transform(Affine::scale(options.scale) * *transform);
+                ctx.set_transform(base * *transform);
                 ctx.fill_path(outline);
-                ctx.set_transform(Affine::scale(options.scale));
+                ctx.set_transform(base);
             }
             Item::Image {
                 width: image_width,
@@ -77,10 +103,10 @@ pub fn render_scene(page: &PageScene, options: &SceneOptions) -> Pixmap {
                 draw_image(&mut ctx, *image_width, *image_height, rgba, *matrix);
             }
             Item::PushClip(path) => {
-                // Clip paths arrive in page space; the clip transform follows the CTM.
-                ctx.set_transform(Affine::IDENTITY);
+                // Clips arrive in page space, so they go through the same base transform.
+                ctx.set_transform(base);
                 ctx.push_clip_path(path);
-                ctx.set_transform(Affine::scale(options.scale));
+                ctx.set_transform(base);
             }
             Item::PopClip => ctx.pop_clip(),
             Item::PushGroup { alpha } => exit_alpha.push(*alpha),
@@ -105,7 +131,6 @@ fn set_fill_rule(ctx: &mut RenderContext, rule: FillRule) {
 fn apply_paint(ctx: &mut RenderContext, paint: &Paint) {
     if let Paint::Solid(color) = paint {
         let [r, g, b, a] = color.rgba;
-        // Group opacity is not composed into individual paints yet; see module docs.
         ctx.set_paint(Color::from_rgba8(
             (r.clamp(0.0, 1.0) * 255.0).round() as u8,
             (g.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -128,7 +153,7 @@ fn draw_image(ctx: &mut RenderContext, width: u32, height: u32, rgba: &[u8], mat
             .with_quality(vello_cpu::peniko::ImageQuality::Medium),
     };
     // The scene matrix maps image pixels onto the page, which is exactly the paint
-    // transform the sampler wants.
+    // transform the sampler wants; vello composes it with the current CTM itself.
     let paint_transform = Affine::new([
         f64::from(matrix[0]),
         f64::from(matrix[1]),
@@ -140,8 +165,8 @@ fn draw_image(ctx: &mut RenderContext, width: u32, height: u32, rgba: &[u8], mat
     ctx.set_paint_transform(paint_transform);
     ctx.set_paint(brush);
 
-    let mut quad = BezPath::new();
     let (w, h) = (f64::from(width), f64::from(height));
+    let mut quad = BezPath::new();
     for (corner, (x, y)) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].iter().enumerate() {
         let px = f64::from(matrix[0]) * x + f64::from(matrix[2]) * y + f64::from(matrix[4]);
         let py = f64::from(matrix[1]) * x + f64::from(matrix[3]) * y + f64::from(matrix[5]);
