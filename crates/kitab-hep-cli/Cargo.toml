@@ -1,0 +1,15 @@
+[package]
+name = "kitab-hep-cli"
+description = "Command line inspector for HEP archives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hep"
+path = "src/main.rs"
+
+[dependencies]
+kitab-render-cpu = { path = "../kitab-render-cpu" }
+kitab-hep.workspace = true

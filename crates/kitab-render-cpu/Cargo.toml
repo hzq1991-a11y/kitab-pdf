@@ -1,0 +1,11 @@
+[package]
+name = "kitab-render-cpu"
+description = "CPU rasterizer for decoded HEP scenes (vello_cpu)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kitab-hep.workspace = true
+vello_cpu = { workspace = true, features = ["png"] }
