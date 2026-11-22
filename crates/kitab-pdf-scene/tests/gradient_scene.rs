@@ -1,10 +1,10 @@
-//! Compiling shadings into scene gradients.
+//! Compiling shadings into sampled textures.
 
 use kitab_pdf_scene::{Item, Paint, device::compile_page, hayro_syntax::Pdf};
 use std::path::Path;
 
 #[test]
-fn axial_and_radial_shadings_become_gradients() {
+fn axial_and_radial_shadings_become_textures() {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../spike/fixtures/gradient-test.pdf");
     if !path.is_file() {
@@ -17,31 +17,29 @@ fn axial_and_radial_shadings_become_gradients() {
     for (index, item) in scene.items.iter().enumerate() {
         match item {
             Item::Fill { paint, .. } => match paint {
-                Paint::Gradient(gradient) => eprintln!(
-                    "  [{index}] gradient {:?} stops={}",
-                    gradient.kind,
-                    gradient.stops.len()
-                ),
+                Paint::Image { width, height, .. } => {
+                    eprintln!("  [{index}] shading texture {width}x{height}")
+                }
                 other => eprintln!("  [{index}] fill {other:?}"),
             },
             other => eprintln!("  [{index}] {other:?}"),
         }
     }
-    let gradients = scene
+    let textures = scene
         .items
         .iter()
         .filter(|item| {
             matches!(
                 item,
                 Item::Fill {
-                    paint: Paint::Gradient(_),
+                    paint: Paint::Image { .. },
                     ..
                 }
             )
         })
         .count();
     assert_eq!(
-        gradients, 2,
-        "both shadings should compile into gradient fills"
+        textures, 2,
+        "both shadings should compile into sampled textures"
     );
 }

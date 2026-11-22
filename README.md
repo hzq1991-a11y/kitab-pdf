@@ -144,3 +144,9 @@ PDF 的 `sh` 着色按 hayro 自己的做法处理：用 `EncodedShadingPattern:
 再把纹理当作路径的 image paint（`kitab-render-cpu` 为此让 `Paint::Image` 也能填充路径，不只是画矩形）。
 `gradient-test.pdf`（手写轴向 + 径向着色）与 `hayro::render` 的对比：mean_abs **0.173**、over8/over32 **0.00%**。
 网格着色与函数着色同走这条纹理路径，所以不再需要按类型分支；纹理边长上限 2048，避免整页网格分配过大。
+## 软遮罩与透明组（2026-11-22）
+
+`push_transparency_group` 收到 `SoftMask` 时，把 `mask.interpret` 的结果录成嵌套 `MaskScene`（亮度/alpha），
+渲染器按设备尺寸光栅化并用 `vello_cpu::Mask` 施加，`PopMask` 复位。透明组本身走 `push_layer/pop_layer`，
+同组内重叠不再二次变暗。单测见 `crates/kitab-render-cpu/tests/native_scene.rs::a_soft_mask_modulates_what_follows`。
+PDF 级对照暂缺：手写的 `/ExtGState /SMask` 在 hayro 参考渲染里同样被忽略（见 decisions D15）。

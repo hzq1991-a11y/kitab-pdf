@@ -161,3 +161,76 @@ fn paints_a_linear_gradient() {
         "middle should blend, got {middle:?}"
     );
 }
+
+#[test]
+fn a_soft_mask_modulates_what_follows() {
+    use kitab_pdf_scene::{MaskKind, MaskScene};
+
+    let rect = |x: f64, width: f64| {
+        let mut path = BezPath::new();
+        path.move_to((x, 0.0));
+        path.line_to((x + width, 0.0));
+        path.line_to((x + width, 40.0));
+        path.line_to((x, 40.0));
+        path.close_path();
+        path
+    };
+    let black = Paint::Solid(Color::BLACK);
+    let white = Paint::Solid(Color {
+        rgba: [1.0, 1.0, 1.0, 1.0],
+    });
+    // Luminosity mask: black on the left half, white on the right half.
+    let mask = MaskScene {
+        kind: MaskKind::Luminosity,
+        items: vec![
+            Item::Fill {
+                path: rect(0.0, 50.0),
+                paint: black,
+                rule: FillRule::NonZero,
+            },
+            Item::Fill {
+                path: rect(50.0, 50.0),
+                paint: white,
+                rule: FillRule::NonZero,
+            },
+        ],
+    };
+    let red = Paint::Solid(Color {
+        rgba: [1.0, 0.0, 0.0, 1.0],
+    });
+    let scene = PageScene {
+        width: 100.0,
+        height: 40.0,
+        items: vec![
+            Item::PushMask(Box::new(mask)),
+            Item::Fill {
+                path: rect(0.0, 100.0),
+                paint: red,
+                rule: FillRule::NonZero,
+            },
+            Item::PopMask,
+        ],
+    };
+    let pixmap = render_scene(
+        &scene,
+        &SceneOptions {
+            scale: 1.0,
+            white_background: true,
+        },
+    );
+    let data = pixmap.data_as_u8_slice();
+    let at = |x: usize| {
+        let offset = (10 * 100 + x) * 4;
+        [data[offset], data[offset + 1], data[offset + 2]]
+    };
+    let left = at(10);
+    let right = at(90);
+    assert!(
+        left[0] > 200 && left[1] > 200,
+        "masked-out half should stay white, got {left:?}"
+    );
+    assert!(
+        right[0] > 200 && right[1] < 80,
+        "unmasked half should be red, got {right:?}"
+    );
+}

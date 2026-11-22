@@ -116,6 +116,24 @@ pub enum FillRule {
     EvenOdd,
 }
 
+/// How a soft mask turns its drawing into coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskKind {
+    /// Coverage is the luminance of the drawn mask.
+    Luminosity,
+    /// Coverage is the alpha of the drawn mask.
+    Alpha,
+}
+
+/// A soft mask: a nested drawing whose result modulates the group it applies to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskScene {
+    /// How the drawing becomes coverage.
+    pub kind: MaskKind,
+    /// Items of the mask, in paint order, in page space.
+    pub items: Vec<Item>,
+}
+
 /// One drawing operation, in paint order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -168,6 +186,10 @@ pub enum Item {
     },
     /// End the most recent [`Item::PushGroup`].
     PopGroup,
+    /// Start a soft mask; it modulates everything until the matching [`Item::PopMask`].
+    PushMask(Box<MaskScene>),
+    /// Stop the current soft mask.
+    PopMask,
 }
 
 /// Everything needed to rasterize one page.

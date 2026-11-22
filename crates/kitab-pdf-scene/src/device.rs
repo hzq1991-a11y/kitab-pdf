@@ -17,6 +17,8 @@ pub struct SceneDevice {
     items: Vec<Item>,
     /// Number of operations that had to be dropped because they are not supported yet.
     skipped: usize,
+    /// One flag per open transparency group: whether a soft mask was pushed with it.
+    masks: Vec<bool>,
 }
 
 impl SceneDevice {
@@ -25,6 +27,7 @@ impl SceneDevice {
         Self {
             items: Vec::new(),
             skipped: 0,
+            masks: Vec::new(),
         }
     }
 
@@ -256,11 +259,23 @@ impl<'a> Device<'a> for SceneDevice {
         mask: Option<SoftMask<'a>>,
         _blend_mode: BlendMode,
     ) {
-        if mask.is_some() {
-            // Soft masks need an offscreen layer and a luminosity pass; count it and keep
-            // drawing so the page still shows something.
-            self.skipped += 1;
-        }
+        let masked = if let Some(mask) = mask {
+            // Record the mask as a nested drawing; the renderer turns it into coverage.
+            let mut recorder = SceneDevice::new(Affine::IDENTITY);
+            mask.interpret(&mut recorder);
+            let kind = match mask.mask_type() {
+                hayro::hayro_interpret::MaskType::Luminosity => crate::MaskKind::Luminosity,
+                hayro::hayro_interpret::MaskType::Alpha => crate::MaskKind::Alpha,
+            };
+            self.push(Item::PushMask(Box::new(crate::MaskScene {
+                kind,
+                items: recorder.finish(),
+            })));
+            true
+        } else {
+            false
+        };
+        self.masks.push(masked);
         self.push(Item::PushGroup { alpha: opacity });
     }
 
@@ -351,6 +366,9 @@ impl<'a> Device<'a> for SceneDevice {
 
     fn pop_transparency_group(&mut self) {
         self.push(Item::PopGroup);
+        if self.masks.pop().unwrap_or(false) {
+            self.push(Item::PopMask);
+        }
     }
 }
 

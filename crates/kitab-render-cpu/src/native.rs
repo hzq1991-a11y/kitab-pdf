@@ -71,7 +71,7 @@ fn render_with_transform(
     }
     ctx.set_transform(base);
 
-    let mut exit_alpha: Vec<f32> = Vec::new();
+    let mut group_layers: Vec<bool> = Vec::new();
     for item in &page.items {
         match item {
             Item::Fill { path, paint, rule } => {
@@ -109,16 +109,77 @@ fn render_with_transform(
                 ctx.set_transform(base);
             }
             Item::PopClip => ctx.pop_clip(),
-            Item::PushGroup { alpha } => exit_alpha.push(*alpha),
-            Item::PopGroup => {
-                exit_alpha.pop();
+            Item::PushGroup { alpha } => {
+                // A group with opacity becomes a real layer so its contents composite once:
+                // two overlapping shapes at 50% must not double-darken.
+                let pushed = *alpha < 1.0;
+                if pushed {
+                    ctx.push_layer(None, None, Some(*alpha), None, None);
+                }
+                group_layers.push(pushed);
             }
+            Item::PopGroup => {
+                if group_layers.pop().unwrap_or(false) {
+                    ctx.pop_layer();
+                }
+            }
+            Item::PushMask(mask) => {
+                let coverage = render_mask(mask, width, height, base);
+                ctx.set_mask(coverage);
+            }
+            Item::PopMask => ctx.reset_mask(),
         }
     }
     ctx.flush();
     let mut pixmap = Pixmap::new(width.max(1), height.max(1));
     ctx.render(pixmap.as_mut(), &mut resources);
     pixmap
+}
+
+/// Rasterize a soft mask into device-space coverage.
+///
+/// The mask drawing is in page space, so it goes through the same `base` transform as the
+/// page; only opaque geometry participates (masks do not use images).
+fn render_mask(
+    mask: &kitab_pdf_scene::MaskScene,
+    width: u16,
+    height: u16,
+    base: Affine,
+) -> vello_cpu::Mask {
+    let mut ctx = RenderContext::new(width, height);
+    ctx.set_transform(base);
+    for item in &mask.items {
+        match item {
+            Item::Fill { path, paint, rule } => {
+                apply_paint(&mut ctx, paint);
+                set_fill_rule(&mut ctx, *rule);
+                ctx.fill_path(path);
+            }
+            Item::Stroke { path, paint, width } => {
+                apply_paint(&mut ctx, paint);
+                ctx.set_stroke(Stroke::new(*width));
+                ctx.stroke_path(path);
+            }
+            Item::Glyph {
+                outline,
+                transform,
+                paint,
+            } => {
+                apply_paint(&mut ctx, paint);
+                ctx.set_transform(base * *transform);
+                ctx.fill_path(outline);
+                ctx.set_transform(base);
+            }
+            _ => {}
+        }
+    }
+    ctx.flush();
+    let mut pixmap = Pixmap::new(width.max(1), height.max(1));
+    ctx.render(pixmap.as_mut(), &mut vello_cpu::Resources::new());
+    match mask.kind {
+        kitab_pdf_scene::MaskKind::Luminosity => vello_cpu::Mask::new_luminance(&pixmap),
+        kitab_pdf_scene::MaskKind::Alpha => vello_cpu::Mask::new_alpha(&pixmap),
+    }
 }
 
 fn set_fill_rule(ctx: &mut RenderContext, rule: FillRule) {
