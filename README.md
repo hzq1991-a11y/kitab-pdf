@@ -26,8 +26,8 @@ crates/kitab-pdf-scene  PDF → 场景（P2 占位，接 hayro `Device`）
 | `text/*`（instances、ef 预测、字形段、颜色、meta） | 完成 | 与 HEPR 自己的解码器逐值对齐：61,235 个 origin 最大误差 < 1e-3 |
 | `lod-vector` / `lod-text` 索引 | 解析 + 校验（载荷不解码，见 §LOD） | 02 样本 v4 向量索引、01 样本文本索引 |
 | 渲染：文本页 | 完成 | `hep render` 出 1191×1684 PNG，与 hayro 参考渲染同版式；release 下 A4@2x 全页 5.0 ms、512 px 分块并行 7.0 ms（debug 306 ms，勿用 debug 判断容量） |
-| 渲染：填充 / 描边 / 光栅图 | 待接（fills 规格已提取，rasers 需解码 WebP/PNG/1-bit） | — |
-| GPUI 首帧 | 未开始 | — |
+| `textures/fill-*`（路径元数据 + q16dc 段） | 完成 | 03-forms 样本：10 条路径 / 64 段，字段颜色与透明度正确 |
+| 渲染：填充 | 完成 | `hep render` 出表单页（字段底色、勾选、单选点）；A4@2x 2.7 ms |`n| 渲染：描边 / 光栅图 | 待接（描边有 `stroke-endpoints.csq16` + `stroke-meta.bin`；光栅需解码 WebP/PNG/1-bit） | — |`n| GPUI 首帧 | 未开始 | — |
 
 ## 命令
 
