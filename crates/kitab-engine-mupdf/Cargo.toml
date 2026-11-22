@@ -1,0 +1,12 @@
+﻿[package]
+name = "kitab-engine-mupdf"
+description = "MuPDF as a kitab_ui::DocEngine, used as the per-page fallback for PDFs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
+kitab-ui = { path = "../../../spike/kitab/crates/kitab-ui" }
+kitab-mupdf = { path = "../../../spike/kitab/crates/kitab-mupdf" }

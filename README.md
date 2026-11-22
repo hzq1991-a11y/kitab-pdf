@@ -138,3 +138,9 @@ PDF 引擎按页决定归属：`PdfSceneEngine` 在打开时扫描每页 `/Annot
 假引擎测试：`crates/kitab-engine-pdf/tests/engine.rs`
 - `annotated_pages_go_to_the_fallback_engine`：03-forms 第 0 页（7 个 widget）→ 假引擎的 4×4 标记图；
 - `plain_pages_stay_with_the_pdf_engine`：01-text-outline 第 0 页 → 我方 595×842，且假引擎连 open 都没发生。
+## 渐变/着色（2026-11-22）
+
+PDF 的 `sh` 着色按 hayro 自己的做法处理：用 `EncodedShadingPattern::sample_texture` 在**页空间包围盒**上采样成 RGBA 纹理，
+再把纹理当作路径的 image paint（`kitab-render-cpu` 为此让 `Paint::Image` 也能填充路径，不只是画矩形）。
+`gradient-test.pdf`（手写轴向 + 径向着色）与 `hayro::render` 的对比：mean_abs **0.173**、over8/over32 **0.00%**。
+网格着色与函数着色同走这条纹理路径，所以不再需要按类型分支；纹理边长上限 2048，避免整页网格分配过大。

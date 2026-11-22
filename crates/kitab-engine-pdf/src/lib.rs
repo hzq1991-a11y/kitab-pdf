@@ -441,6 +441,12 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
         if self.pdf.fallback_reason(pdf_handle, req.page).is_some()
             && let Some(fallback_handle) = self.fallback_for(pdf_handle)
         {
+            if let Some(path) = std::env::var_os("KITAB_PDF_TRACE") {
+                use std::io::Write as _;
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    let _ = writeln!(file, "fallback page={} reason=appearances", req.page);
+                }
+            }
             if let Ok(Some(bitmap)) = self.fallback.render(fallback_handle, req) {
                 return Ok(Some(bitmap));
             }

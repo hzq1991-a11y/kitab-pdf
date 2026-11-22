@@ -7,7 +7,8 @@
 
 use gpui::{App, Application};
 use kitab_core::{DocInfo, ReadingState};
-use kitab_engine_pdf::PdfSceneEngine;
+use kitab_engine_mupdf::MupdfEngine;
+use kitab_engine_pdf::{PdfSceneEngine, RoutingEngine};
 use kitab_ui::library::{RecentItem, SessionTab};
 use kitab_ui::{DocEngine, Library, Settings};
 use std::path::{Path, PathBuf};
@@ -48,7 +49,10 @@ fn main() {
 
     let app = Application::new().with_assets(kitab_ui::Assets);
     app.run(move |cx: &mut App| {
-        let engine: Arc<dyn DocEngine> = Arc::new(PdfSceneEngine::new());
+        // PDFs go through hayro's scene compiler; pages whose widget appearances it cannot
+        // draw (form fields, annotations) are rendered by MuPDF instead (decisions D14).
+        let engine: Arc<dyn DocEngine> =
+            Arc::new(RoutingEngine::new(PdfSceneEngine::new(), MupdfEngine::default_threads()));
         let library: Arc<dyn Library> = Arc::new(MemoryLibrary);
         let settings = Settings::default();
         let theme = kitab_theme::builtin(&settings.theme)

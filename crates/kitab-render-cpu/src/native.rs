@@ -5,7 +5,7 @@
 //! page pixels with y down, so the only transform needed is a scale (plus a translation
 //! when rendering a tile).
 
-use kitab_pdf_scene::{FillRule, Item, PageScene, Paint};
+use kitab_pdf_scene::{FillRule, GradientKind, Item, PageScene, Paint};
 use vello_cpu::kurbo::{Affine, BezPath, Stroke};
 use vello_cpu::peniko::Color;
 use vello_cpu::{Pixmap, RenderContext};
@@ -129,18 +129,78 @@ fn set_fill_rule(ctx: &mut RenderContext, rule: FillRule) {
 }
 
 fn apply_paint(ctx: &mut RenderContext, paint: &Paint) {
-    if let Paint::Solid(color) = paint {
-        let [r, g, b, a] = color.rgba;
-        ctx.set_paint(Color::from_rgba8(
-            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
-        ));
+    match paint {
+        Paint::Solid(color) => {
+            let [r, g, b, a] = color.rgba;
+            ctx.set_paint(Color::from_rgba8(
+                (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ));
+        }
+        Paint::Gradient(gradient) => {
+            use vello_cpu::peniko::color::{AlphaColor, DynamicColor};
+            use vello_cpu::peniko::{ColorStop, ColorStops, Extend, Gradient};
+
+            let stops: Vec<ColorStop> = gradient
+                .stops
+                .iter()
+                .map(|stop| {
+                    let [r, g, b, a] = stop.color.rgba;
+                    let color = AlphaColor::from_rgba8(
+                        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    );
+                    ColorStop {
+                        offset: stop.offset,
+                        color: DynamicColor::from_alpha_color(color),
+                    }
+                })
+                .collect();
+            let mut scene_gradient = match gradient.kind {
+                GradientKind::Linear { start, end } => {
+                    Gradient::new_linear((start[0], start[1]), (end[0], end[1]))
+                }
+                GradientKind::Radial {
+                    start_center,
+                    start_radius,
+                    end_center,
+                    end_radius,
+                } => Gradient::new_two_point_radial(
+                    (start_center[0], start_center[1]),
+                    start_radius,
+                    (end_center[0], end_center[1]),
+                    end_radius,
+                ),
+            };
+            scene_gradient.stops = ColorStops::from(stops.as_slice());
+            scene_gradient.extend = if gradient.repeat {
+                Extend::Repeat
+            } else {
+                Extend::Pad
+            };
+            ctx.set_paint(scene_gradient);
+        }
+        Paint::Image {
+            width,
+            height,
+            rgba,
+            matrix,
+        } => set_image_paint(ctx, *width, *height, rgba, *matrix),
     }
 }
 
-fn draw_image(ctx: &mut RenderContext, width: u32, height: u32, rgba: &[u8], matrix: [f32; 6]) {
+/// Point the context at an image paint whose pixels map onto the page through `matrix`.
+fn set_image_paint(
+    ctx: &mut RenderContext,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    matrix: [f32; 6],
+) {
     let (width, height) = (width.max(1), height.max(1));
     let mut pixmap = Pixmap::new(width as u16, height as u16);
     pixmap.data_as_u8_slice_mut().copy_from_slice(rgba);
@@ -164,7 +224,11 @@ fn draw_image(ctx: &mut RenderContext, width: u32, height: u32, rgba: &[u8], mat
     ]);
     ctx.set_paint_transform(paint_transform);
     ctx.set_paint(brush);
+}
 
+fn draw_image(ctx: &mut RenderContext, width: u32, height: u32, rgba: &[u8], matrix: [f32; 6]) {
+    let (width, height) = (width.max(1), height.max(1));
+    set_image_paint(ctx, width, height, rgba, matrix);
     let (w, h) = (f64::from(width), f64::from(height));
     let mut quad = BezPath::new();
     for (corner, (x, y)) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].iter().enumerate() {

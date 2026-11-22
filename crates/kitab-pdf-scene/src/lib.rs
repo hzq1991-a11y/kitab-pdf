@@ -43,12 +43,57 @@ impl Color {
     }
 }
 
+/// One colour stop of a gradient.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientStop {
+    /// Position along the gradient axis, in `0..=1`.
+    pub offset: f32,
+    /// Colour at that position.
+    pub color: Color,
+}
+
+/// The geometry of a gradient, in page space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientKind {
+    /// A linear gradient from `start` to `end`.
+    Linear {
+        /// Axis start.
+        start: [f32; 2],
+        /// Axis end.
+        end: [f32; 2],
+    },
+    /// A radial gradient between two circles; equal centres give the concentric case.
+    Radial {
+        /// Start circle centre.
+        start_center: [f32; 2],
+        /// Start circle radius.
+        start_radius: f32,
+        /// End circle centre.
+        end_center: [f32; 2],
+        /// End circle radius.
+        end_radius: f32,
+    },
+}
+
+/// A sampled gradient: PDF shadings are functions, so the stops are sampled from them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    /// Geometry of the gradient, already in page space.
+    pub kind: GradientKind,
+    /// Colour stops in ascending offset order.
+    pub stops: Vec<GradientStop>,
+    /// Whether colours repeat or clamp outside the axis (PDF `Extend`).
+    pub repeat: bool,
+}
+
 /// How a path or glyph is painted.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Paint {
     /// A solid colour.
     Solid(Color),
-    /// A raster image: straight RGBA8 rows plus the matrix that maps its **unit square**
+    /// A sampled gradient.
+    Gradient(Gradient),
+    /// A raster image: straight RGBA8 rows plus the matrix that maps image **pixels**
     /// onto the page.
     Image {
         /// Pixel width.
@@ -57,7 +102,7 @@ pub enum Paint {
         height: u32,
         /// Straight, non-premultiplied RGBA8 rows.
         rgba: Vec<u8>,
-        /// Matrix mapping `(0,0)..(1,1)` onto the page.
+        /// Matrix mapping `(0,0)..(width,height)` pixel coordinates onto the page.
         matrix: [f32; 6],
     },
 }

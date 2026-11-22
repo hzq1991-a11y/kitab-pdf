@@ -91,3 +91,73 @@ fn draws_a_checkerboard_image() {
     assert_eq!(at(25, 55), 255, "bottom-left cell should be white");
     assert_eq!(at(55, 55), 0, "bottom-right cell should be black");
 }
+
+#[test]
+fn paints_a_linear_gradient() {
+    use kitab_pdf_scene::{Gradient, GradientKind, GradientStop};
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    path.line_to((100.0, 0.0));
+    path.line_to((100.0, 20.0));
+    path.line_to((0.0, 20.0));
+    path.close_path();
+    let red = Color {
+        rgba: [1.0, 0.0, 0.0, 1.0],
+    };
+    let blue = Color {
+        rgba: [0.0, 0.0, 1.0, 1.0],
+    };
+    let gradient = Gradient {
+        kind: GradientKind::Linear {
+            start: [0.0, 0.0],
+            end: [100.0, 0.0],
+        },
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: red,
+            },
+            GradientStop {
+                offset: 1.0,
+                color: blue,
+            },
+        ],
+        repeat: false,
+    };
+    let scene = PageScene {
+        width: 100.0,
+        height: 40.0,
+        items: vec![Item::Fill {
+            path,
+            paint: Paint::Gradient(gradient),
+            rule: FillRule::NonZero,
+        }],
+    };
+    let pixmap = render_scene(
+        &scene,
+        &SceneOptions {
+            scale: 1.0,
+            white_background: true,
+        },
+    );
+    let data = pixmap.data_as_u8_slice();
+    let at = |x: usize, y: usize| {
+        let offset = (y * 100 + x) * 4;
+        [data[offset], data[offset + 1], data[offset + 2]]
+    };
+    let left = at(4, 10);
+    let right = at(95, 10);
+    assert!(
+        left[0] > 200 && left[2] < 60,
+        "left edge should be red, got {left:?}"
+    );
+    assert!(
+        right[2] > 200 && right[0] < 60,
+        "right edge should be blue, got {right:?}"
+    );
+    let middle = at(50, 10);
+    assert!(
+        middle[0] > 40 && middle[0] < 220,
+        "middle should blend, got {middle:?}"
+    );
+}
