@@ -140,6 +140,8 @@ impl DocEngine for PdfSceneEngine {
             }
         }
         let scale = f64::from(req.scale.max(0.01));
+        // A tile is asked for in device pixels of the rotated page and must come back with
+        // exactly those dimensions: the UI blits it at (x, y) without rescaling.
         let pixmap = match (req.rotation % 360, req.tile) {
             // A tile is given in device pixels, so the region shrinks by the scale.
             (0, Some(tile)) => {
@@ -233,6 +235,30 @@ impl DocEngine for PdfSceneEngine {
             docs.remove(&doc);
         }
     }
+}
+
+/// Copy `pixmap` into a `width` x `height` pixmap, padding with white when it is smaller.
+///
+/// Region rendering rounds to whole device pixels, so a tile can come back one pixel narrow;
+/// the UI blits tiles at fixed offsets and cannot rescale them.
+fn crop_to(pixmap: vello_cpu::Pixmap, width: u32, height: u32) -> vello_cpu::Pixmap {
+    if u32::from(pixmap.width()) == width && u32::from(pixmap.height()) == height {
+        return pixmap;
+    }
+    let mut out = vello_cpu::Pixmap::new(width as u16, height as u16);
+    out.data_as_u8_slice_mut().fill(255);
+    let source_width = usize::from(pixmap.width()) * 4;
+    let target_width = width as usize * 4;
+    let rows = usize::from(pixmap.height()).min(height as usize);
+    let columns = source_width.min(target_width);
+    let source = pixmap.data_as_u8_slice();
+    let destination = out.data_as_u8_slice_mut();
+    for row in 0..rows {
+        let from = row * source_width;
+        let to = row * target_width;
+        destination[to..to + columns].copy_from_slice(&source[from..from + columns]);
+    }
+    out
 }
 
 /// Convert a vello pixmap (premultiplied RGBA, top row first) into kitab's `Bitmap` layout,

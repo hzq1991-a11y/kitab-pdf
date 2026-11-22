@@ -122,7 +122,10 @@ cargo run --release --bin hep -- render ..\spike\hep\01-text-outline-parsed-data
 - 引擎侧补充了 `KITAB_PDF_TRACE=<file>` 环境变量：每收到一次渲染请求就往该文件追加
   `page=… scale=… rotation=… tile=…`，便于核对 UI 到底要什么。实测打开后是 `page=0..2 scale≈2.2 tile=None`
   （整页请求，瓦片尚未触发）。
-- **未验证**：kitab-ui 的深缩放瓦片路径（页 > 40 MPix 才启用）。我在窗口里连发 ctrl+滚轮时出现过整页空白，
-  原因未定位——最可能是引擎按 `req.scale` 直接分配整页 pixmap（深缩放时上百 MB），也可能是瓦片请求与
-  整页请求混发时被 generation 丢弃。下一步：给引擎加像素预算（超过阈值就只接受 `tile` 请求，并用低倍
-  替身图），再复测深缩放。
+- **深缩放瓦片已验证**：A4 在 kitab 的最高倍率 6.4 只有 20.5 MPix，永远到不了 40 MPix 的瓦片阈值，
+  所以专门造了一张 A0 海报夹具（`pdf/spike/fixtures/a0-poster.pdf`，2384×3370 pt，手写 PDF，无压缩流）。
+  在 kitab-ui 里放大到 6.4 倍（329 MPix）后：`KITAB_PDF_TRACE` 显示引擎收到 `tile=Some(TilePx{512,512})`
+  请求，窗口里是**清晰的字形边缘**而不是 1.4 倍替身图的模糊图（见 `pdf/spike/results/kitab-ui-a0-zoomed.png`
+  与 `kitab-ui-a0-zoomed-pan.png`），滚动时内容连续。
+- 引擎侧为此做了两件事：瓦片区域渲染后按 `tile.w/h` **精确裁齐**（区域换算会差 1 px，UI 是按固定偏移
+  直接贴图、不会缩放）；`tests/engine.rs` 新增"4 倍下偏移瓦片与整页裁剪逐点一致"的用例。
