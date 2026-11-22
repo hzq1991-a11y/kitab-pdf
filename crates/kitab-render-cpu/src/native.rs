@@ -59,6 +59,23 @@ fn render_with_transform(
 ) -> Pixmap {
     let mut ctx = RenderContext::new(width, height);
     let mut resources = vello_cpu::Resources::new();
+    paint_scene(&mut ctx, page, options, width, height, base, &mut resources);
+    let mut pixmap = Pixmap::new(width.max(1), height.max(1));
+    ctx.render(pixmap.as_mut(), &mut resources);
+    pixmap
+}
+
+/// Draw every item of `page` into `ctx`; shared by the pixmap and buffer entry points.
+fn paint_scene(
+    ctx: &mut RenderContext,
+    page: &PageScene,
+    options: &SceneOptions,
+    width: u16,
+    height: u16,
+    base: Affine,
+    resources: &mut vello_cpu::Resources,
+) {
+    let _ = &resources;
 
     if options.white_background {
         ctx.set_paint(Color::WHITE);
@@ -75,12 +92,12 @@ fn render_with_transform(
     for item in &page.items {
         match item {
             Item::Fill { path, paint, rule } => {
-                apply_paint(&mut ctx, paint);
-                set_fill_rule(&mut ctx, *rule);
+                apply_paint(ctx, paint);
+                set_fill_rule(ctx, *rule);
                 ctx.fill_path(path);
             }
             Item::Stroke { path, paint, width } => {
-                apply_paint(&mut ctx, paint);
+                apply_paint(ctx, paint);
                 ctx.set_stroke(Stroke::new(*width));
                 ctx.stroke_path(path);
             }
@@ -89,7 +106,7 @@ fn render_with_transform(
                 transform,
                 paint,
             } => {
-                apply_paint(&mut ctx, paint);
+                apply_paint(ctx, paint);
                 ctx.set_transform(base * *transform);
                 ctx.fill_path(outline);
                 ctx.set_transform(base);
@@ -100,7 +117,7 @@ fn render_with_transform(
                 rgba,
                 matrix,
             } => {
-                draw_image(&mut ctx, *image_width, *image_height, rgba, *matrix);
+                draw_image(ctx, *image_width, *image_height, rgba, *matrix);
             }
             Item::PushClip(path) => {
                 // Clips arrive in page space, so they go through the same base transform.
@@ -131,9 +148,56 @@ fn render_with_transform(
         }
     }
     ctx.flush();
-    let mut pixmap = Pixmap::new(width.max(1), height.max(1));
-    ctx.render(pixmap.as_mut(), &mut resources);
-    pixmap
+}
+
+/// Render a whole page straight into a caller-owned BGRA-sized buffer.
+///
+/// Skipping the `Pixmap` return lets the engine move the same allocation into kitab's
+/// `Bitmap`, which saves a full copy of a page 鈥?96 MB at the pixel budget.
+pub fn render_into(page: &PageScene, options: &SceneOptions, buffer: &mut [u8]) -> (u16, u16) {
+    let width = (f64::from(page.width) * options.scale).round().clamp(1.0, 65_535.0) as u16;
+    let height = (f64::from(page.height) * options.scale).round().clamp(1.0, 65_535.0) as u16;
+    draw_into(page, options, width, height, Affine::scale(options.scale), buffer);
+    (width, height)
+}
+
+/// Render a region (a tile) into a caller-owned buffer of the region's size.
+pub fn render_region_into(page: &PageScene, options: &SceneOptions, region: Region, buffer: &mut [u8]) -> (u16, u16) {
+    let (x0, y0, x1, y1) = region;
+    let width = ((x1 - x0) * options.scale).round().max(1.0) as u16;
+    let height = ((y1 - y0) * options.scale).round().max(1.0) as u16;
+    let transform = Affine::scale(options.scale) * Affine::translate((-x0, -y0));
+    draw_into(page, options, width, height, transform, buffer);
+    (width, height)
+}
+
+/// Shared drawing loop for the pixmap and caller-owned-buffer entry points.
+fn draw_into(
+    page: &PageScene,
+    options: &SceneOptions,
+    width: u16,
+    height: u16,
+    base: Affine,
+    buffer: &mut [u8],
+) {
+    let mut ctx = RenderContext::new(width, height);
+    let mut resources = vello_cpu::Resources::new();
+    if options.white_background {
+        ctx.set_paint(Color::WHITE);
+        ctx.fill_rect(&vello_cpu::kurbo::Rect::new(
+            0.0,
+            0.0,
+            f64::from(width),
+            f64::from(height),
+        ));
+    }
+    paint_scene(&mut ctx, page, options, width, height, base, &mut resources);
+    ctx.flush();
+    let needed = usize::from(width) * usize::from(height) * 4;
+    let Some(pixmap) = vello_cpu::PixmapMut::new(width, height, &mut buffer[..needed]) else {
+        return;
+    };
+    ctx.render(pixmap, &mut resources);
 }
 
 /// Rasterize a soft mask into device-space coverage.

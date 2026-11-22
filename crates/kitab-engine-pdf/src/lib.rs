@@ -182,7 +182,7 @@ impl DocEngine for PdfSceneEngine {
         let scale = f64::from(req.scale.max(0.01));
         // A tile is asked for in device pixels of the rotated page and must come back with
         // exactly those dimensions: the UI blits it at (x, y) without rescaling.
-        let pixmap = match (req.rotation % 360, req.tile) {
+        let bitmap = match (req.rotation % 360, req.tile) {
             // A tile is given in device pixels, so the region shrinks by the scale.
             (0, Some(tile)) => {
                 let region = (
@@ -201,11 +201,11 @@ impl DocEngine for PdfSceneEngine {
                 );
                 // Rounding the region can land one pixel off; the UI blits tiles at fixed
                 // offsets and cannot rescale them.
-                crop_to(pixmap, tile.w, tile.h)
+                into_bitmap(crop_to(pixmap, tile.w, tile.h))
             }
-            _ => capped_render(&scene, scale),
+            _ => render_page_bitmap(&scene, scale),
         };
-        Ok(Some(to_bitmap(&pixmap)))
+        Ok(Some(bitmap))
     }
 
     fn set_generation(&self, doc: DocHandle, generation: u64) {
@@ -342,14 +342,14 @@ fn has_annotation_appearance(raw: &kitab_pdf_scene::hayro_syntax::object::Dict<'
 /// which is the same pixels with red and blue swapped (BGRA).
 pub fn to_bitmap(pixmap: &vello_cpu::Pixmap) -> Bitmap {
     let (width, height) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
-    let source = pixmap.data_as_u8_slice();
-    let mut bgra = vec![0u8; source.len()];
-    for (index, pixel) in source.chunks_exact(4).enumerate() {
-        let offset = index * 4;
-        bgra[offset] = pixel[2];
-        bgra[offset + 1] = pixel[1];
-        bgra[offset + 2] = pixel[0];
-        bgra[offset + 3] = pixel[3];
+    // The renderer always paints on white, so every pixel is opaque and premultiplied alpha
+    // equals straight alpha: only the channel order has to change. Copy once and swap in
+    // place, as 32-bit stores rather than four byte writes per pixel.
+    let mut bgra = pixmap.data_as_u8_slice().to_vec();
+    for pixel in bgra.chunks_exact_mut(4) {
+        let red = pixel[0];
+        pixel[0] = pixel[2];
+        pixel[2] = red;
     }
     Bitmap {
         width,
@@ -357,6 +357,30 @@ pub fn to_bitmap(pixmap: &vello_cpu::Pixmap) -> Bitmap {
         bgra,
     }
 }
+/// Swap the red and blue channels of a straight-alpha RGBA buffer, as 32-bit words so the
+/// compiler vectorises it.
+fn swap_red_blue(buffer: &mut [u8]) {
+    for word in buffer.chunks_exact_mut(4) {
+        let value = u32::from_ne_bytes([word[0], word[1], word[2], word[3]]);
+        let swapped = (value & 0xFF00_FF00) | ((value >> 16) & 0xFF) | ((value & 0xFF) << 16);
+        word.copy_from_slice(&swapped.to_ne_bytes());
+    }
+}
+
+/// Convert a pixmap into kitab's `Bitmap` without copying the pixels a second time.
+fn into_bitmap(pixmap: vello_cpu::Pixmap) -> Bitmap {
+    let (width, height) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
+    // `take_rgba8` hands back the renderer's own buffer, so the only pass left is the channel
+    // swap. Pages are painted on white, so asking for straight alpha costs nothing extra.
+    let mut bgra = pixmap.take_rgba8(vello_cpu::peniko::ImageAlphaType::Alpha);
+    swap_red_blue(&mut bgra);
+    Bitmap {
+        width,
+        height,
+        bgra,
+    }
+}
+
 /// Which engine owns a document handle.
 enum Owner {
     /// Rendered by [`PdfSceneEngine`].
@@ -827,19 +851,26 @@ fn compiled_scene(doc: &Doc, page: u32) -> Result<Arc<kitab_pdf_scene::PageScene
 /// reader shows as a blank page while it renders. The UI switches to sharp 512 px tiles past
 /// 40 MPix anyway, so capping only trades a little softness for a frame that arrives.
 const MAX_PAGE_PIXELS: f64 = 24_000_000.0;
-
-fn capped_render(scene: &kitab_pdf_scene::PageScene, scale: f64) -> vello_cpu::Pixmap {
+fn render_page_bitmap(scene: &kitab_pdf_scene::PageScene, scale: f64) -> Bitmap {
     let width = f64::from(scene.width) * scale;
     let height = f64::from(scene.height) * scale;
-    if width * height <= MAX_PAGE_PIXELS {
-        return render_scene(scene, &SceneOptions { scale, white_background: true });
-    }
-    let shrink = (MAX_PAGE_PIXELS / (width * height)).sqrt();
-    // The UI stretches whatever it gets to the page rectangle, so returning the smaller
-    // picture is enough: scaling it back up here would cost the memory this cap avoids.
-    render_scene(
+    // The UI stretches whatever it gets to the page rectangle, so shrinking here is enough:
+    // scaling the picture back up would cost the memory this cap exists to avoid.
+    let scale = if width * height <= MAX_PAGE_PIXELS {
+        scale
+    } else {
+        scale * (MAX_PAGE_PIXELS / (width * height)).sqrt()
+    };
+    let width = ((f64::from(scene.width) * scale).round() as u32).max(1);
+    let height = ((f64::from(scene.height) * scale).round() as u32).max(1);
+    // The renderer writes straight into the buffer kitab receives, so no page-sized copy is
+    // made anywhere between the rasterizer and the texture upload.
+    let mut bgra = vec![0u8; width as usize * height as usize * 4];
+    kitab_render_cpu::native::render_into(
         scene,
-        &SceneOptions { scale: scale * shrink, white_background: true },
-    )
+        &SceneOptions { scale, white_background: true },
+        &mut bgra,
+    );
+    swap_red_blue(&mut bgra);
+    Bitmap { width, height, bgra }
 }
-
