@@ -234,3 +234,192 @@ fn tile_offsets_match_the_page_at_high_zoom() {
     );
     engine.close(handle);
 }
+
+/// A fallback engine that paints a 4x4 marker, so a test can tell who rendered a page.
+#[derive(Default, Clone)]
+struct MarkerEngine {
+    opened: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
+    rendered: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl DocEngine for MarkerEngine {
+    fn open(
+        &self,
+        path: &std::path::Path,
+        _password: Option<&str>,
+    ) -> Result<(kitab_ui::DocHandle, kitab_core::DocInfo), kitab_core::OpenError> {
+        self.opened.lock().unwrap().push(path.to_path_buf());
+        Ok((
+            900,
+            kitab_core::DocInfo {
+                format: kitab_core::Format::Pdf,
+                title: None,
+                author: None,
+                page_count: 1,
+                page_sizes: vec![kitab_core::SizePt { w: 10.0, h: 10.0 }],
+                outline: Vec::new(),
+                permissions: kitab_core::Permissions::default(),
+                encryption: None,
+                repaired: true,
+                reflowable: false,
+                right_to_left: false,
+                page_labels: None,
+            },
+        ))
+    }
+
+    fn render(
+        &self,
+        _doc: kitab_ui::DocHandle,
+        req: kitab_core::RenderRequest,
+    ) -> Result<Option<kitab_core::Bitmap>, String> {
+        self.rendered.lock().unwrap().push(req.page);
+        Ok(Some(kitab_core::Bitmap {
+            width: 4,
+            height: 4,
+            bgra: vec![10, 20, 30, 255].repeat(16),
+        }))
+    }
+
+    fn set_generation(&self, _doc: kitab_ui::DocHandle, _generation: u64) {}
+
+    fn links(&self, _doc: kitab_ui::DocHandle, _page: u32) -> Vec<kitab_core::Link> {
+        Vec::new()
+    }
+
+    fn find(
+        &self,
+        _doc: kitab_ui::DocHandle,
+        _query: &str,
+        _options: kitab_core::FindOptions,
+        _on_hit: &mut dyn FnMut(kitab_core::FindHit) -> bool,
+    ) {
+    }
+
+    fn find_page(
+        &self,
+        _doc: kitab_ui::DocHandle,
+        _page: u32,
+        _query: &str,
+        _options: kitab_core::FindOptions,
+    ) -> Vec<kitab_core::FindHit> {
+        Vec::new()
+    }
+
+    fn page_chars(&self, _doc: kitab_ui::DocHandle, _page: u32) -> Vec<kitab_core::TextChar> {
+        Vec::new()
+    }
+
+    fn page_text(&self, _doc: kitab_ui::DocHandle, _page: u32) -> Option<String> {
+        None
+    }
+
+    fn extract_pages(
+        &self,
+        _src: &std::path::Path,
+        _password: Option<&str>,
+        _pages: &[u32],
+        _out: &std::path::Path,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        _inputs: &[(std::path::PathBuf, Option<String>)],
+        _out: &std::path::Path,
+    ) -> Result<u32, String> {
+        Ok(0)
+    }
+
+    fn close(&self, _doc: kitab_ui::DocHandle) {}
+}
+
+fn fixture_named(name: &str) -> Option<std::path::PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../spike/kitab/tests/fixtures/pdf")
+        .join(name);
+    if path.is_file() { Some(path) } else { None }
+}
+
+fn render_page(
+    engine: &kitab_engine_pdf::RoutingEngine<MarkerEngine>,
+    handle: kitab_ui::DocHandle,
+) -> kitab_core::Bitmap {
+    engine
+        .render(
+            handle,
+            RenderRequest {
+                page: 0,
+                scale: 1.0,
+                rotation: 0,
+                tile: None,
+                generation: 0,
+            },
+        )
+        .unwrap()
+        .expect("a page renders")
+}
+
+#[test]
+fn annotated_pages_go_to_the_fallback_engine() {
+    let Some(path) = fixture_named("03-forms.pdf") else {
+        return;
+    };
+    let marker = MarkerEngine::default();
+    let engine = kitab_engine_pdf::RoutingEngine::new(PdfSceneEngine::new(), marker.clone());
+    let (handle, info) = engine.open(&path, None).unwrap();
+    assert_eq!(info.page_count, 1);
+
+    let bitmap = render_page(&engine, handle);
+    assert_eq!(
+        (bitmap.width, bitmap.height),
+        (4, 4),
+        "the fallback engine should have drawn this page"
+    );
+    assert!(marker.rendered.lock().unwrap().contains(&0));
+    engine.close(handle);
+}
+
+#[test]
+fn plain_pages_stay_with_the_pdf_engine() {
+    let Some(path) = fixture_named("01-text-outline.pdf") else {
+        return;
+    };
+    let marker = MarkerEngine::default();
+    let engine = kitab_engine_pdf::RoutingEngine::new(PdfSceneEngine::new(), marker.clone());
+    let (handle, _info) = engine.open(&path, None).unwrap();
+
+    let bitmap = render_page(&engine, handle);
+    assert_eq!(
+        (bitmap.width, bitmap.height),
+        (595, 842),
+        "the PDF engine should have drawn this page"
+    );
+    assert!(
+        marker.rendered.lock().unwrap().is_empty(),
+        "nothing should reach the fallback"
+    );
+    assert!(
+        marker.opened.lock().unwrap().is_empty(),
+        "the fallback should not even open"
+    );
+    engine.close(handle);
+}
+#[test]
+fn reports_which_pages_need_the_fallback() {
+    let Some(path) = fixture_named("03-forms.pdf") else {
+        return;
+    };
+    let engine = PdfSceneEngine::new();
+    let (handle, _info) = engine.open(&path, None).unwrap();
+    eprintln!(
+        "path={:?} reason={:?}",
+        engine.path_of(handle),
+        engine.fallback_reason(handle, 0)
+    );
+    assert!(
+        engine.fallback_reason(handle, 0).is_some(),
+        "03-forms page 0 carries widget annotations"
+    );
+}

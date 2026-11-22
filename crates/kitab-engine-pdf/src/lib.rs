@@ -27,6 +27,11 @@ struct Doc {
     pdf: Pdf,
     info: DocInfo,
     generation: AtomicU64,
+    /// Where the file came from, so the router can open the same page in the fallback
+    /// engine.
+    path: PathBuf,
+    /// One flag per page: the page has annotations, whose appearances hayro does not draw.
+    annotated_pages: Vec<bool>,
 }
 
 /// Renders PDFs through `kitab-pdf-scene` instead of MuPDF.
@@ -44,6 +49,25 @@ impl PdfSceneEngine {
 
     fn doc(&self, handle: DocHandle) -> Option<Arc<Doc>> {
         self.docs.lock().ok()?.get(&handle).cloned()
+    }
+
+    /// Where the document behind `handle` came from.
+    pub fn path_of(&self, handle: DocHandle) -> Option<PathBuf> {
+        self.doc(handle).map(|doc| doc.path.clone())
+    }
+
+    /// Why page `page` should be rendered by another engine, if it should.
+    ///
+    /// Today that means the page carries annotations and hayro does not draw their
+    /// appearances; the router then hands the page to MuPDF (decisions D14).
+    pub fn fallback_reason(&self, handle: DocHandle, page: u32) -> Option<&'static str> {
+        let doc = self.doc(handle)?;
+        let annotated = doc
+            .annotated_pages
+            .get(page as usize)
+            .copied()
+            .unwrap_or(false);
+        annotated.then_some("annotations")
     }
 
     fn insert(&self, doc: Arc<Doc>) -> DocHandle {
@@ -107,10 +131,20 @@ impl DocEngine for PdfSceneEngine {
             right_to_left: false,
             page_labels: None,
         };
+        // hayro does not interpret annotations, so a page that carries them loses its
+        // widget appearances. Flag those pages: the router renders them with MuPDF, and a
+        // standalone engine still draws the page content.
+        let annotated_pages: Vec<bool> = pdf
+            .pages()
+            .iter()
+            .map(|page| has_widget_annotations(page.raw()))
+            .collect();
         let doc = Arc::new(Doc {
             pdf,
             info: info.clone(),
             generation: AtomicU64::new(0),
+            path: path.to_path_buf(),
+            annotated_pages,
         });
         Ok((self.insert(doc), info))
     }
@@ -151,14 +185,17 @@ impl DocEngine for PdfSceneEngine {
                     f64::from(tile.x + tile.w) / scale,
                     f64::from(tile.y + tile.h) / scale,
                 );
-                render_scene_region(
+                let pixmap = render_scene_region(
                     &scene,
                     &SceneOptions {
                         scale,
                         white_background: true,
                     },
                     region,
-                )
+                );
+                // Rounding the region can land one pixel off; the UI blits tiles at fixed
+                // offsets and cannot rescale them.
+                crop_to(pixmap, tile.w, tile.h)
             }
             _ => render_scene(
                 &scene,
@@ -261,6 +298,23 @@ fn crop_to(pixmap: vello_cpu::Pixmap, width: u32, height: u32) -> vello_cpu::Pix
     out
 }
 
+/// Whether a page carries widget annotations, whose appearances hayro does not draw.
+///
+/// Link annotations do not count: they have no appearance, so the page renders the same
+/// without them and does not need the fallback engine.
+fn has_widget_annotations(raw: &kitab_pdf_scene::hayro_syntax::object::Dict<'_>) -> bool {
+    use kitab_pdf_scene::hayro_syntax::object::{Array, Dict, Name};
+
+    let Some(annots) = raw.get::<Array<'_>>(b"Annots") else {
+        return false;
+    };
+    annots.iter::<Dict<'_>>().any(|annot| {
+        annot
+            .get::<Name<'_>>(b"Subtype")
+            .is_some_and(|name| name.as_str() == "Widget")
+    })
+}
+
 /// Convert a vello pixmap (premultiplied RGBA, top row first) into kitab's `Bitmap` layout,
 /// which is the same pixels with red and blue swapped (BGRA).
 pub fn to_bitmap(pixmap: &vello_cpu::Pixmap) -> Bitmap {
@@ -297,6 +351,8 @@ pub struct RoutingEngine<F: DocEngine> {
     pdf: PdfSceneEngine,
     fallback: F,
     owners: Mutex<HashMap<DocHandle, Owner>>,
+    /// Fallback handles, opened on demand the first time a PDF page needs them.
+    fallback_docs: Mutex<HashMap<PathBuf, DocHandle>>,
 }
 
 impl<F: DocEngine> RoutingEngine<F> {
@@ -306,7 +362,27 @@ impl<F: DocEngine> RoutingEngine<F> {
             pdf,
             fallback,
             owners: Mutex::new(HashMap::new()),
+            fallback_docs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The fallback engine's handle for the PDF behind `doc`, opened on first use.
+    ///
+    /// Pages that need appearances hayro cannot draw (annotations, decisions D14) are
+    /// rendered by the fallback engine instead, so the reader never shows a page without
+    /// its form fields.
+    fn fallback_for(&self, doc: DocHandle) -> Option<DocHandle> {
+        let path = self.pdf.path_of(doc)?;
+        if let Ok(docs) = self.fallback_docs.lock()
+            && let Some(handle) = docs.get(&path)
+        {
+            return Some(*handle);
+        }
+        let (handle, _info) = self.fallback.open(&path, None).ok()?;
+        if let Ok(mut docs) = self.fallback_docs.lock() {
+            docs.insert(path, handle);
+        }
+        Some(handle)
     }
 
     fn remember(&self, handle: DocHandle, owner: Owner) {
@@ -323,7 +399,7 @@ impl<F: DocEngine> RoutingEngine<F> {
             .unwrap_or(false)
     }
 
-    fn fallback_handle(handle: DocHandle) -> DocHandle {
+    fn strip_pdf_bit(handle: DocHandle) -> DocHandle {
         handle & !PDF_BIT
     }
 
@@ -356,17 +432,26 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
     }
 
     fn render(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String> {
-        if self.is_pdf(doc) {
-            self.pdf.render(Self::fallback_handle(doc), req)
-        } else {
-            self.fallback.render(doc, req)
+        if !self.is_pdf(doc) {
+            return self.fallback.render(doc, req);
         }
+        let pdf_handle = Self::strip_pdf_bit(doc);
+        // A page whose appearances hayro cannot draw is rendered by the fallback engine, so
+        // form widgets and annotations keep showing up (decisions D14).
+        if self.pdf.fallback_reason(pdf_handle, req.page).is_some()
+            && let Some(fallback_handle) = self.fallback_for(pdf_handle)
+        {
+            if let Ok(Some(bitmap)) = self.fallback.render(fallback_handle, req) {
+                return Ok(Some(bitmap));
+            }
+        }
+        self.pdf.render(pdf_handle, req)
     }
 
     fn set_generation(&self, doc: DocHandle, generation: u64) {
         if self.is_pdf(doc) {
             self.pdf
-                .set_generation(Self::fallback_handle(doc), generation);
+                .set_generation(Self::strip_pdf_bit(doc), generation);
         } else {
             self.fallback.set_generation(doc, generation);
         }
@@ -374,7 +459,7 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
 
     fn links(&self, doc: DocHandle, page: u32) -> Vec<Link> {
         if self.is_pdf(doc) {
-            self.pdf.links(Self::fallback_handle(doc), page)
+            self.pdf.links(Self::strip_pdf_bit(doc), page)
         } else {
             self.fallback.links(doc, page)
         }
@@ -389,7 +474,7 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
     ) {
         if self.is_pdf(doc) {
             self.pdf
-                .find(Self::fallback_handle(doc), query, options, on_hit);
+                .find(Self::strip_pdf_bit(doc), query, options, on_hit);
         } else {
             self.fallback.find(doc, query, options, on_hit);
         }
@@ -404,7 +489,7 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
     ) -> Vec<FindHit> {
         if self.is_pdf(doc) {
             self.pdf
-                .find_page(Self::fallback_handle(doc), page, query, options)
+                .find_page(Self::strip_pdf_bit(doc), page, query, options)
         } else {
             self.fallback.find_page(doc, page, query, options)
         }
@@ -412,7 +497,7 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
 
     fn page_chars(&self, doc: DocHandle, page: u32) -> Vec<TextChar> {
         if self.is_pdf(doc) {
-            self.pdf.page_chars(Self::fallback_handle(doc), page)
+            self.pdf.page_chars(Self::strip_pdf_bit(doc), page)
         } else {
             self.fallback.page_chars(doc, page)
         }
@@ -420,7 +505,7 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
 
     fn page_text(&self, doc: DocHandle, page: u32) -> Option<String> {
         if self.is_pdf(doc) {
-            self.pdf.page_text(Self::fallback_handle(doc), page)
+            self.pdf.page_text(Self::strip_pdf_bit(doc), page)
         } else {
             self.fallback.page_text(doc, page)
         }
@@ -443,7 +528,7 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
 
     fn relayout(&self, doc: DocHandle, layout: BookLayout) -> Result<DocInfo, String> {
         if self.is_pdf(doc) {
-            self.pdf.relayout(Self::fallback_handle(doc), layout)
+            self.pdf.relayout(Self::strip_pdf_bit(doc), layout)
         } else {
             self.fallback.relayout(doc, layout)
         }
@@ -451,7 +536,7 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
 
     fn close(&self, doc: DocHandle) {
         if self.is_pdf(doc) {
-            self.pdf.close(Self::fallback_handle(doc));
+            self.pdf.close(Self::strip_pdf_bit(doc));
         } else {
             self.fallback.close(doc);
         }

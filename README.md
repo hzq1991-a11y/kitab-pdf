@@ -129,3 +129,12 @@ cargo run --release --bin hep -- render ..\spike\hep\01-text-outline-parsed-data
   与 `kitab-ui-a0-zoomed-pan.png`），滚动时内容连续。
 - 引擎侧为此做了两件事：瓦片区域渲染后按 `tile.w/h` **精确裁齐**（区域换算会差 1 px，UI 是按固定偏移
   直接贴图、不会缩放）；`tests/engine.rs` 新增"4 倍下偏移瓦片与整页裁剪逐点一致"的用例。
+## 同页回退（D14，2026-11-22）
+
+PDF 引擎按页决定归属：`PdfSceneEngine` 在打开时扫描每页 `/Annots`，只把含 `/Subtype /Widget` 的页标为
+"需要回退"（链接注释不算）。`RoutingEngine::render` 遇到这类页时，懒打开同一文件到 MuPDF 引擎并用它渲染该页；
+其余页仍由 hayro 场景渲染。回退打不开就静默退回，页面至少有正文。
+
+假引擎测试：`crates/kitab-engine-pdf/tests/engine.rs`
+- `annotated_pages_go_to_the_fallback_engine`：03-forms 第 0 页（7 个 widget）→ 假引擎的 4×4 标记图；
+- `plain_pages_stay_with_the_pdf_engine`：01-text-outline 第 0 页 → 我方 595×842，且假引擎连 open 都没发生。
