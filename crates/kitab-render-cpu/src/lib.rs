@@ -14,6 +14,7 @@ pub mod plan;
 use kitab_hep::scene::{DecodedScene, RunKind, Text};
 use vello_cpu::kurbo::{Affine, BezPath};
 use vello_cpu::peniko::Color;
+use vello_cpu::peniko::Fill;
 use vello_cpu::{Pixmap, RenderContext, Resources};
 
 pub use plan::{DrawItem, RenderPlan};
@@ -196,7 +197,8 @@ pub fn render_page_tiled(
             let tile_width = tile.min(u32::from(width - x0)) as u16;
             let tile_height = tile.min(u32::from(height - y0)) as u16;
             let transform = Affine::translate((-f64::from(x0), -f64::from(y0)));
-            let pixmap = render_plan_with(&plan, scene, options, tile_width, tile_height, transform);
+            let pixmap =
+                render_plan_with(&plan, scene, options, tile_width, tile_height, transform);
             ((x0, y0), pixmap)
         })
         .collect();
@@ -262,18 +264,62 @@ fn render_plan_with(
                     draw_text(&mut ctx, text, item.first, item.count);
                 }
             }
-            // Fills, strokes and rasters are added once their section decoders land.
-            RunKind::Fill
-            | RunKind::Stroke
-            | RunKind::Raster
-            | RunKind::GradientFill
-            | RunKind::GradientStroke => {}
+            RunKind::Fill => {
+                if let Some(fills) = &scene.fills {
+                    draw_fills(&mut ctx, fills, item.first, item.count);
+                }
+            }
+            // Strokes and rasters are added once their section decoders land.
+            RunKind::Stroke | RunKind::Raster | RunKind::GradientFill | RunKind::GradientStroke => {
+            }
         }
     }
     ctx.flush();
     let mut pixmap = Pixmap::new(width.max(1), height.max(1));
     ctx.render(pixmap.as_mut(), &mut resources);
     pixmap
+}
+
+/// Draw `count` filled paths starting at `first`.
+fn draw_fills(ctx: &mut RenderContext, fills: &kitab_hep::scene::Fills, first: u32, count: u32) {
+    let end = (first + count).min(fills.paths.len() as u32);
+    for index in first..end {
+        let Some(path) = fills.paths.get(index as usize) else {
+            continue;
+        };
+        let segments = fills.path_segments(path);
+        if segments.is_empty() {
+            continue;
+        }
+        let mut bezier = BezPath::new();
+        let mut started = false;
+        for segment in segments {
+            let (x0, y0) = (f64::from(segment.a[0]), f64::from(segment.a[1]));
+            if !started {
+                bezier.move_to((x0, y0));
+                started = true;
+            }
+            let end_point = (f64::from(segment.b[0]), f64::from(segment.b[1]));
+            if segment.b[2] >= 0.5 {
+                let control = (f64::from(segment.a[2]), f64::from(segment.a[3]));
+                bezier.quad_to(control, end_point);
+            } else {
+                bezier.line_to(end_point);
+            }
+        }
+        ctx.set_fill_rule(match path.fill_rule {
+            kitab_hep::scene::clip::FillRule::NonZero => Fill::NonZero,
+            kitab_hep::scene::clip::FillRule::EvenOdd => Fill::EvenOdd,
+        });
+        let [r, g, b, a] = path.color;
+        ctx.set_paint(Color::from_rgba8(
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ));
+        ctx.fill_path(&bezier);
+    }
 }
 
 fn draw_text(ctx: &mut RenderContext, text: &Text, first: u32, count: u32) {

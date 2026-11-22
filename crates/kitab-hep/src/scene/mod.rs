@@ -6,6 +6,7 @@
 
 pub mod clip;
 pub mod draw_runs;
+pub mod fills;
 pub mod lod;
 pub mod manifest;
 pub mod paint_graph;
@@ -14,6 +15,7 @@ pub mod text;
 
 pub use clip::{ClipPath, ClipPaths, D512_SCALE, FillRule};
 pub use draw_runs::{DrawRun, DrawRuns, RunKind};
+pub use fills::{FillPath, Fills};
 pub use lod::Lod;
 pub use manifest::{Manifest, SceneManifest, SectionDesc};
 pub use paint_graph::{BlendMode, Bounds, Group, MaskSubtype, PaintGraph, PaintNode, SoftMask};
@@ -40,6 +42,8 @@ pub struct DecodedScene {
     pub text: Option<Text>,
     /// LOD indexes, when present.
     pub lod: Option<Lod>,
+    /// Filled paths, when present.
+    pub fills: Option<Fills>,
 }
 
 impl DecodedScene {
@@ -113,6 +117,7 @@ impl DecodedScene {
 
         let text = Text::load(file, &manifest)?;
         let lod = Lod::load(file, &manifest)?;
+        let fills = Fills::load(file, &manifest)?;
 
         Ok(Self {
             manifest,
@@ -122,6 +127,7 @@ impl DecodedScene {
             paint_graph,
             text,
             lod,
+            fills,
         })
     }
 

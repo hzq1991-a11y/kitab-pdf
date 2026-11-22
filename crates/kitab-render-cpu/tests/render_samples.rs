@@ -130,10 +130,15 @@ fn rendering_is_deterministic() {
 
 #[test]
 fn tiled_render_matches_full_page() {
-    let Some(archive) = sample("01-text-outline-parsed-data.hep") else { return };
+    let Some(archive) = sample("01-text-outline-parsed-data.hep") else {
+        return;
+    };
     let file = HepFile::parse(&archive).unwrap();
     let scene = DecodedScene::load(&file).unwrap();
-    let options = RenderOptions { scale: 1.0, white_background: true };
+    let options = RenderOptions {
+        scale: 1.0,
+        white_background: true,
+    };
     let full = render_page(&scene, 0, &options).unwrap();
     for tile in [64u16, 128, 512] {
         let tiled = kitab_render_cpu::render_page_tiled(&scene, 0, &options, tile).unwrap();
@@ -143,8 +148,55 @@ fn tiled_render_matches_full_page() {
         let b = tiled.data_as_u8_slice();
         let differing = a.iter().zip(b).filter(|(x, y)| x != y).count();
         // Tile seams may differ by a subpixel of antialiasing, nothing more.
-        assert!(differing * 1_000 < a.len(), "tile {tile}: {differing} of {} bytes differ", a.len());
+        assert!(
+            differing * 1_000 < a.len(),
+            "tile {tile}: {differing} of {} bytes differ",
+            a.len()
+        );
     }
+}
+
+#[test]
+fn form_page_draws_filled_fields() {
+    let Some(archive) = sample("03-forms-parsed-data.hep") else {
+        return;
+    };
+    let file = HepFile::parse(&archive).unwrap();
+    let scene = DecodedScene::load(&file).unwrap();
+    let fills = scene.fills.as_ref().expect("forms have fills");
+    assert_eq!(fills.paths.len(), 10);
+    assert_eq!(fills.segments.len(), 64);
+    // The first field background is a light blue: blue > red, and neither is black.
+    let first = fills
+        .paths
+        .iter()
+        .find(|path| path.segment_count >= 4)
+        .expect("a rectangle");
+    assert!(
+        first.color[2] > first.color[0],
+        "expected a blue tint, got {:?}",
+        first.color
+    );
+    assert!(first.color[3] > 0.5, "alpha {:?}", first.color[3]);
+
+    let pixmap = render_page(
+        &scene,
+        0,
+        &RenderOptions {
+            scale: 1.0,
+            white_background: true,
+        },
+    )
+    .unwrap();
+    let (inked, total) = inked_pixels(&pixmap);
+    let ratio = inked as f64 / total as f64;
+    assert!(ratio > 0.02, "form page only {:.2}% inked", ratio * 100.0);
+    // At least one pixel must be the field tint (blue channel clearly above red).
+    let data = pixmap.data_as_u8_slice();
+    let has_tint = data
+        .chunks_exact(4)
+        .any(|pixel| i16::from(pixel[2]) - i16::from(pixel[0]) > 20);
+    assert!(has_tint, "no blue-tinted field pixels found");
 }
 
 #[test]

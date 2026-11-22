@@ -271,7 +271,11 @@ fn render(args: &[String]) -> Result<(), String> {
                 index += 2;
             }
             "--tiled" => {
-                tiled = args.get(index + 1).ok_or("--tiled needs a tile size")?.parse().map_err(|e| format!("--tiled: {e}"))?;
+                tiled = args
+                    .get(index + 1)
+                    .ok_or("--tiled needs a tile size")?
+                    .parse()
+                    .map_err(|e| format!("--tiled: {e}"))?;
                 index += 2;
             }
             "--out" => {

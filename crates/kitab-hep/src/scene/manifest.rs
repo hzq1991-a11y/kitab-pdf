@@ -42,6 +42,9 @@ pub struct SceneManifest {
     /// Fill path count.
     #[serde(default, rename = "fillPathCount")]
     pub fill_path_count: u32,
+    /// Fill segment count (segments across all filled paths).
+    #[serde(default, rename = "fillSegmentCount")]
+    pub fill_segment_count: u32,
     /// Text instance count.
     #[serde(default, rename = "textInstanceCount")]
     pub text_instance_count: u32,
@@ -117,6 +120,15 @@ pub struct TextureDesc {
     /// Whether the payload is byte-shuffled (then XOR-delta decoded).
     #[serde(default, rename = "byteShuffle")]
     pub byte_shuffle: bool,
+    /// Per-channel quantization minimum (`uint16-range-delta-columns` only).
+    #[serde(default, rename = "quantizationMin")]
+    pub quantization_min: [f32; 4],
+    /// Per-channel quantization maximum (`uint16-range-delta-columns` only).
+    #[serde(default, rename = "quantizationMax")]
+    pub quantization_max: [f32; 4],
+    /// Byte length of each delta column (`uint16-range-delta-columns` only).
+    #[serde(default, rename = "columnByteLengths")]
+    pub column_byte_lengths: [u32; 4],
 }
 
 /// `manifest.textInstances`.

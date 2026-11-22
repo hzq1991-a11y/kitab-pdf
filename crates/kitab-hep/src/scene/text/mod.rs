@@ -170,6 +170,12 @@ fn bit(bits: &[u8], index: usize) -> bool {
     bits[index >> 3] & (1 << (index & 7)) != 0
 }
 
+/// Dequantize one u16 grid value: `min + q/65535 * (max-min)`; a degenerate axis maps
+/// everything to `min`.
+pub fn dequantize_u16(q: u16, min: f32, max: f32) -> f32 {
+    dequantize(i32::from(q), min, max)
+}
+
 /// `dec = min + q/65535 * (max-min)`; a degenerate axis maps everything to `min`.
 fn dequantize(q: i32, min: f32, max: f32) -> f32 {
     let range = max - min;
