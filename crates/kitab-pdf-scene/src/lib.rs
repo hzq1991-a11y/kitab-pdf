@@ -12,6 +12,7 @@
 use kurbo::{Affine, BezPath};
 
 pub mod device;
+pub mod text;
 
 pub use hayro::hayro_syntax;
 

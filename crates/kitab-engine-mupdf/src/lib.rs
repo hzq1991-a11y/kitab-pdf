@@ -136,6 +136,21 @@ impl DocEngine for MupdfEngine {
         self.inner.shrink_caches(50);
     }
 
+    fn form_fields(&self, doc: DocHandle, page: u32) -> Vec<kitab_core::FormField> {
+        let Some(id) = self.id(doc) else { return Vec::new() };
+        self.inner.form_fields(id, page).unwrap_or_default()
+    }
+
+    fn set_field(&self, doc: DocHandle, edit: kitab_core::FieldEdit) -> Result<Vec<u32>, String> {
+        let id = self.id(doc).ok_or_else(|| "document is closed".to_string())?;
+        self.inner.set_field(id, edit)
+    }
+
+    fn annotations(&self, doc: DocHandle) -> Vec<kitab_core::FileAnnot> {
+        let Some(id) = self.id(doc) else { return Vec::new() };
+        self.inner.annotations(id).unwrap_or_default()
+    }
+
     fn close(&self, doc: DocHandle) {
         let Some(id) = self.ids.lock().ok().and_then(|mut ids| ids.remove(&doc)) else {
             return;

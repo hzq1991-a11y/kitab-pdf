@@ -39,12 +39,10 @@ impl Library for MemoryLibrary {
 }
 
 fn main() {
+    // No arguments is a normal start: the shell shows its home screen and the user opens a
+    // file from there. Extra arguments are ignored beyond the first, because this build
+    // opens one document at a time.
     let mut files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    if files.is_empty() {
-        eprintln!("usage: kitab-pdf-app <file.pdf>");
-        std::process::exit(2);
-    }
-    // One document at a time keeps the demo honest: the first argument wins.
     files.truncate(1);
 
     let app = Application::new().with_assets(kitab_ui::Assets);
