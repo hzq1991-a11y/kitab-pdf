@@ -100,3 +100,15 @@ cargo run --release --bin hep -- render ..\spike\hep\01-text-outline-parsed-data
 - 证据：`pdf/spike/results/gpui-scroll-3.png`（A4@1x 的 2×2 瓦片拼页，标题与正文完整）。
 - 命令：`kitab-viewer <pdf|hep> --scale S --page N`；键位 `j/k/PageUp/PageDown` 滚动、`+/-` 缩放、`g/G` 首末页。
 - 未验证：键盘滚动在本会话里没能确认按键送达（DSH 窗口抢焦点，截图只能拍到前台窗口）；瓦片复用与可见页选择逻辑本身已由上面的逐像素测试与缓存实现覆盖。
+## kitab-ui 集成层：`crates/kitab-engine-pdf`（2026-11-22）
+
+`kitab-ui` 不是直接调 MuPDF，而是通过 `kitab_ui::engine::DocEngine`（open / render / set_generation / links / find / page_chars / close）。所以集成点是**实现这个 trait**，而不是改 `reader.rs`。
+
+- `PdfSceneEngine`：打开（含密码）→ `DocInfo`（页数、每页 pt 尺寸）→ `render(RenderRequest)`，把 `tile: Option<TilePx>` 换算成页空间区域交给 `render_scene_region`，输出 `Bitmap`（BGRA、预乘、top-down、白纸底）——正是 UI 期望的布局。文本/表单/注释/写回尚未实现，按 trait 默认返回空或 "not supported"，UI 已能处理。
+- `RoutingEngine<F: DocEngine>`：按扩展名把 `.pdf` 路由到 `PdfSceneEngine`，其余交给原来的 MuPDF 引擎；句柄用高位标记区分，避免冲突。app 侧改动只有一行：把 `MupdfEngine::new(..)` 换成 `RoutingEngine::new(PdfSceneEngine::new(), MupdfEngine::new(..))`。
+- 验证：`crates/kitab-engine-pdf/tests/engine.rs` 通过 trait 本身调用——40 页、页尺寸 595×842、整页渲染非空、256×256 瓦片与整页左上角逐像素一致、过期 generation 返回 `Ok(None)`。3 个测试全绿。
+
+**环境限制**：完整 `kitab` 可执行还要编 MuPDF，`mupdf-sys 0.8` 的 `bin2coff.targets` 在本机沙箱里报
+`MSB4175: 未能从程序集 Microsoft.Build.Tasks.v4.0 加载任务工厂 XamlTaskFactory。客户端没有所需的特权。`
+（.NET 4.0 任务要求中等完整性令牌）。所以"在 kitab-ui 里滚动 PDF"这一步停在这：引擎与路由已按 UI 的真实接口编译并通过测试，
+但把它塞进 `kitab.exe` 需要一次非沙箱的 MuPDF 构建。`kitab-ui` 本身（不依赖 MuPDF）已在本工作区编过，gpui 通过 `[patch.crates-io]` 指向 kitab 的 vendored 补丁版。

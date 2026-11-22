@@ -1,0 +1,15 @@
+[package]
+name = "kitab-engine-pdf"
+description = "DocEngine implementation that renders PDFs with the hayro scene pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
+kitab-ui = { path = "../../../spike/kitab/crates/kitab-ui" }
+kitab-pdf-scene.workspace = true
+kitab-render-cpu.workspace = true
+hayro.workspace = true
+vello_cpu.workspace = true

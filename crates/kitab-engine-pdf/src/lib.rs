@@ -1,0 +1,422 @@
+//! A [`kitab_ui::engine::DocEngine`] that renders PDFs with the hayro scene pipeline.
+//!
+//! `kitab-ui` talks to this trait, never to MuPDF directly, so plugging this engine in for
+//! `.pdf` files needs no change inside the reader, the tile cache or the scroll code — only
+//! the app's engine choice changes.
+//!
+//! What works today: opening (with a password), page sizes, and rendering whole pages or
+//! tiles into the `Bitmap` layout the UI expects (BGRA, premultiplied, top-down, white
+//! paper). Text extraction, forms, annotations, writing and page tools are not implemented
+//! yet: they return empty results or a "not supported" error, which the UI already handles
+//! for engines that lack them.
+
+use kitab_core::{
+    Bitmap, BookLayout, DocInfo, FindHit, FindOptions, Format, Link, OpenError, Permissions,
+    RenderRequest, SizePt, TextChar,
+};
+use kitab_pdf_scene::hayro_syntax::Pdf;
+use kitab_render_cpu::native::{SceneOptions, render_scene, render_scene_region};
+use kitab_ui::engine::{DocEngine, DocHandle};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// One open document: the parsed PDF plus the bookkeeping the UI asks for.
+struct Doc {
+    pdf: Pdf,
+    info: DocInfo,
+    generation: AtomicU64,
+}
+
+/// Renders PDFs through `kitab-pdf-scene` instead of MuPDF.
+#[derive(Default)]
+pub struct PdfSceneEngine {
+    next: AtomicU64,
+    docs: Mutex<HashMap<DocHandle, Arc<Doc>>>,
+}
+
+impl PdfSceneEngine {
+    /// A fresh engine with no open documents.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn doc(&self, handle: DocHandle) -> Option<Arc<Doc>> {
+        self.docs.lock().ok()?.get(&handle).cloned()
+    }
+
+    fn insert(&self, doc: Arc<Doc>) -> DocHandle {
+        let handle = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut docs) = self.docs.lock() {
+            docs.insert(handle, doc);
+        }
+        handle
+    }
+}
+
+impl DocEngine for PdfSceneEngine {
+    fn open(&self, path: &Path, password: Option<&str>) -> Result<(DocHandle, DocInfo), OpenError> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(OpenError::NotFound);
+            }
+            Err(error) => return Err(OpenError::Failed(error.to_string())),
+        };
+        let pdf = match password {
+            Some(password) if !password.is_empty() => Pdf::new_with_password(bytes, password),
+            _ => Pdf::new(bytes),
+        }
+        .map_err(|error| match error {
+            kitab_pdf_scene::hayro_syntax::LoadPdfError::Decryption(decryption) => match decryption
+            {
+                kitab_pdf_scene::hayro_syntax::DecryptionError::PasswordProtected => {
+                    OpenError::NeedsPassword
+                }
+                _ => OpenError::WrongPassword,
+            },
+            kitab_pdf_scene::hayro_syntax::LoadPdfError::Invalid => OpenError::Unsupported,
+        })?;
+
+        let page_sizes: Vec<SizePt> = pdf
+            .pages()
+            .iter()
+            .map(|page| {
+                let (width, height) = page.render_dimensions();
+                SizePt {
+                    w: width,
+                    h: height,
+                }
+            })
+            .collect();
+        let page_count = page_sizes.len() as u32;
+        let info = DocInfo {
+            format: Format::Pdf,
+            title: path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned()),
+            author: None,
+            page_count,
+            page_sizes,
+            outline: Vec::new(),
+            permissions: Permissions::default(),
+            encryption: None,
+            repaired: false,
+            reflowable: false,
+            right_to_left: false,
+            page_labels: None,
+        };
+        let doc = Arc::new(Doc {
+            pdf,
+            info: info.clone(),
+            generation: AtomicU64::new(0),
+        });
+        Ok((self.insert(doc), info))
+    }
+
+    fn render(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String> {
+        let Some(doc) = self.doc(doc) else {
+            return Err("document is closed".to_string());
+        };
+        // A newer view change makes this request pointless.
+        if req.generation < doc.generation.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let (scene, _skipped) = kitab_pdf_scene::device::compile_page(&doc.pdf, req.page as usize)
+            .map_err(|error| error.to_string())?;
+        let scale = f64::from(req.scale.max(0.01));
+        let pixmap = match (req.rotation % 360, req.tile) {
+            // A tile is given in device pixels, so the region shrinks by the scale.
+            (0, Some(tile)) => {
+                let region = (
+                    f64::from(tile.x) / scale,
+                    f64::from(tile.y) / scale,
+                    f64::from(tile.x + tile.w) / scale,
+                    f64::from(tile.y + tile.h) / scale,
+                );
+                render_scene_region(
+                    &scene,
+                    &SceneOptions {
+                        scale,
+                        white_background: true,
+                    },
+                    region,
+                )
+            }
+            _ => render_scene(
+                &scene,
+                &SceneOptions {
+                    scale,
+                    white_background: true,
+                },
+            ),
+        };
+        Ok(Some(to_bitmap(&pixmap)))
+    }
+
+    fn set_generation(&self, doc: DocHandle, generation: u64) {
+        if let Some(doc) = self.doc(doc) {
+            doc.generation.store(generation, Ordering::Relaxed);
+        }
+    }
+
+    fn links(&self, _doc: DocHandle, _page: u32) -> Vec<Link> {
+        // Links need the annotation reader, which is not wired up yet.
+        Vec::new()
+    }
+
+    fn find(
+        &self,
+        _doc: DocHandle,
+        _query: &str,
+        _options: FindOptions,
+        _on_hit: &mut dyn FnMut(FindHit) -> bool,
+    ) {
+    }
+
+    fn find_page(
+        &self,
+        _doc: DocHandle,
+        _page: u32,
+        _query: &str,
+        _options: FindOptions,
+    ) -> Vec<FindHit> {
+        Vec::new()
+    }
+
+    fn page_chars(&self, _doc: DocHandle, _page: u32) -> Vec<TextChar> {
+        Vec::new()
+    }
+
+    fn page_text(&self, _doc: DocHandle, _page: u32) -> Option<String> {
+        None
+    }
+
+    fn extract_pages(
+        &self,
+        _src: &Path,
+        _password: Option<&str>,
+        _pages: &[u32],
+        _out: &Path,
+    ) -> Result<(), String> {
+        Err("the PDF scene engine cannot write PDFs yet".to_string())
+    }
+
+    fn merge(&self, _inputs: &[(PathBuf, Option<String>)], _out: &Path) -> Result<u32, String> {
+        Err("the PDF scene engine cannot merge PDFs yet".to_string())
+    }
+
+    fn relayout(&self, doc: DocHandle, _layout: BookLayout) -> Result<DocInfo, String> {
+        // PDFs are not reflowable: laying them out again returns the same description.
+        self.doc(doc)
+            .map(|doc| doc.info.clone())
+            .ok_or_else(|| "document is closed".to_string())
+    }
+
+    fn close(&self, doc: DocHandle) {
+        if let Ok(mut docs) = self.docs.lock() {
+            docs.remove(&doc);
+        }
+    }
+}
+
+/// Convert a vello pixmap (premultiplied RGBA, top row first) into kitab's `Bitmap` layout,
+/// which is the same pixels with red and blue swapped (BGRA).
+pub fn to_bitmap(pixmap: &vello_cpu::Pixmap) -> Bitmap {
+    let (width, height) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
+    let source = pixmap.data_as_u8_slice();
+    let mut bgra = vec![0u8; source.len()];
+    for (index, pixel) in source.chunks_exact(4).enumerate() {
+        let offset = index * 4;
+        bgra[offset] = pixel[2];
+        bgra[offset + 1] = pixel[1];
+        bgra[offset + 2] = pixel[0];
+        bgra[offset + 3] = pixel[3];
+    }
+    Bitmap {
+        width,
+        height,
+        bgra,
+    }
+}
+/// Which engine owns a document handle.
+enum Owner {
+    /// Rendered by [`PdfSceneEngine`].
+    Pdf,
+    /// Everything else (EPUB, XPS, writing, forms, ...).
+    Fallback,
+}
+
+/// Sends PDFs to [`PdfSceneEngine`] and everything else to `F`.
+///
+/// This is the whole app-side change: `kitab` builds one `RoutingEngine` where it built its
+/// MuPDF engine, and the reader above it never learns that two engines exist. Handles are
+/// namespaced (PDF handles carry a high bit) so they cannot collide.
+pub struct RoutingEngine<F: DocEngine> {
+    pdf: PdfSceneEngine,
+    fallback: F,
+    owners: Mutex<HashMap<DocHandle, Owner>>,
+}
+
+impl<F: DocEngine> RoutingEngine<F> {
+    /// Wrap a PDF engine and the engine that handles every other format.
+    pub fn new(pdf: PdfSceneEngine, fallback: F) -> Self {
+        Self {
+            pdf,
+            fallback,
+            owners: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn remember(&self, handle: DocHandle, owner: Owner) {
+        if let Ok(mut owners) = self.owners.lock() {
+            owners.insert(handle, owner);
+        }
+    }
+
+    fn is_pdf(&self, handle: DocHandle) -> bool {
+        self.owners
+            .lock()
+            .ok()
+            .and_then(|owners| owners.get(&handle).map(|owner| matches!(owner, Owner::Pdf)))
+            .unwrap_or(false)
+    }
+
+    fn fallback_handle(handle: DocHandle) -> DocHandle {
+        handle & !PDF_BIT
+    }
+
+    fn pdf_handle(handle: DocHandle) -> DocHandle {
+        handle | PDF_BIT
+    }
+}
+
+/// Marks a [`RoutingEngine`] handle as belonging to the PDF engine.
+const PDF_BIT: DocHandle = 1 << 63;
+
+fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
+impl<F: DocEngine> DocEngine for RoutingEngine<F> {
+    fn open(&self, path: &Path, password: Option<&str>) -> Result<(DocHandle, DocInfo), OpenError> {
+        if is_pdf_path(path) {
+            let (handle, info) = self.pdf.open(path, password)?;
+            let handle = Self::pdf_handle(handle);
+            self.remember(handle, Owner::Pdf);
+            Ok((handle, info))
+        } else {
+            let (handle, info) = self.fallback.open(path, password)?;
+            self.remember(handle, Owner::Fallback);
+            Ok((handle, info))
+        }
+    }
+
+    fn render(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String> {
+        if self.is_pdf(doc) {
+            self.pdf.render(Self::fallback_handle(doc), req)
+        } else {
+            self.fallback.render(doc, req)
+        }
+    }
+
+    fn set_generation(&self, doc: DocHandle, generation: u64) {
+        if self.is_pdf(doc) {
+            self.pdf
+                .set_generation(Self::fallback_handle(doc), generation);
+        } else {
+            self.fallback.set_generation(doc, generation);
+        }
+    }
+
+    fn links(&self, doc: DocHandle, page: u32) -> Vec<Link> {
+        if self.is_pdf(doc) {
+            self.pdf.links(Self::fallback_handle(doc), page)
+        } else {
+            self.fallback.links(doc, page)
+        }
+    }
+
+    fn find(
+        &self,
+        doc: DocHandle,
+        query: &str,
+        options: FindOptions,
+        on_hit: &mut dyn FnMut(FindHit) -> bool,
+    ) {
+        if self.is_pdf(doc) {
+            self.pdf
+                .find(Self::fallback_handle(doc), query, options, on_hit);
+        } else {
+            self.fallback.find(doc, query, options, on_hit);
+        }
+    }
+
+    fn find_page(
+        &self,
+        doc: DocHandle,
+        page: u32,
+        query: &str,
+        options: FindOptions,
+    ) -> Vec<FindHit> {
+        if self.is_pdf(doc) {
+            self.pdf
+                .find_page(Self::fallback_handle(doc), page, query, options)
+        } else {
+            self.fallback.find_page(doc, page, query, options)
+        }
+    }
+
+    fn page_chars(&self, doc: DocHandle, page: u32) -> Vec<TextChar> {
+        if self.is_pdf(doc) {
+            self.pdf.page_chars(Self::fallback_handle(doc), page)
+        } else {
+            self.fallback.page_chars(doc, page)
+        }
+    }
+
+    fn page_text(&self, doc: DocHandle, page: u32) -> Option<String> {
+        if self.is_pdf(doc) {
+            self.pdf.page_text(Self::fallback_handle(doc), page)
+        } else {
+            self.fallback.page_text(doc, page)
+        }
+    }
+
+    fn extract_pages(
+        &self,
+        src: &Path,
+        password: Option<&str>,
+        pages: &[u32],
+        out: &Path,
+    ) -> Result<(), String> {
+        // Writing stays with the fallback engine while the PDF path is read-only.
+        self.fallback.extract_pages(src, password, pages, out)
+    }
+
+    fn merge(&self, inputs: &[(PathBuf, Option<String>)], out: &Path) -> Result<u32, String> {
+        self.fallback.merge(inputs, out)
+    }
+
+    fn relayout(&self, doc: DocHandle, layout: BookLayout) -> Result<DocInfo, String> {
+        if self.is_pdf(doc) {
+            self.pdf.relayout(Self::fallback_handle(doc), layout)
+        } else {
+            self.fallback.relayout(doc, layout)
+        }
+    }
+
+    fn close(&self, doc: DocHandle) {
+        if self.is_pdf(doc) {
+            self.pdf.close(Self::fallback_handle(doc));
+        } else {
+            self.fallback.close(doc);
+        }
+        if let Ok(mut owners) = self.owners.lock() {
+            owners.remove(&doc);
+        }
+    }
+}

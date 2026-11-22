@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kitab-hep", "crates/kitab-pdf-scene", "crates/kitab-render-cpu", "crates/kitab-hep-cli", "crates/kitab-viewer"]
+members = ["crates/kitab-hep", "crates/kitab-pdf-scene", "crates/kitab-render-cpu", "crates/kitab-hep-cli", "crates/kitab-viewer", "crates/kitab-engine-pdf"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,7 +15,7 @@ kitab-pdf-scene = { path = "crates/kitab-pdf-scene" }
 hayro = "0.9"
 kurbo = "0.13"
 vello_cpu = "0.3"
-gpui = { path = "../spike/kitab/vendor/gpui-0.2.2" }
+gpui = "0.2.2"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 crc32fast = "1"
 miniz_oxide = "0.8"
@@ -26,3 +26,7 @@ serde_json = "1"
 lto = "thin"
 codegen-units = 1
 panic = "unwind"
+
+# kitab-ui expects the patched gpui (kitab_husk and friends); the vendor copy is that patch.
+[patch.crates-io]
+gpui = { path = "../spike/kitab/vendor/gpui-0.2.2" }
