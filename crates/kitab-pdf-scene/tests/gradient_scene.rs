@@ -43,3 +43,26 @@ fn axial_and_radial_shadings_become_textures() {
         "both shadings should compile into sampled textures"
     );
 }
+
+#[test]
+fn debug_smask_items() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../spike/fixtures/smask-luminosity.pdf");
+    if !path.is_file() {
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let pdf = Pdf::new(bytes).unwrap();
+    let (scene, skipped) = compile_page(&pdf, 0).unwrap();
+    eprintln!("items={} skipped={skipped}", scene.items.len());
+    for (index, item) in scene.items.iter().enumerate() {
+        match item {
+            Item::PushMask(mask) => eprintln!(
+                "  [{index}] PushMask kind={:?} items={}",
+                mask.kind,
+                mask.items.len()
+            ),
+            other => eprintln!("  [{index}] {other:?}"),
+        }
+    }
+}

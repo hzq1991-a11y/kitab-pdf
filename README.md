@@ -149,4 +149,6 @@ PDF 的 `sh` 着色按 hayro 自己的做法处理：用 `EncodedShadingPattern:
 `push_transparency_group` 收到 `SoftMask` 时，把 `mask.interpret` 的结果录成嵌套 `MaskScene`（亮度/alpha），
 渲染器按设备尺寸光栅化并用 `vello_cpu::Mask` 施加，`PopMask` 复位。透明组本身走 `push_layer/pop_layer`，
 同组内重叠不再二次变暗。单测见 `crates/kitab-render-cpu/tests/native_scene.rs::a_soft_mask_modulates_what_follows`。
-PDF 级对照暂缺：手写的 `/ExtGState /SMask` 在 hayro 参考渲染里同样被忽略（见 decisions D15）。
+PDF 级对照：`smask-luminosity.pdf` / `smask-alpha.pdf` 与 `hayro::render` 的 mean_abs 都是 **0.000**，
+`crates/kitab-render-cpu/tests/soft_mask_parity.rs` 固化了这两条对照。关键细节：mask 的 Form 必须自带
+`/Group << /S /Transparency /CS ... >>`，否则 hayro 把整条 `/SMask` 解析成 `None`（参考渲染会画成未遮罩）。
