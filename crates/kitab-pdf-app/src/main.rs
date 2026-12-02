@@ -223,7 +223,6 @@ impl Library for FileLibrary {
         let path = &canonical(path);
         let (page, x, y) = match state.locator {
             kitab_core::Locator::Fixed { page, x, y } => (page, x, y),
-            _ => (0, 0.0, 0.0),
         };
         let saved = State {
             page,

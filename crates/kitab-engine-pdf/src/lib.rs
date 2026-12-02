@@ -1741,7 +1741,7 @@ fn lines_with_range(chars: &[TextChar]) -> Vec<LineText> {
     let mut lines: Vec<LineText> = Vec::new();
     let mut current: Vec<TextChar> = Vec::new();
     let mut current_line = 0u32;
-    let mut push = |current: &mut Vec<TextChar>, lines: &mut Vec<LineText>| {
+    let push = |current: &mut Vec<TextChar>, lines: &mut Vec<LineText>| {
         if current.is_empty() {
             return;
         }
