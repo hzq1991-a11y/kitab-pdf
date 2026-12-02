@@ -8,7 +8,7 @@
 use kitab_pdf_scene::{FillRule, GradientKind, Item, PageScene, Paint};
 use vello_cpu::kurbo::{Affine, BezPath, Stroke};
 use vello_cpu::peniko::Color;
-use vello_cpu::{Pixmap, RenderContext};
+use vello_cpu::{Pixmap, RenderContext, RenderSettings};
 
 /// Zoom and background for a rasterized page.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,12 +57,128 @@ fn render_with_transform(
     height: u16,
     base: Affine,
 ) -> Pixmap {
-    let mut ctx = RenderContext::new(width, height);
-    let mut resources = vello_cpu::Resources::new();
-    paint_scene(&mut ctx, page, options, width, height, base, &mut resources);
     let mut pixmap = Pixmap::new(width.max(1), height.max(1));
-    ctx.render(pixmap.as_mut(), &mut resources);
+    draw_into(
+        page,
+        options,
+        width,
+        height,
+        base,
+        pixmap.data_as_u8_slice_mut(),
+    );
     pixmap
+}
+
+/// Pick workers from the work on this render, rather than starting a pool for every tile.
+/// `KITAB_PDF_CPU_THREADS=1` keeps the serial reference path available for profiling.
+fn render_settings(page: &PageScene, width: u16, height: u16) -> RenderSettings {
+    let available = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(255);
+    let requested = std::env::var("KITAB_PDF_CPU_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok());
+    let pixels = u64::from(width) * u64::from(height);
+    // Four workers beat 8/12/24 on the measured 8P+16E host. Huge item lists
+    // with few output pixels are scene-bound and became slower with a pool.
+    let useful_parallelism = page.items.len() < 100_000
+        && (pixels >= 1_000_000 || (pixels >= 400_000 && page.items.len() >= 512));
+    let workers = requested.map_or_else(
+        || {
+            if useful_parallelism {
+                available.min(4)
+            } else {
+                0
+            }
+        },
+        |workers| workers.min(available),
+    );
+    RenderSettings {
+        num_threads: if workers > 1 { workers as u16 } else { 0 },
+        ..RenderSettings::default()
+    }
+}
+
+struct CachedRenderer {
+    context: RenderContext,
+    resources: vello_cpu::Resources,
+}
+
+// vello owns a private pool per context. Reusing one context bounds the process to one
+// full-size pool, even when several UI workers request a large CPU fallback at once.
+// Small pages and tiles bypass this lock entirely. Masks use an explicit serial context.
+static PARALLEL_RENDERER: std::sync::Mutex<Option<CachedRenderer>> = std::sync::Mutex::new(None);
+
+fn with_context(
+    width: u16,
+    height: u16,
+    settings: RenderSettings,
+    release_masks: bool,
+    paint: impl FnOnce(&mut RenderContext, &mut vello_cpu::Resources),
+) {
+    if settings.num_threads == 0 {
+        let mut context = RenderContext::new_with(width, height, settings);
+        paint(&mut context, &mut vello_cpu::Resources::new());
+        return;
+    }
+    let mut cache = PARALLEL_RENDERER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Take it out while rendering: an unwinding draw cannot leave half-finished state cached.
+    let mut renderer = cache
+        .take()
+        .filter(|renderer| {
+            let current = renderer.context.render_settings();
+            current.num_threads == settings.num_threads
+                && std::mem::discriminant(&current.level) == std::mem::discriminant(&settings.level)
+        })
+        .unwrap_or_else(|| CachedRenderer {
+            context: RenderContext::new_with(width, height, settings),
+            resources: vello_cpu::Resources::new(),
+        });
+    renderer.context.reset_and_resize(width, height);
+    paint(&mut renderer.context, &mut renderer.resources);
+    // The upstream bucketer resets lazily on rasterization and can retain an
+    // entire page's masks after reset(). An empty 1x1 raster drops those Arcs.
+    if release_masks {
+        renderer.context.reset_and_resize(1, 1);
+        renderer.context.flush();
+        let mut empty = [0; 4];
+        renderer.context.render(
+            vello_cpu::PixmapMut::new(1, 1, &mut empty).unwrap(),
+            &mut renderer.resources,
+        );
+    } else {
+        renderer.context.reset();
+    }
+    renderer.resources.clear_images();
+    *cache = Some(renderer);
+}
+
+/// Render with explicit worker/SIMD settings, for reproducible performance and pixel checks.
+/// `num_threads = 0` selects vello's serial dispatcher; positive values select its pool.
+pub fn render_into_with_settings(
+    page: &PageScene,
+    options: &SceneOptions,
+    buffer: &mut [u8],
+    settings: RenderSettings,
+) -> (u16, u16) {
+    let width = (f64::from(page.width) * options.scale)
+        .round()
+        .clamp(1.0, 65_535.0) as u16;
+    let height = (f64::from(page.height) * options.scale)
+        .round()
+        .clamp(1.0, 65_535.0) as u16;
+    draw_into_with_settings(
+        page,
+        options,
+        width,
+        height,
+        Affine::scale(options.scale),
+        buffer,
+        settings,
+    );
+    (width, height)
 }
 
 /// Draw every item of `page` into `ctx`; shared by the pixmap and buffer entry points.
@@ -155,14 +271,30 @@ fn paint_scene(
 /// Skipping the `Pixmap` return lets the engine move the same allocation into kitab's
 /// `Bitmap`, which saves a full copy of a page 鈥?96 MB at the pixel budget.
 pub fn render_into(page: &PageScene, options: &SceneOptions, buffer: &mut [u8]) -> (u16, u16) {
-    let width = (f64::from(page.width) * options.scale).round().clamp(1.0, 65_535.0) as u16;
-    let height = (f64::from(page.height) * options.scale).round().clamp(1.0, 65_535.0) as u16;
-    draw_into(page, options, width, height, Affine::scale(options.scale), buffer);
+    let width = (f64::from(page.width) * options.scale)
+        .round()
+        .clamp(1.0, 65_535.0) as u16;
+    let height = (f64::from(page.height) * options.scale)
+        .round()
+        .clamp(1.0, 65_535.0) as u16;
+    draw_into(
+        page,
+        options,
+        width,
+        height,
+        Affine::scale(options.scale),
+        buffer,
+    );
     (width, height)
 }
 
 /// Render a region (a tile) into a caller-owned buffer of the region's size.
-pub fn render_region_into(page: &PageScene, options: &SceneOptions, region: Region, buffer: &mut [u8]) -> (u16, u16) {
+pub fn render_region_into(
+    page: &PageScene,
+    options: &SceneOptions,
+    region: Region,
+    buffer: &mut [u8],
+) -> (u16, u16) {
     let (x0, y0, x1, y1) = region;
     let width = ((x1 - x0) * options.scale).round().max(1.0) as u16;
     let height = ((y1 - y0) * options.scale).round().max(1.0) as u16;
@@ -180,24 +312,43 @@ fn draw_into(
     base: Affine,
     buffer: &mut [u8],
 ) {
-    let mut ctx = RenderContext::new(width, height);
-    let mut resources = vello_cpu::Resources::new();
-    if options.white_background {
-        ctx.set_paint(Color::WHITE);
-        ctx.fill_rect(&vello_cpu::kurbo::Rect::new(
-            0.0,
-            0.0,
-            f64::from(width),
-            f64::from(height),
-        ));
-    }
-    paint_scene(&mut ctx, page, options, width, height, base, &mut resources);
-    ctx.flush();
+    draw_into_with_settings(
+        page,
+        options,
+        width,
+        height,
+        base,
+        buffer,
+        render_settings(page, width, height),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_into_with_settings(
+    page: &PageScene,
+    options: &SceneOptions,
+    width: u16,
+    height: u16,
+    base: Affine,
+    buffer: &mut [u8],
+    settings: RenderSettings,
+) {
     let needed = usize::from(width) * usize::from(height) * 4;
-    let Some(pixmap) = vello_cpu::PixmapMut::new(width, height, &mut buffer[..needed]) else {
-        return;
-    };
-    ctx.render(pixmap, &mut resources);
+    assert!(
+        buffer.len() >= needed,
+        "render target is smaller than the page"
+    );
+    let release_masks = settings.num_threads != 0
+        && page
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::PushMask(_)));
+    with_context(width, height, settings, release_masks, |ctx, resources| {
+        paint_scene(ctx, page, options, width, height, base, resources);
+        let pixmap = vello_cpu::PixmapMut::new(width, height, &mut buffer[..needed])
+            .expect("validated render target size");
+        ctx.render(pixmap, resources);
+    });
 }
 
 /// Rasterize a soft mask into device-space coverage.
@@ -210,7 +361,14 @@ fn render_mask(
     height: u16,
     base: Affine,
 ) -> vello_cpu::Mask {
-    let mut ctx = RenderContext::new(width, height);
+    let mut ctx = RenderContext::new_with(
+        width,
+        height,
+        RenderSettings {
+            num_threads: 0,
+            ..RenderSettings::default()
+        },
+    );
     ctx.set_transform(base);
     for item in &mask.items {
         match item {
@@ -371,10 +529,5 @@ fn draw_image(ctx: &mut RenderContext, width: u32, height: u32, rgba: &[u8], mat
 }
 
 fn premultiply(rgba: &mut [u8]) {
-    for pixel in rgba.chunks_exact_mut(4) {
-        let alpha = u32::from(pixel[3]);
-        for channel in &mut pixel[..3] {
-            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
-        }
-    }
+    crate::pixels::premultiply_rgba(rgba);
 }

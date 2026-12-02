@@ -165,3 +165,18 @@ PDF 级对照：`smask-luminosity.pdf` / `smask-alpha.pdf` 与 `hayro::render` �
 | a0-poster | 50 | 0.06 | 38.24 | 0.08 | 39.74 |
 
 要点：整页渲染现在直接写进 `Bitmap` 缓冲（`native::render_into`），零拷贝；场景按页 LRU 缓存 4 页；整页上限 2400 万像素。
+
+## CPU 多线程 / SIMD / GPU 完成页缓存（2026-12-02，D34）
+
+- **CPU 多线程**：`vello_cpu` 开 `multithreading`，进程级复用同一个 `RenderContext` 线程池；自动上限
+  **4 worker**（本机 8P+16E 实测最优），小页/瓦片串行，`items >= 100k` 的复杂大页保持串行
+  （233k 图元：串行 283.7 ms，强制 4 worker 358 ms）。`KITAB_PDF_CPU_THREADS=1` 可强制串行参考路径。
+  软遮罩上下文归还前做一次 1×1 空 raster，释放上游 bucketer 延迟持有的整页 mask。
+- **SIMD**：`crates/kitab-render-cpu/src/pixels.rs`，运行时 AVX2 → SSE2 → scalar；整数预乘保持
+  `(c*a+127)/255` 精确等价，通道交换 32-bit lane，灰度对比度走 256 项 LUT（近灰仍走原 f32 公式）。
+  24 MP 实测：预乘 23.582→8.998 ms、通道交换 17.251→5.241 ms、对比度 269.558→11.648 ms。
+- **GPU 完成页缓存**：按 doc/page/精确 scale/rotation/tile/对比度缓存 256 条**元数据**；纹理仍由
+  `GpuRenderer` 持有，命中要同时匹配 handle + 全局唯一 token；release/reaper/clear/close 清索引。
+  ZZZ4 第 7 页重复请求 187 ms → **0.0014 ms**，28 次命中 0 次额外真实 draw、0 回读。
+- 基准与证据：`examples/{cpu_bench,pixel_bench}.rs`、`examples/cache_probe.rs`，报告在
+  `pdf/spike/results/{cpu-parallel-final,pixel-simd,gpu-cache}-20261202.txt`。

@@ -9,12 +9,13 @@
 //! box**: the interpreter is given `page.initial_transform(true)`, so device callbacks
 //! already carry that mapping. A renderer only has to apply a uniform scale.
 
-use kurbo::{Affine, BezPath};
+use kurbo::{Affine, BezPath, Rect, Shape};
 
 pub mod device;
 pub mod text;
 
 pub use hayro::hayro_syntax;
+pub use kurbo;
 
 pub use device::SceneDevice;
 
@@ -219,6 +220,52 @@ impl PageScene {
             .map(|index| Self::compile(pdf, index))
             .collect()
     }
+
+    /// The ink colour when the page is ink on paper, `None` when it needs
+    /// colour.
+    ///
+    /// "Ink on paper" means every paint is a solid grey (no image, no gradient,
+    /// no coloured text) and the page is drawn over white. Such a page is
+    /// exactly `paper × (1 - coverage) + ink × coverage`, so one byte of
+    /// coverage plus these two colours reproduces it bit for bit — a quarter of
+    /// the memory of the RGBA page (D23). `mask8_probe` measures that on real
+    /// fixtures.
+    pub fn monochrome_ink(&self) -> Option<f32> {
+        fn walk(items: &[Item], darkest: &mut f32, any: &mut bool) -> bool {
+            for item in items {
+                let paint = match item {
+                    Item::Fill { paint, .. }
+                    | Item::Stroke { paint, .. }
+                    | Item::Glyph { paint, .. } => paint,
+                    Item::Image { .. } => return false,
+                    Item::PushMask(mask) => {
+                        if !walk(&mask.items, darkest, any) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                match paint {
+                    Paint::Solid(color) => {
+                        let [r, g, b, _] = color.rgba;
+                        let spread = r.max(g).max(b) - r.min(g).min(b);
+                        if spread > 0.02 {
+                            return false;
+                        }
+                        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        *darkest = darkest.min(luma);
+                        *any = true;
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+
+        let (mut darkest, mut any) = (1.0f32, false);
+        walk(&self.items, &mut darkest, &mut any).then_some(darkest)
+    }
 }
 
 /// Failures while compiling a page.
@@ -244,3 +291,55 @@ impl std::fmt::Display for SceneError {
 }
 
 impl std::error::Error for SceneError {}
+
+impl PageScene {
+    /// Conservative page-space bounds of every item (`None` where they cannot be
+    /// had cheaply, which callers treat as "may be visible").
+    ///
+    /// A tile only needs the drawings whose bounds reach it: ZZZ4 page 9 has
+    /// 233k items, most of them dots of a scatter plot, and culling by these
+    /// bounds is what brings a tile of it under the encoder's limits (M02632).
+    pub fn item_bounds(&self) -> Vec<Option<Rect>> {
+        self.items.iter().map(item_bounds).collect()
+    }
+}
+
+/// Conservative page-space bounds of one item.
+///
+/// Strokes are inflated by half their width so a thick line whose path misses a
+/// tile is still kept when its stroke reaches it; glyph outlines go through
+/// their font-to-page matrix.
+pub fn item_bounds(item: &Item) -> Option<Rect> {
+    match item {
+        Item::Fill { path, .. } => Some(path.bounding_box()),
+        Item::Stroke { path, width, .. } => {
+            Some(path.bounding_box().inflate(*width * 0.5, *width * 0.5))
+        }
+        Item::Glyph {
+            outline, transform, ..
+        } => Some(transform.transform_rect_bbox(outline.bounding_box())),
+        Item::Image { width, height, matrix, .. } => {
+            let (w, h) = (f64::from(*width), f64::from(*height));
+            let map = |x: f64, y: f64| {
+                (
+                    f64::from(matrix[0]) * x + f64::from(matrix[2]) * y + f64::from(matrix[4]),
+                    f64::from(matrix[1]) * x + f64::from(matrix[3]) * y + f64::from(matrix[5]),
+                )
+            };
+            let corners = [map(0.0, 0.0), map(w, 0.0), map(0.0, h), map(w, h)];
+            let mut min = corners[0];
+            let mut max = corners[0];
+            for (x, y) in corners {
+                min = (min.0.min(x), min.1.min(y));
+                max = (max.0.max(x), max.1.max(y));
+            }
+            Some(Rect::new(min.0, min.1, max.0, max.1))
+        }
+        Item::PushClip(path) => Some(path.bounding_box()),
+        Item::PopClip
+        | Item::PushGroup { .. }
+        | Item::PopGroup
+        | Item::PushMask(_)
+        | Item::PopMask => None,
+    }
+}

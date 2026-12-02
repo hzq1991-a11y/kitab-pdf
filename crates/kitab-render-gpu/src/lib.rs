@@ -1,0 +1,1320 @@
+//! GPU page renderer: a [`PageScene`] drawn by vello on the GPU, into a
+//! Direct3D 12 texture the window samples where it lies.
+//!
+//! This is G2 of the GPU plan (`pdf/HANDOFF.md` §7): the path is
+//!
+//! ```text
+//! PageScene            kitab-pdf-scene, from hayro's Device callbacks
+//!   -> vello::Scene     src/scene.rs, item for item as the CPU renderer does
+//!   -> wgpu (D3D12)     vello's compute rasterizer
+//!   -> texture shared by NT handle   src/interop.rs (D17)
+//!   -> RenderImage::kitab_from_shared_texture(handle, size)   (D18, gpui side)
+//! ```
+//!
+//! Nothing here reads a page back to RAM to show it: [`GpuRenderer::read_pixels`]
+//! exists for the parity test only, never for the display path.
+//!
+//! A page that uses something the GPU path cannot express yet (a soft mask,
+//! G4) is reported as [`scene::Unsupported`], and the caller renders that page
+//! with `kitab-render-cpu` instead — the page-level fallback of the plan.
+
+mod chunk;
+pub mod interop;
+pub mod scene;
+
+pub use chunk::ChunkRenderStats;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// NT handles can be reused after a texture is released, even by a new renderer.
+// A cached result must identify the allocation, not just the numeric handle.
+static NEXT_TEXTURE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+use anyhow::{Context as _, Result};
+use kitab_pdf_scene::PageScene;
+use vello::kurbo::{Affine, Rect};
+use vello::peniko::Color;
+use vello::wgpu;
+
+pub use kitab_core::MaskTint;
+pub use scene::Unsupported;
+
+/// A rendered page, alive for as long as its [`GpuRenderer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageImage {
+    /// The NT handle to hand to `RenderImage::kitab_from_shared_texture`.
+    pub handle: u64,
+    /// Texture width in device pixels.
+    pub width: u32,
+    /// Texture height in device pixels.
+    pub height: u32,
+    /// Set when the texture is one channel of coverage instead of colour: the
+    /// window tints it with these two colours (D23).
+    pub mask: Option<kitab_core::MaskTint>,
+}
+
+struct ChunkBatchItem {
+    scratch: chunk::ChunkLease,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// The full-screen pass that turns a colour page into coverage.
+struct MaskPipeline {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+/// Turns the rendered page into eight bits of coverage: `coverage = (paper -
+/// luma) / (paper - ink)`, which is the whole of what an ink-on-paper page holds.
+///
+/// `gamma` darkens the partially covered pixels (D31). Text drawn without hinting —
+/// vello has no hinting — lands its stems on fractional pixel positions, so a two-pixel
+/// stroke comes out as two 60 % grey pixels. As in Adobe's "stem darkening", the coverage
+/// is passed through a power curve before it becomes the mask, which thickens thin strokes
+/// back towards what a hinted rasteriser (MuPDF, SumatraPDF) shows at the same size.
+const MASK_WGSL: &str = r#"
+struct Params {
+    ink: f32,
+    paper: f32,
+    gamma: f32,
+    pad1: f32,
+};
+
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> params: Params;
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(index) / 2) * 4.0 - 1.0;
+    let y = f32(i32(index) % 2) * 4.0 - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(i32(position.x), i32(position.y));
+    let rgba = textureLoad(src, coord, 0);
+    let luma = dot(rgba.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let span = max(params.paper - params.ink, 1.0e-4);
+    let raw = clamp((params.paper - luma) / span, 0.0, 1.0);
+    let gamma = max(params.gamma, 1.0e-3);
+    let coverage = clamp(pow(raw, gamma) * params.pad1, 0.0, 1.0);
+    return vec4<f32>(coverage, 0.0, 0.0, 1.0);
+}
+"#;
+
+/// See [`MASK_WGSL`]: the power curve that darkens partial coverage of ink.
+///
+/// `1.0` changes nothing; smaller values thicken thin strokes, the way Adobe's stem
+/// darkening does for unhinted text. `KITAB_PDF_TEXT_GAMMA` overrides the default.
+pub fn text_contrast_gamma() -> f32 {
+    std::env::var("KITAB_PDF_TEXT_GAMMA")
+        .ok()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|gamma| (0.2..=1.0).contains(gamma))
+        .unwrap_or_else(|| kitab_core::text_contrast::text_contrast().0)
+}
+
+/// How much the coverage is *widened* on top of [`text_contrast_gamma`]'s darkening.
+///
+/// Gamma alone darkens a stem's edges without making the stem wider; a light typeface
+/// (this book's `ShanHeiSun-Light`) stays visibly thinner than the hinted, substituted
+/// face other readers show. `1.0` leaves the width alone, `KITAB_PDF_TEXT_GAIN` overrides.
+pub fn text_contrast_gain() -> f32 {
+    std::env::var("KITAB_PDF_TEXT_GAIN")
+        .ok()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|gain| (1.0..=2.0).contains(gain))
+        .unwrap_or_else(|| kitab_core::text_contrast::text_contrast().1)
+}
+
+/// Owns the Direct3D 12 device vello draws on and every page texture it handed out.
+///
+/// Field order is drop order: everything created *from* the device is declared
+/// before it, because releasing a Direct3D 12 resource after its device — and in
+/// particular a shared one — faults inside `D3D12Core.dll` on this driver. See
+/// [`GpuRenderer::drop`].
+pub struct GpuRenderer {
+    /// Pages stay alive (and their shared handles valid) until the renderer goes.
+    pages: HashMap<u64, interop::SharedTexture>,
+    /// What each page texture cost, in bytes: a coverage page is a quarter of a
+    /// colour page, so the budget has to remember which was which.
+    page_bytes: HashMap<u64, u64>,
+    /// Allocation identities, distinct even when Windows recycles an NT handle.
+    page_tokens: HashMap<u64, u64>,
+    /// The same handles in publication/use order, for [`GpuRenderer::evict_old_pages`].
+    order: std::collections::VecDeque<u64>,
+    /// When each page texture was made: a texture younger than
+    /// [`GpuRenderer::EVICT_GRACE`] is never evicted, because the window has not
+    /// opened it yet (its first paint comes a frame or two later).
+    made_at: HashMap<u64, std::time::Instant>,
+    texture_bytes: u64,
+    readbacks: u64,
+    mask: Option<MaskPipeline>,
+    /// One colour texture reused by the mask pass: a page of ink on paper is
+    /// drawn here first and turned into coverage. Creating a texture per page
+    /// left the allocator with a heap per page it could not hand back, which is
+    /// what made video memory climb while turning pages (M02632).
+    mask_scratch: Option<(u32, u32, interop::SharedTexture)>,
+    /// Per-request counters: scratch allocations must scale with unique chunk
+    /// sizes rather than the number of chunks. Scratch itself is page-local.
+    last_chunk_stats: ChunkRenderStats,
+    renderer: vello::Renderer,
+    info: wgpu::AdapterInfo,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+}
+
+/// A leaf's rectangle in page units, padded so a shape just outside the leaf
+/// still contributes its antialiasing to the edge pixels.
+fn chunk_area(scale: f64, (x, y, w, h): (u32, u32, u32, u32)) -> Rect {
+    let pad = 2.0 / scale.max(f64::MIN_POSITIVE);
+    Rect::new(
+        f64::from(x) / scale - pad,
+        f64::from(y) / scale - pad,
+        f64::from(x + w) / scale + pad,
+        f64::from(y + h) / scale + pad,
+    )
+}
+
+fn build_chunk(
+    page: &PageScene,
+    scale: f64,
+    (x, y, w, h): (u32, u32, u32, u32),
+    bounds: &[Option<Rect>],
+) -> Result<vello::Scene, Unsupported> {
+    let root = Affine::translate((-f64::from(x), -f64::from(y))) * Affine::scale(scale);
+    scene::to_vello_tile_culled(page, root, chunk_area(scale, (x, y, w, h)), bounds)
+}
+
+/// Build every rectangle in `rects`, spreading the work over the machine's
+/// threads. Results come back in the same order as `rects`.
+fn build_chunks(
+    page: &PageScene,
+    scale: f64,
+    rects: &[(u32, u32, u32, u32)],
+    bounds: &[Option<Rect>],
+    stats: &mut ChunkRenderStats,
+) -> Vec<Result<vello::Scene, Unsupported>> {
+    if rects.is_empty() {
+        return Vec::new();
+    }
+    let started = std::time::Instant::now();
+    let threads = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(rects.len());
+    let slice = rects.len().div_ceil(threads);
+    let mut results: Vec<(usize, Result<vello::Scene, Unsupported>)> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = rects
+                .chunks(slice)
+                .enumerate()
+                .map(|(chunk, tasks)| {
+                    let base = chunk * slice;
+                    scope.spawn(move || {
+                        tasks
+                            .iter()
+                            .enumerate()
+                            .map(|(index, &rect)| {
+                                (base + index, build_chunk(page, scale, rect, bounds))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("a chunk builder panicked"))
+                .collect()
+        });
+    results.sort_by_key(|(index, _)| *index);
+    stats.scene_us += started.elapsed().as_micros() as u64;
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+impl Drop for GpuRenderer {
+    fn drop(&mut self) {
+        // Belt and braces on top of the field order: the shared textures (and
+        // their raw `ID3D12Resource` handles) go before the device does.
+        self.pages.clear();
+    }
+}
+
+impl GpuRenderer {
+    /// Target for cached page textures. Large/high-DPI windows can need several
+    /// colour pages plus sharp tiles at once; 128 MiB forced fresh handles out
+    /// before the UI could import them during a zoom burst.
+    pub const TEXTURE_BUDGET: u64 = 256 * 1024 * 1024;
+    /// `KITAB_PDF_TEXTURE_BUDGET_MB=<n>` overrides the cache target. The window
+    /// also holds references to imported textures, so this is not process VRAM.
+    fn budget() -> u64 {
+        std::env::var("KITAB_PDF_TEXTURE_BUDGET_MB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|mb| *mb > 0)
+            .map_or(Self::TEXTURE_BUDGET, |mb| mb.saturating_mul(1024 * 1024))
+    }
+    /// Give the window time to open a shared handle before it is closed.
+    pub const EVICT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Maximum burst allowance. Unlike the cache target, this can force an old
+    /// fresh texture out; keep the most recently published one in every case.
+    pub const TEXTURE_CAP: u64 = 512 * 1024 * 1024;
+    /// Whether wgpu may keep spare allocations around for speed.
+    ///
+    /// `MemoryUsage` is the default: the Direct3D 12 backend otherwise keeps
+    /// staging buffers and descriptor heaps alive between frames, and an idle
+    /// renderer then costs 178 MB instead of 58 MB with no page texture in it
+    /// (D28 probe `renderer_footprint`). Page rendering measured the same either
+    /// way (`page_probe war.pdf 40`: 29.5 ms vs 28.7 ms first page, 6.7 vs 6.7
+    /// at 2×). `KITAB_PDF_MEMORY_HINTS=performance` brings the old default back
+    /// for comparing.
+    fn memory_hints() -> wgpu::MemoryHints {
+        match std::env::var("KITAB_PDF_MEMORY_HINTS").as_deref() {
+            // The pre-D28 default, kept for comparing render speed.
+            Ok("performance") => wgpu::MemoryHints::Performance,
+            _ => wgpu::MemoryHints::MemoryUsage,
+        }
+    }
+    /// Open the Direct3D 12 device and build vello's pipelines.
+    ///
+    /// Shader compilation is the slow part (a second or two); do it once.
+    pub fn new() -> Result<Self> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .context("no Direct3D 12 adapter for the GPU renderer")?;
+        let info = adapter.get_info();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("kitab-render-gpu"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: Self::memory_hints(),
+            trace: wgpu::Trace::Off,
+        }))
+        .context("creating the Direct3D 12 device")?;
+        let renderer = vello::Renderer::new(
+            &device,
+            vello::RendererOptions {
+                antialiasing_support: vello::AaSupport::all(),
+                ..Default::default()
+            },
+        )
+        .context("building vello's pipelines")?;
+        Ok(Self {
+            pages: HashMap::new(),
+            page_bytes: HashMap::new(),
+            page_tokens: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            made_at: HashMap::new(),
+            texture_bytes: 0,
+            readbacks: 0,
+            mask: None,
+            mask_scratch: None,
+            last_chunk_stats: ChunkRenderStats::default(),
+            renderer,
+            info,
+            queue,
+            device,
+        })
+    }
+
+    /// Which adapter the renderer runs on ("NVIDIA GeForce ... (Dx12)").
+    pub fn adapter(&self) -> &wgpu::AdapterInfo {
+        &self.info
+    }
+
+    /// The Direct3D 12 device vello draws on, for callers that upload their own
+    /// textures to it.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// The queue those uploads would be recorded on.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Render `page` at `scale` device pixels per page pixel into a texture
+    /// the window can sample, and return it.
+    ///
+    /// Waits for the GPU to finish: the window's Direct3D 11 device has no way
+    /// to wait on this device, and it may sample the texture the moment the
+    /// paint that called this returns.
+    pub fn render_page(&mut self, page: &PageScene, scale: f64) -> Result<PageImage> {
+        self.render_page_with(page, scale, None)
+    }
+
+    /// [`Self::render_page`], with per-item bounds so a page too big for one
+    /// vello scene is drawn in chunks instead of falling back to the CPU.
+    pub fn render_page_with(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        bounds: Option<&[Option<Rect>]>,
+    ) -> Result<PageImage> {
+        self.last_chunk_stats = ChunkRenderStats::default();
+        let width = ((f64::from(page.width) * scale).round().max(1.0)) as u32;
+        let height = ((f64::from(page.height) * scale).round().max(1.0)) as u32;
+        match scene::to_vello_with(page, Affine::scale(scale)) {
+            Err(Unsupported::TooComplex) if bounds.is_some() => {
+                self.render_page_chunked(page, scale, width, height, bounds.expect("checked"))
+            }
+            Err(error) => Err(error.into()),
+            Ok(vello_scene) => self.render_scene_into(&vello_scene, width, height),
+        }
+    }
+
+    /// Draw a page no single vello scene can hold. Every leaf is copied into
+    /// the final page immediately, before its scratch texture can be reused.
+    /// The rectangles partition the whole target, including white regions.
+    fn render_page_chunked(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        width: u32,
+        height: u32,
+        bounds: &[Option<Rect>],
+    ) -> Result<PageImage> {
+        let target = interop::create_shared_texture(&self.device, width, height)?;
+        let mut scratch = chunk::ChunkTextures::default();
+        let mut batch: Vec<ChunkBatchItem> = Vec::with_capacity(Self::CHUNK_BATCH);
+        let timing = std::env::var_os("KITAB_CHUNK_TIMING").is_some();
+        let started = std::time::Instant::now();
+        // Splitting is decided by the encoder, but the pieces of one level are
+        // built together over all threads: every build scans the page's item
+        // list, which is the dominant cost on a page of hundreds of thousands
+        // of drawings.
+        let leaves = self.collect_chunks(
+            page,
+            scale,
+            width,
+            height,
+            bounds,
+            &target.texture,
+            &mut scratch,
+            &mut batch,
+        )?;
+        self.flush_chunk_batch(&target.texture, &mut scratch, &mut batch)?;
+        let rendered = started.elapsed();
+        // The window's D3D11 device cannot wait on our queue. Publish only after
+        // every render/copy has completed; there is no CPU wait between leaves.
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .context("waiting for the chunked page")?;
+        let waited = started.elapsed();
+        if timing {
+            let stats = scratch.stats;
+            eprintln!(
+                "chunked {width}x{height}: build+draw {:.1} ms ({leaves} leaves, scene {:.1}, vello {:.1}, copies {:.1}), wait {:.1}; allocations {} / reuses {}",
+                rendered.as_secs_f64() * 1000.0,
+                stats.scene_us as f64 / 1000.0,
+                stats.render_us as f64 / 1000.0,
+                (rendered.as_secs_f64() * 1000.0)
+                    - (stats.scene_us as f64 / 1000.0)
+                    - (stats.render_us as f64 / 1000.0),
+                (waited - rendered).as_secs_f64() * 1000.0,
+                stats.allocations,
+                stats.reuses
+            );
+        }
+        self.last_chunk_stats = scratch.stats;
+        let handle = target.handle;
+        self.register_page(handle, target, width, height, 4);
+        Ok(PageImage {
+            handle,
+            width,
+            height,
+            mask: None,
+        })
+    }
+
+    /// Allocation/reuse counters for the last [`Self::render_page_with`] call.
+    /// A page drawn without chunks reports zeroes.
+    pub fn chunk_stats(&self) -> ChunkRenderStats {
+        self.last_chunk_stats
+    }
+
+    /// Render one tile of `page`: the same pixels the full page would have in
+    /// that rectangle, but only that many of them.
+    ///
+    /// `origin` is the tile's top-left in device pixels of the full page, the
+    /// way [`kitab_pdf_scene`]'s callers ask for tiles.
+    pub fn render_tile(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        origin: (u32, u32),
+        size: (u32, u32),
+        bounds: Option<&[Option<Rect>]>,
+    ) -> Result<PageImage> {
+        let root = Affine::translate((-(f64::from(origin.0)), -(f64::from(origin.1))))
+            * Affine::scale(scale);
+        // The tile's rectangle in page units, a little wider than the pixels so
+        // a shape just outside still contributes its antialiasing. Only the
+        // drawings inside it are encoded (M02632: a page with a clip around
+        // every drawing is otherwise too much for vello).
+        let pad = 2.0 / scale.max(f64::MIN_POSITIVE);
+        let area = Rect::new(
+            f64::from(origin.0) / scale - pad,
+            f64::from(origin.1) / scale - pad,
+            f64::from(origin.0 + size.0) / scale + pad,
+            f64::from(origin.1 + size.1) / scale + pad,
+        );
+        let vello_scene = match bounds {
+            Some(bounds) => scene::to_vello_tile_culled(page, root, area, bounds)?,
+            None => scene::to_vello_tile(page, root, area)?,
+        };
+        self.render_scene_into(&vello_scene, size.0.max(1), size.1.max(1))
+    }
+
+    /// Render `page` as a page of ink on paper: one channel of coverage plus the
+    /// two colours, a quarter of the memory of the RGBA page (D23).
+    ///
+    /// The page is drawn as usual into a throw-away RGBA texture, then a
+    /// full-screen pass turns it into coverage. `tint` says what the mask stands
+    /// for; it is chosen by whoever classified the page (the engine).
+    pub fn render_page_masked(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        tint: kitab_core::MaskTint,
+    ) -> Result<PageImage> {
+        self.render_page_masked_with_contrast(
+            page,
+            scale,
+            tint,
+            text_contrast_gamma(),
+            text_contrast_gain(),
+        )
+    }
+
+    /// Render with the same contrast snapshot used by the caller's cache key.
+    /// Reading the global setting again during encoding could otherwise store
+    /// new pixels under the previous setting when the UI changes it mid-render.
+    pub fn render_page_masked_with_contrast(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        tint: kitab_core::MaskTint,
+        gamma: f32,
+        gain: f32,
+    ) -> Result<PageImage> {
+        let width = ((f64::from(page.width) * scale).round().max(1.0)) as u32;
+        let height = ((f64::from(page.height) * scale).round().max(1.0)) as u32;
+        let vello_scene = scene::to_vello_with(page, Affine::scale(scale))?;
+
+        // The colour page is scratch: it is turned into coverage right away, and
+        // the same texture is reused for the next page so the allocator does not
+        // accumulate a heap per page (M02632).
+        let scratch = match self.mask_scratch.take() {
+            Some((w, h, texture)) if w == width && h == height => texture,
+            _ => interop::create_shared_texture(&self.device, width, height)?,
+        };
+        self.draw_into(&vello_scene, width, height, &scratch)?;
+        let mask = interop::create_shared_texture_with(
+            &self.device,
+            width,
+            height,
+            interop::SharedFormat::R8,
+        )?;
+        let handle = mask.handle;
+        self.mask_pass(&scratch, &mask, tint, gamma, gain)?;
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        self.mask_scratch = Some((width, height, scratch));
+
+        self.register_page(handle, mask, width, height, 1);
+        Ok(PageImage {
+            handle,
+            width,
+            height,
+            mask: Some(tint),
+        })
+    }
+
+    /// Turn the rendered page (`source`, RGBA) into coverage in `mask` (R8).
+    fn mask_pass(
+        &mut self,
+        source: &interop::SharedTexture,
+        mask: &interop::SharedTexture,
+        tint: kitab_core::MaskTint,
+        gamma: f32,
+        gain: f32,
+    ) -> Result<()> {
+        self.ensure_mask_pipeline()?;
+        let (pipeline, layout) = {
+            let mask = self.mask.as_ref().expect("just built");
+            (mask.pipeline.clone(), mask.layout.clone())
+        };
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let target_view = mask
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        // ink and paper are grey for a monochrome page; the shader works on
+        // luminance, so one channel each is enough.
+        let ink = tint.ink[0];
+        let paper = tint.paper[0];
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&ink.to_le_bytes());
+        bytes[4..8].copy_from_slice(&paper.to_le_bytes());
+        bytes[8..12].copy_from_slice(&gamma.to_le_bytes());
+        bytes[12..16].copy_from_slice(&gain.to_le_bytes());
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kitab mask tint"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&uniform, 0, &bytes);
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kitab mask"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kitab mask"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kitab mask"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// The pipeline that turns a colour page into coverage, built once.
+    fn ensure_mask_pipeline(&mut self) -> Result<()> {
+        if self.mask.is_none() {
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("kitab mask"),
+                    source: wgpu::ShaderSource::Wgsl(MASK_WGSL.into()),
+                });
+            let layout = self
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("kitab mask"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+            let pipeline_layout =
+                self.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("kitab mask"),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+            let pipeline = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("kitab mask"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::R8Unorm,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::RED,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            self.mask = Some(MaskPipeline { pipeline, layout });
+        }
+        Ok(())
+    }
+
+    /// Draw `page` under `root` into a fresh shared texture of `width`×`height`.
+    fn render_with(
+        &mut self,
+        page: &PageScene,
+        root: Affine,
+        width: u32,
+        height: u32,
+    ) -> Result<PageImage> {
+        // Build the vello scene first: a page the GPU cannot express (a soft
+        // mask, D21) fails here, before a texture is committed to the cache.
+        let vello_scene = scene::to_vello_with(page, root)?;
+        self.render_scene_into(&vello_scene, width, height)
+    }
+
+    /// Draw an already-built vello scene into a fresh shared texture.
+    fn render_scene_into(
+        &mut self,
+        vello_scene: &vello::Scene,
+        width: u32,
+        height: u32,
+    ) -> Result<PageImage> {
+        let shared = self.draw_scene(vello_scene, width, height)?;
+        let handle = shared.handle;
+        self.register_page(handle, shared, width, height, 4);
+        Ok(PageImage {
+            handle,
+            width,
+            height,
+            mask: None,
+        })
+    }
+
+    /// Draw a vello scene into a fresh shared RGBA texture (not yet kept).
+    fn draw_scene(
+        &mut self,
+        vello_scene: &vello::Scene,
+        width: u32,
+        height: u32,
+    ) -> Result<interop::SharedTexture> {
+        let shared = interop::create_shared_texture(&self.device, width, height)?;
+        self.draw_into(vello_scene, width, height, &shared)?;
+        Ok(shared)
+    }
+
+    /// Draw a vello scene into `shared`, a `width`×`height` texture.
+    fn draw_into(
+        &mut self,
+        vello_scene: &vello::Scene,
+        width: u32,
+        height: u32,
+        shared: &interop::SharedTexture,
+    ) -> Result<()> {
+        let view = shared
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.renderer
+            .render_to_texture(
+                &self.device,
+                &self.queue,
+                &vello_scene,
+                &view,
+                &vello::RenderParams {
+                    // The CPU renderer fills white before drawing; here the
+                    // render target starts that way, which is the same picture
+                    // and one pass cheaper.
+                    base_color: Color::WHITE,
+                    width,
+                    height,
+                    antialiasing_method: vello::AaConfig::Area,
+                },
+            )
+            .context("vello render")?;
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        Ok(())
+    }
+
+    /// Leaf rectangles keep their scratch alive until the batch's copies have
+    /// been submitted; a fourth draw would need a new allocation anyway.
+    const CHUNK_BATCH: usize = 3;
+
+    /// Split the page until every rectangle encodes, drawing each piece as soon
+    /// as its level is complete. Submitting a piece returns without waiting, so
+    /// the GPU works through one level while the CPU builds the next.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_chunks(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        width: u32,
+        height: u32,
+        bounds: &[Option<Rect>],
+        target: &wgpu::Texture,
+        scratch: &mut chunk::ChunkTextures,
+        batch: &mut Vec<ChunkBatchItem>,
+    ) -> Result<usize> {
+        let mut leaves = 0usize;
+        let mut frontier = vec![(0u32, 0u32, width, height)];
+        let mut depth = 0u32;
+        while !frontier.is_empty() && depth < 6 {
+            let mut splits = Vec::new();
+            let mut terminal = Vec::new();
+            for rect in frontier.drain(..) {
+                if rect.2 > 32 && rect.3 > 32 {
+                    let (x, y, w, h) = rect;
+                    let (hw, hh) = (w / 2, h / 2);
+                    splits.extend([
+                        (x, y, hw, hh),
+                        (x + hw, y, w - hw, hh),
+                        (x, y + hh, hw, h - hh),
+                        (x + hw, y + hh, w - hw, h - hh),
+                    ]);
+                } else {
+                    terminal.push(rect);
+                }
+            }
+            for (rect, product) in splits.iter().copied().zip(build_chunks(
+                page,
+                scale,
+                &splits,
+                bounds,
+                &mut scratch.stats,
+            )) {
+                match product {
+                    Ok(scene) => {
+                        self.render_chunk(&scene, rect, target, scratch, batch)?;
+                        leaves += 1;
+                    }
+                    Err(Unsupported::TooComplex) => frontier.push(rect),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            for (rect, product) in terminal.iter().copied().zip(build_chunks(
+                page,
+                scale,
+                &terminal,
+                bounds,
+                &mut scratch.stats,
+            )) {
+                match product {
+                    Ok(scene) => {
+                        self.render_chunk(&scene, rect, target, scratch, batch)?;
+                        leaves += 1;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            depth += 1;
+        }
+        // The depth limit is reached with pieces the encoder still refuses: build
+        // them anyway so the caller sees the encoder's own error, not a short page.
+        if !frontier.is_empty() {
+            for (rect, product) in frontier.iter().copied().zip(build_chunks(
+                page,
+                scale,
+                &frontier,
+                bounds,
+                &mut scratch.stats,
+            )) {
+                let scene = product?;
+                self.render_chunk(&scene, rect, target, scratch, batch)?;
+                leaves += 1;
+            }
+        }
+        Ok(leaves)
+    }
+
+    /// Draw one collected leaf into a leased scratch texture and queue its copy.
+    fn render_chunk(
+        &mut self,
+        scene: &vello::Scene,
+        (x, y, w, h): (u32, u32, u32, u32),
+        target: &wgpu::Texture,
+        scratch: &mut chunk::ChunkTextures,
+        batch: &mut Vec<ChunkBatchItem>,
+    ) -> Result<()> {
+        let started = std::time::Instant::now();
+        let lease = scratch.acquire(&self.device, w, h);
+        self.renderer
+            .render_to_texture(
+                &self.device,
+                &self.queue,
+                scene,
+                &lease.view,
+                &vello::RenderParams {
+                    base_color: Color::WHITE,
+                    // The scratch is rounded up to share a texture with its
+                    // neighbours; only the leaf's rectangle is copied out.
+                    width: lease.render_width,
+                    height: lease.render_height,
+                    antialiasing_method: vello::AaConfig::Area,
+                },
+            )
+            .context("vello chunk render")?;
+        scratch.stats.render_us += started.elapsed().as_micros() as u64;
+        scratch.stats.chunks += 1;
+        batch.push(ChunkBatchItem {
+            scratch: lease,
+            x,
+            y,
+            width: w,
+            height: h,
+        });
+        if batch.len() >= Self::CHUNK_BATCH {
+            self.flush_chunk_batch(target, scratch, batch)?;
+        }
+        Ok(())
+    }
+
+    /// Copy a batch of finished leaves into their places on the page, then give
+    /// their scratch back. The copies are submitted before the next leaves can
+    /// draw into the same textures, so queue order protects every tile.
+    fn flush_chunk_batch(
+        &mut self,
+        target: &wgpu::Texture,
+        scratch: &mut chunk::ChunkTextures,
+        batch: &mut Vec<ChunkBatchItem>,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kitab chunk copies"),
+            });
+        for item in batch.iter() {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &item.scratch.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: item.x,
+                        y: item.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: item.width,
+                    height: item.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+        for item in batch.drain(..) {
+            scratch.release(item.scratch);
+        }
+        Ok(())
+    }
+
+    /// Keep a finished texture until the budget or the window lets it go.
+    fn register_page(
+        &mut self,
+        handle: u64,
+        shared: interop::SharedTexture,
+        width: u32,
+        height: u32,
+        channels: u64,
+    ) {
+        let bytes = u64::from(width) * u64::from(height) * channels;
+        self.pages.insert(handle, shared);
+        self.page_bytes.insert(handle, bytes);
+        self.page_tokens
+            .insert(handle, NEXT_TEXTURE_TOKEN.fetch_add(1, Ordering::Relaxed));
+        self.order.push_back(handle);
+        self.made_at.insert(handle, std::time::Instant::now());
+        self.texture_bytes += bytes;
+        self.evict_old_pages();
+    }
+
+    /// Drop the oldest page textures while the GPU memory this renderer holds is
+    /// over [`Self::TEXTURE_BUDGET`].
+    ///
+    /// The window's Direct3D 11 atlas keeps its own reference to anything it has
+    /// already opened, so a texture that is still on screen stays valid; only
+    /// ones nobody opened (or that were evicted after the atlas dropped them) go.
+    fn evict_old_pages(&mut self) {
+        let budget = Self::budget();
+        self.trim_pages(budget, Self::TEXTURE_CAP.max(budget));
+    }
+
+    fn trim_pages(&mut self, budget: u64, cap: u64) {
+        // Scan once, skipping fresh handles while under the burst cap. The old
+        // second pass forced all young textures out at the soft target, making
+        // EVICT_GRACE ineffective exactly during the zoom bursts it protects.
+        let mut left = self.order.len();
+        let newest = self.order.back().copied();
+        while self.texture_bytes > budget && left > 0 {
+            left -= 1;
+            let Some(handle) = self.order.pop_front() else {
+                break;
+            };
+            let young = self
+                .made_at
+                .get(&handle)
+                .is_some_and(|made| made.elapsed() < Self::EVICT_GRACE);
+            if Some(handle) == newest || (young && self.texture_bytes <= cap) {
+                self.order.push_back(handle);
+                continue;
+            }
+            if let Some(texture) = self.pages.remove(&handle) {
+                self.made_at.remove(&handle);
+                self.page_tokens.remove(&handle);
+                let bytes = self
+                    .page_bytes
+                    .remove(&handle)
+                    .unwrap_or_else(|| u64::from(texture.width) * u64::from(texture.height) * 4);
+                self.texture_bytes = self.texture_bytes.saturating_sub(bytes);
+            }
+        }
+    }
+
+    /// Allocation identity of a renderer-owned texture. The token is unique
+    /// across releases and renderer instances, unlike a Windows NT handle.
+    pub fn page_token(&self, image: &PageImage) -> Option<u64> {
+        let texture = self.pages.get(&image.handle)?;
+        if texture.width != image.width || texture.height != image.height {
+            return None;
+        }
+        self.page_tokens.get(&image.handle).copied()
+    }
+
+    /// Re-publish an already completed texture only if this exact allocation
+    /// remains alive. Renew the first-import grace and LRU position because the
+    /// window may need to import it again after dropping its previous image.
+    pub fn touch_page(&mut self, image: &PageImage, token: u64) -> bool {
+        if self.page_token(image) != Some(token) {
+            return false;
+        }
+        self.order.retain(|handle| *handle != image.handle);
+        self.order.push_back(image.handle);
+        self.made_at.insert(image.handle, std::time::Instant::now());
+        true
+    }
+
+    /// How many times pixels were copied back to the CPU. The display path must
+    /// keep this at zero; only tests and diagnostics raise it.
+    pub fn readbacks(&self) -> u64 {
+        self.readbacks
+    }
+
+    /// Give back everything the pages left behind, keeping the device and the
+    /// pipelines.
+    ///
+    /// The page textures are the part that grows with use; the device plus
+    /// vello's pipelines cost a fixed 58 MB and take ~0.6 s to open. Dropping
+    /// the whole renderer also leaks ~112 process handles inside wgpu's
+    /// Direct3D 12 backend on every lifecycle (D28 probe `renderer_cycles`), so
+    /// an idle reader releases the textures and keeps the device. Returns how
+    /// many bytes of page texture were let go, for the trace.
+    pub fn release_textures(&mut self) -> u64 {
+        let freed = self.texture_bytes;
+        self.pages.clear();
+        self.page_bytes.clear();
+        self.page_tokens.clear();
+        self.order.clear();
+        self.made_at.clear();
+        self.texture_bytes = 0;
+        // A page of ink on paper is drawn into this first: it is page-sized.
+        self.mask_scratch = None;
+        // Let the driver actually free them now rather than at the next submit.
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        freed
+    }
+
+    /// How much GPU memory the page textures hold, in bytes.
+    pub fn texture_bytes(&self) -> u64 {
+        self.texture_bytes
+    }
+
+    /// How many page textures are held. Each one is also opened by the window's
+    /// atlas, so this is half of what the process keeps alive.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Render and copy the pixels back. **Tests only**: the window never does
+    /// this (that is the whole point of the shared texture).
+    pub fn render_page_pixels(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        let image = self.render_page(page, scale)?;
+        let pixels = self.read_pixels(&image)?;
+        Ok((image.width, image.height, pixels))
+    }
+
+    /// Render one tile and copy the pixels back. **Probes only**
+    /// (`examples/tile_probe.rs`), so a culled tile can be compared with the
+    /// CPU's.
+    pub fn render_page_pixels_tile(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        origin: (u32, u32),
+        size: (u32, u32),
+        bounds: Option<&[Option<Rect>]>,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        let image = self.render_tile(page, scale, origin, size, bounds)?;
+        let pixels = self.read_pixels(&image)?;
+        Ok((image.width, image.height, pixels))
+    }
+
+    /// Render an already-built vello scene and copy the pixels back.
+    ///
+    /// **Probes only** (`examples/mask_probe.rs`): the display path always goes
+    /// through [`Self::render_page`], which builds the scene itself.
+    pub fn render_scene_pixels(
+        &mut self,
+        scene: &vello::Scene,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        let image = self.render_scene_into(scene, width.max(1), height.max(1))?;
+        let pixels = self.read_pixels(&image)?;
+        Ok((image.width, image.height, pixels))
+    }
+
+    /// Read one page texture back as RGBA8 rows (premultiplied, as vello writes it).
+    pub fn read_pixels(&mut self, image: &PageImage) -> Result<Vec<u8>> {
+        self.read_channels(image, 4)
+    }
+
+    /// Read a page of coverage back, one byte per pixel (tests only).
+    pub fn read_mask(&mut self, image: &PageImage) -> Result<Vec<u8>> {
+        self.read_channels(image, 1)
+    }
+
+    fn read_channels(&mut self, image: &PageImage, channels: u32) -> Result<Vec<u8>> {
+        self.readbacks += 1;
+        let shared = self
+            .pages
+            .get(&image.handle)
+            .context("no such page texture")?;
+        let bytes_per_row = image.width * channels;
+        let padded_row = bytes_per_row.div_ceil(256) * 256;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kitab page readback"),
+            size: u64::from(padded_row) * u64::from(image.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kitab page readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &shared.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(image.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: image.width,
+                height: image.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let slice = buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        receiver
+            .recv()
+            .context("the readback never completed")?
+            .context("mapping the readback buffer")?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| anyhow::anyhow!("map range: {error:?}"))?;
+        let mut pixels = Vec::with_capacity((bytes_per_row * image.height) as usize);
+        for row in 0..image.height {
+            let start = (row * padded_row) as usize;
+            pixels.extend_from_slice(&mapped[start..start + bytes_per_row as usize]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        Ok(pixels)
+    }
+
+    /// Drop every page texture handed out so far (the window's atlas keeps its
+    /// own reference to the ones it already opened).
+    pub fn clear(&mut self) {
+        self.pages.clear();
+        self.page_bytes.clear();
+        self.page_tokens.clear();
+        self.order.clear();
+        self.made_at.clear();
+        self.texture_bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod texture_budget_tests {
+    use super::{GpuRenderer, interop};
+
+    #[test]
+    fn cached_page_touch_renews_grace_and_rejects_recycled_allocations() {
+        let mut renderer = GpuRenderer::new().expect("a Direct3D 12 adapter");
+        let mut images = Vec::new();
+        for _ in 0..2 {
+            let texture = interop::create_shared_texture(renderer.device(), 512, 512)
+                .expect("a shared texture");
+            let handle = texture.handle;
+            renderer.register_page(handle, texture, 512, 512, 4);
+            images.push(super::PageImage {
+                handle,
+                width: 512,
+                height: 512,
+                mask: None,
+            });
+        }
+        let first = images[0];
+        let token = renderer.page_token(&first).unwrap();
+        let expired = std::time::Instant::now() - GpuRenderer::EVICT_GRACE;
+        for made in renderer.made_at.values_mut() {
+            *made = expired;
+        }
+        assert!(renderer.touch_page(&first, token));
+        assert_eq!(renderer.order.back(), Some(&first.handle));
+        assert!(renderer.made_at[&first.handle].elapsed() < GpuRenderer::EVICT_GRACE);
+        assert_eq!(renderer.page_count(), 2);
+        renderer.trim_pages(1024 * 1024, 2 * 1024 * 1024);
+        assert_eq!(renderer.page_count(), 1);
+        assert_eq!(renderer.page_token(&first), Some(token));
+        assert!(renderer.page_token(&images[1]).is_none());
+        assert!(!renderer.touch_page(&first, token.wrapping_add(1)));
+        renderer.release_textures();
+        assert!(!renderer.touch_page(&first, token));
+        let texture = interop::create_shared_texture(renderer.device(), 512, 512)
+            .expect("a replacement texture");
+        let handle = texture.handle;
+        renderer.register_page(handle, texture, 512, 512, 4);
+        let replacement = super::PageImage { handle, ..first };
+        assert_ne!(renderer.page_token(&replacement), Some(token));
+        assert!(!renderer.touch_page(&replacement, token));
+        assert_eq!(renderer.readbacks(), 0);
+        renderer.clear();
+        assert!(renderer.page_token(&replacement).is_none());
+    }
+
+    #[test]
+    fn grace_then_cap_then_expiry_preserves_the_latest_handle() {
+        let mut renderer = GpuRenderer::new().expect("a Direct3D 12 adapter");
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let texture = interop::create_shared_texture(renderer.device(), 512, 512)
+                .expect("a 1 MiB shared texture");
+            let handle = texture.handle;
+            handles.push(handle);
+            renderer.register_page(handle, texture, 512, 512, 4);
+        }
+        // Force pressure without changing the environment or waiting two seconds.
+        renderer.trim_pages(1024 * 1024, 4 * 1024 * 1024);
+        assert_eq!(renderer.page_count(), 3);
+        assert!(
+            handles
+                .iter()
+                .all(|handle| renderer.pages.contains_key(handle))
+        );
+
+        renderer.trim_pages(1024 * 1024, 2 * 1024 * 1024);
+        assert_eq!(renderer.page_count(), 2, "the burst cap may override grace");
+        let newest = *handles.last().unwrap();
+        assert!(renderer.pages.contains_key(&newest));
+
+        let expired = std::time::Instant::now() - GpuRenderer::EVICT_GRACE;
+        for made in renderer.made_at.values_mut() {
+            *made = expired;
+        }
+        renderer.trim_pages(1024 * 1024, 2 * 1024 * 1024);
+        assert_eq!(renderer.page_count(), 1);
+        assert_eq!(renderer.texture_bytes(), 1024 * 1024);
+        assert!(renderer.pages.contains_key(&newest));
+
+        // The newest result must reach the caller alive even if larger than cap.
+        renderer.trim_pages(1, 1);
+        assert_eq!(renderer.page_count(), 1);
+        renderer.release_textures();
+        assert_eq!(renderer.page_count(), 0);
+        assert_eq!(renderer.texture_bytes(), 0);
+    }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "kitab-render-gpu"
+description = "Renders a PageScene with vello on the GPU into a Direct3D 12 texture shared with the window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+kitab-pdf-scene = { workspace = true }
+# Only for `MaskTint`/`SharedPage`: the types the engine hands to the window.
+kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
+# vello re-exports the wgpu it was built against, so there is exactly one wgpu.
+vello = "0.12.0"
+pollster = "0.4"
+anyhow = "1"
+
+[dev-dependencies]
+kitab-render-cpu = { workspace = true }
+image = { workspace = true }
+# The quality gate in pdf/specs/12-quality-gates.md measures against hayro's own
+# rasterizer, so the diagnostics compare all three renderers.
+hayro = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# Must be the same windows version wgpu-hal 30 is built with (0.62), or the
+# Direct3D 12 COM pointers are different types.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
+    # The regression test counts the process's handles (D28).
+    "Win32_System_Threading",
+] }

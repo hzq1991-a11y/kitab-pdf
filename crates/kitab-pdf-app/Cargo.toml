@@ -13,3 +13,12 @@ kitab-theme = { path = "../../../spike/kitab/crates/kitab-theme" }
 kitab-ui = { path = "../../../spike/kitab/crates/kitab-ui" }
 kitab-engine-pdf.workspace = true
 kitab-engine-mupdf.workspace = true
+# `data_dir()`: settings.json and library.json live where kitab keeps its data.
+kitab-os = { path = "../../../spike/kitab/crates/kitab-os" }
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# `SetProcessDpiAwarenessContext` before the first window: gpui's Windows
+# backend never declares DPI awareness, so on a 125-200 % display Windows
+# renders the app at 96 dpi and scales the surface up (soft, grey text).
+windows = { version = "0.62", features = ["Win32_UI_HiDpi"] }

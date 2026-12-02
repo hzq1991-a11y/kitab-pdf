@@ -208,6 +208,75 @@ fn fill_rule_of(rule: hayro::hayro_interpret::FillRule) -> FillRule {
     }
 }
 
+/// The most pixels a decoded image mask may take before it is shrunk.
+///
+/// Scanned books can have one stencil per page with a pixel count equal to the page's point
+/// size (6084x8420 here): 51 Mpix, and four times that as RGBA. Eight megapixels is still
+/// three times what a fit-width view of such a page needs, and keeps a page's scene at
+/// ~32 MB. `KITAB_PDF_STENCIL_MPIX` overrides it.
+fn stencil_max_pixels() -> u64 {
+    std::env::var("KITAB_PDF_STENCIL_MPIX")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|mpix| *mpix >= 1.0)
+        .map_or(8 << 20, |mpix| (mpix * 1e6) as u64)
+}
+
+/// How big to ask the decoder for, so a downscale can happen inside it (JBIG2/JPEG 2000).
+fn stencil_hint(width: u32, height: u32) -> Option<(u32, u32)> {
+    let max = stencil_max_pixels();
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= max {
+        return None;
+    }
+    let scale = (max as f64 / pixels as f64).sqrt();
+    Some((
+        (f64::from(width) * scale).max(1.0) as u32,
+        (f64::from(height) * scale).max(1.0) as u32,
+    ))
+}
+
+/// Box-filter a decoded mask down to at most `max_pixels`, returning the factors used.
+///
+/// The factors are `decoded size / shrunk size`, which the caller multiplies into the image
+/// matrix so the mask still covers the page exactly.
+fn shrink_mask(
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    max_pixels: u64,
+) -> (Vec<u8>, u32, u32, f64, f64) {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= max_pixels || width < 2 || height < 2 {
+        return (data, width, height, 1.0, 1.0);
+    }
+    let factor = ((pixels as f64 / max_pixels as f64).sqrt().ceil() as u32).max(2);
+    let out_width = (width / factor).max(1);
+    let out_height = (height / factor).max(1);
+    let mut out = vec![0u8; (out_width * out_height) as usize];
+    let area = u32::from(factor) * u32::from(factor);
+    for y in 0..out_height {
+        for x in 0..out_width {
+            let mut sum = 0u32;
+            for dy in 0..factor {
+                let row = (y * factor + dy).min(height - 1) as usize * width as usize;
+                for dx in 0..factor {
+                    let px = (x * factor + dx).min(width - 1) as usize;
+                    sum += u32::from(data[row + px]);
+                }
+            }
+            out[(y * out_width + x) as usize] = (sum / area) as u8;
+        }
+    }
+    (
+        out,
+        out_width,
+        out_height,
+        f64::from(width) / f64::from(out_width),
+        f64::from(height) / f64::from(out_height),
+    )
+}
+
 impl<'a> Device<'a> for SceneDevice {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
         // Shadings are sampled over the shape bbox in page space, like hayro does.
@@ -355,8 +424,46 @@ impl<'a> Device<'a> for SceneDevice {
                     None,
                 );
             }
-            // Stencil (image mask) paints need their paint colour; approximate by skipping.
-            Image::Stencil(_) => self.skipped += 1,
+            // Stencil (image mask) paints: the mask is 1-bit coverage and the paint is a
+            // solid colour, so the page draws it as a solid image with the coverage as alpha.
+            // Whole scanned books are one big stencil per page (文小刚.pdf: 6084x8420 pt page,
+            // one 6084x8420 mask), and skipping it left the page blank.
+            Image::Stencil(stencil) => {
+                let hint = stencil_hint(stencil.width(), stencil.height());
+                stencil.with_stencil(
+                    |mask, paint| {
+                        let hayro::hayro_interpret::Paint::Color(paint_color) = paint else {
+                            // A pattern painted through a mask needs a repetition pass.
+                            self.skipped += 1;
+                            return;
+                        };
+                        let [red, green, blue, paint_alpha] = paint_color.to_rgba().to_rgba8();
+                        let (data, width, height, factor_x, factor_y) =
+                            shrink_mask(mask.data, mask.width, mask.height, stencil_max_pixels());
+                        let mut rgba = Vec::with_capacity(data.len() * 4);
+                        for value in &data {
+                            // The decoder already inverted stencil masks: 255 means paint.
+                            let alpha = u16::from(*value) * u16::from(paint_alpha) / 255;
+                            rgba.extend_from_slice(&[red, green, blue, alpha as u8]);
+                        }
+                        let local = Affine::scale_non_uniform(
+                            f64::from(mask.scale_factors.0) * factor_x,
+                            f64::from(mask.scale_factors.1) * factor_y,
+                        );
+                        let m = (props.transform * local).as_coeffs();
+                        self.push(Item::Image {
+                            width,
+                            height,
+                            rgba,
+                            matrix: [
+                                m[0] as f32, m[1] as f32, m[2] as f32, m[3] as f32, m[4] as f32,
+                                m[5] as f32,
+                            ],
+                        });
+                    },
+                    hint,
+                );
+            }
         }
     }
 
@@ -397,12 +504,93 @@ pub fn compile_page(
     );
     hayro::hayro_interpret::interpret_page(page, &mut context, &mut device);
     let skipped = device.skipped();
+    let items = device.finish();
+    let before = items.len();
+    let items = coalesce_clips(items);
+    if std::env::var_os("KITAB_SCENE_DEBUG").is_some() {
+        eprintln!("scene: {before} items -> {} after clip coalescing", items.len());
+    }
     Ok((
         PageScene {
             width,
             height,
-            items: device.finish(),
+            items,
         },
         skipped,
     ))
+}
+
+/// Merge adjacent `PushClip(P) … PopClip` runs that clip to the *same* path.
+///
+/// Plotting libraries clip once per element: page 9 of ZZZ4 pushes 65,761 clip
+/// layers in runs of a few items, using only three distinct paths. That is
+/// correct PDF, but vello's encoder stops drawing when a scene carries tens of
+/// thousands of clips, and every renderer pays for the pushes. Merging turns
+/// `push P; a; pop; push P; b; pop` into `push P; a; b; pop`, which draws the
+/// same pixels: nothing between two merged runs draws with the clip off.
+fn coalesce_clips(items: Vec<Item>) -> Vec<Item> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut index = 0;
+    while index < items.len() {
+        let Item::PushClip(path) = &items[index] else {
+            out.push(items[index].clone());
+            index += 1;
+            continue;
+        };
+        let path = path.clone();
+        let end = matching_pop(&items, index);
+        if end <= index {
+            out.push(items[index].clone());
+            index += 1;
+            continue;
+        }
+        // The content of this run, then of every following run that clips to
+        // the same path.
+        let mut bodies = vec![(index + 1, end)];
+        let mut last = end;
+        loop {
+            let next = last + 1;
+            let Some(Item::PushClip(next_path)) = items.get(next) else {
+                break;
+            };
+            if *next_path != path {
+                break;
+            }
+            let next_end = matching_pop(&items, next);
+            if next_end <= next {
+                break;
+            }
+            bodies.push((next + 1, next_end));
+            last = next_end;
+        }
+        if bodies.len() == 1 {
+            out.extend(items[index..=last].iter().cloned());
+        } else {
+            out.push(Item::PushClip(path));
+            for (from, to) in bodies {
+                out.extend(items[from..to].iter().cloned());
+            }
+            out.push(Item::PopClip);
+        }
+        index = last + 1;
+    }
+    out
+}
+
+/// Index of the `PopClip` that closes the `PushClip` at `start`.
+fn matching_pop(items: &[Item], start: usize) -> usize {
+    let mut depth = 0i32;
+    for (offset, item) in items.iter().enumerate().skip(start) {
+        match item {
+            Item::PushClip(_) => depth += 1,
+            Item::PopClip => {
+                depth -= 1;
+                if depth == 0 {
+                    return offset;
+                }
+            }
+            _ => {}
+        }
+    }
+    items.len()
 }

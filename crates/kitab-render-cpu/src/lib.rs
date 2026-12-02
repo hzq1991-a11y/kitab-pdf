@@ -11,6 +11,8 @@
 
 pub mod native;
 
+pub mod pixels;
+
 pub mod plan;
 
 use kitab_hep::scene::{DecodedScene, RunKind, Text};
@@ -240,7 +242,10 @@ fn render_plan_with(
     origin_shift: Affine,
 ) -> Pixmap {
     let rect = plan.rect;
-    let mut ctx = RenderContext::new(width.max(1), height.max(1));
+    let mut ctx = RenderContext::new_with(width.max(1), height.max(1), vello_cpu::RenderSettings {
+        num_threads: 0,
+        ..Default::default()
+    });
     ctx.set_transform(origin_shift * device_transform(rect, options.scale));
     if options.white_background {
         ctx.set_paint(Color::from_rgba8(255, 255, 255, 255));

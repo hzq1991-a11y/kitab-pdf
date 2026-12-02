@@ -11,5 +11,21 @@ kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
 kitab-ui = { path = "../../../spike/kitab/crates/kitab-ui" }
 kitab-pdf-scene.workspace = true
 kitab-render-cpu.workspace = true
+# The GPU path: pages drawn by vello into a texture the window samples (D20).
+kitab-render-gpu.workspace = true
 hayro.workspace = true
 vello_cpu.workspace = true
+
+[dev-dependencies]
+# The probes under examples/ write PNGs so a page can be looked at.
+image.workspace = true
+# `engine_write_probe` builds the router the app builds: PDF engine plus the fallback.
+kitab-engine-mupdf = { path = "../kitab-engine-mupdf" }
+# The G3 test opens the engine's shared texture with its own Direct3D 11 device,
+# the way the window does. windows 0.61 is the version gpui is built with.
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+] }

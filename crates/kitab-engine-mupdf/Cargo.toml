@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "kitab-engine-mupdf"
 description = "MuPDF as a kitab_ui::DocEngine, used as the per-page fallback for PDFs"
 version.workspace = true
@@ -10,3 +10,7 @@ license.workspace = true
 kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
 kitab-ui = { path = "../../../spike/kitab/crates/kitab-ui" }
 kitab-mupdf = { path = "../../../spike/kitab/crates/kitab-mupdf" }
+# Saving marks, page tools, signing, export: the writing half of the engine, ported from
+# kitab's own adapter so the router's delegations reach real code (D29).
+kitab-os = { path = "../../../spike/kitab/crates/kitab-os" }
+kitab-sign = { path = "../../../spike/kitab/crates/kitab-sign" }

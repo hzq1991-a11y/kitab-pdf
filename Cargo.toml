@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kitab-hep", "crates/kitab-pdf-scene", "crates/kitab-render-cpu", "crates/kitab-hep-cli", "crates/kitab-viewer", "crates/kitab-engine-pdf", "crates/kitab-pdf-app", "crates/kitab-engine-mupdf"]
+members = ["crates/kitab-hep", "crates/kitab-pdf-scene", "crates/kitab-render-cpu", "crates/kitab-render-gpu", "crates/kitab-hep-cli", "crates/kitab-viewer", "crates/kitab-engine-pdf", "crates/kitab-pdf-app", "crates/kitab-engine-mupdf", "crates/kitab-gpu-selftest"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ license = "AGPL-3.0-or-later"
 [workspace.dependencies]
 kitab-hep = { path = "crates/kitab-hep" }
 kitab-render-cpu = { path = "crates/kitab-render-cpu" }
+kitab-render-gpu = { path = "crates/kitab-render-gpu" }
 kitab-engine-pdf = { path = "crates/kitab-engine-pdf" }
 kitab-engine-mupdf = { path = "crates/kitab-engine-mupdf" }
 kitab-pdf-scene = { path = "crates/kitab-pdf-scene" }
@@ -25,10 +26,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [profile.release]
-lto = "thin"
+# Fat LTO: the distribution build (`pdf/dist/kitab-pdf-app.exe`). It costs a few minutes of
+# link time and buys the last few percent over thin LTO.
+lto = "fat"
 codegen-units = 1
 panic = "unwind"
 
 # kitab-ui expects the patched gpui (kitab_husk and friends); the vendor copy is that patch.
 [patch.crates-io]
 gpui = { path = "../spike/kitab/vendor/gpui-0.2.2" }
+# gpu-allocator 0.28.0 accepts windows 0.53..=0.62, and with gpui on 0.61 the resolver
+# picks 0.61 — but wgpu-hal 30 passes its own windows 0.62 handles in, so the two
+# windows-core versions cannot mix. The vendored copy only pins windows to 0.62.
+gpu-allocator = { path = "vendor/gpu-allocator-0.28.0" }
