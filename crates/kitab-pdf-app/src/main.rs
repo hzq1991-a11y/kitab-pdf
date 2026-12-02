@@ -100,7 +100,7 @@ struct Bookmark {
 struct Db {
     /// Most recently opened first.
     docs: Vec<Entry>,
-    session: Vec<(PathBuf, bool)>,
+    session: Vec<SessionTab>,
     bookmarks: HashMap<PathBuf, Vec<Bookmark>>,
     next_id: i64,
 }
@@ -284,7 +284,10 @@ impl Library for FileLibrary {
         self.with_db(|db| {
             db.session = tabs
                 .into_iter()
-                .map(|tab| (canonical(&tab.path), tab.active))
+                .map(|tab| SessionTab {
+                    path: canonical(&tab.path),
+                    ..tab
+                })
                 .collect();
         });
     }
@@ -295,13 +298,7 @@ impl Library for FileLibrary {
 
     fn last_session(&self) -> Vec<SessionTab> {
         let db = self.db.lock().unwrap_or_else(|poison| poison.into_inner());
-        db.session
-            .iter()
-            .map(|(path, active)| SessionTab {
-                path: path.clone(),
-                active: *active,
-            })
-            .collect()
+        db.session.clone()
     }
 
     fn library_size(&self) -> usize {
@@ -434,11 +431,32 @@ fn format_name(format: Format) -> &'static str {
         Format::Image => "image",
         Format::Txt => "txt",
         Format::Markdown => "markdown",
+        Format::AsciiDoc => "asciidoc",
+        Format::Code => "code",
     }
 }
 
 fn format_from_name(name: &str) -> Format {
-    Format::from_extension(name).unwrap_or(Format::Pdf)
+    // These are storage identifiers, not file extensions (notably `image` and `code`).
+    // Still accept extension aliases read by older versions of the JSON library.
+    let name = name.to_ascii_lowercase();
+    match name.as_str() {
+        "pdf" => Format::Pdf,
+        "xps" => Format::Xps,
+        "epub" => Format::Epub,
+        "mobi" => Format::Mobi,
+        "fb2" => Format::Fb2,
+        "cbz" => Format::Cbz,
+        "cbr" => Format::Cbr,
+        "cb7" => Format::Cb7,
+        "djvu" => Format::Djvu,
+        "image" => Format::Image,
+        "txt" => Format::Txt,
+        "markdown" => Format::Markdown,
+        "asciidoc" => Format::AsciiDoc,
+        "code" => Format::Code,
+        other => Format::from_extension(other).unwrap_or(Format::Pdf),
+    }
 }
 
 fn to_json(db: &Db) -> Value {
@@ -469,7 +487,13 @@ fn to_json(db: &Db) -> Value {
     let session: Vec<Value> = db
         .session
         .iter()
-        .map(|(path, active)| json!({"path": path.to_string_lossy(), "active": active}))
+        .map(|tab| {
+            json!({
+                "path": tab.path.to_string_lossy(),
+                "active": tab.active,
+                "pinned": tab.pinned,
+            })
+        })
         .collect();
     let bookmarks: Vec<Value> = db
         .bookmarks
@@ -534,10 +558,11 @@ fn from_json(text: &str) -> Result<Db, String> {
     if let Some(tabs) = value.get("session").and_then(Value::as_array) {
         for tab in tabs {
             if let Some(path) = tab.get("path").and_then(Value::as_str) {
-                db.session.push((
-                    PathBuf::from(path),
-                    tab.get("active").and_then(Value::as_bool).unwrap_or(false),
-                ));
+                db.session.push(SessionTab {
+                    path: PathBuf::from(path),
+                    active: tab.get("active").and_then(Value::as_bool).unwrap_or(false),
+                    pinned: tab.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                });
             }
         }
     }
@@ -572,6 +597,151 @@ fn from_json(text: &str) -> Result<Db, String> {
         }
     }
     Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_library() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kitab-json-tests-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test directory");
+        dir.join("library.json")
+    }
+
+    #[test]
+    fn old_json_preserves_reading_state_recent_bookmarks_and_unpinned_session() {
+        let old = r#"{
+            "version": 1,
+            "documents": [
+                {"path":"book.pdf","title":"旧书","author":"Author","format":"pdf",
+                 "progress":0.375,"last":1234567,
+                 "state":{"page":12,"x":0.25,"y":0.75,"zoom":"custom:1.5","rotation":90}},
+                {"path":"picture.png","title":"Picture","format":"image","last":1234}
+            ],
+            "session": [{"path":"book.pdf","active":true}, {"path":"picture.png"}],
+            "bookmarks": [{"path":"book.pdf","marks":[{"id":7,"page":12,"title":"继续"}]}]
+        }"#;
+        let db = from_json(old).expect("legacy library");
+        assert_eq!(db.docs.len(), 2);
+        assert_eq!(db.docs[0].title, "旧书");
+        assert_eq!(db.docs[0].author.as_deref(), Some("Author"));
+        assert_eq!(db.docs[0].progress, 0.375);
+        assert_eq!(db.docs[0].last_opened_ms, 1234567);
+        assert_eq!(db.docs[1].format, Format::Image);
+        let state = db.docs[0].state.expect("saved state");
+        assert_eq!((state.page, state.x, state.y, state.rotation), (12, 0.25, 0.75, 90));
+        assert!(matches!(state.zoom, ZoomMode::Custom(factor) if factor == 1.5));
+        assert_eq!(db.session.len(), 2);
+        assert!(db.session[0].active);
+        assert!(!db.session[1].active);
+        assert!(db.session.iter().all(|tab| !tab.pinned));
+        assert_eq!(db.next_id, 8);
+        let marks = &db.bookmarks[Path::new("book.pdf")];
+        assert_eq!((marks[0].id, marks[0].page, marks[0].title.as_str()), (7, 12, "继续"));
+        let mut expected: Value = serde_json::from_str(old).unwrap();
+        expected["session"][0]["pinned"] = json!(false);
+        expected["session"][1]["active"] = json!(false);
+        expected["session"][1]["pinned"] = json!(false);
+        // Serialization normalizes missing optional document fields, not their values.
+        expected["documents"][1]["author"] = Value::Null;
+        expected["documents"][1]["progress"] = json!(0.0);
+        expected["documents"][1]["state"] = Value::Null;
+        assert_eq!(to_json(&db), expected);
+        let roundtrip = from_json(&to_json(&db).to_string()).unwrap();
+        assert_eq!(to_json(&roundtrip), to_json(&db));
+    }
+
+    #[test]
+    fn session_pins_survive_save_and_reopen_without_touching_other_library_data() {
+        let path = temp_library();
+        let library = FileLibrary::open(path.clone());
+        let doc = path.with_file_name("book.pdf");
+        library.save_state(&doc, ReadingState {
+            locator: kitab_core::Locator::Fixed { page: 4, x: 0.25, y: 0.75 },
+            zoom: ZoomMode::FitPage,
+            rotation: 180,
+            progress: 0.5,
+        });
+        assert_eq!(library.add_bookmark(&doc, 4, "Saved bookmark"), Some(1));
+        let before = serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let tabs = vec![
+            SessionTab { path: doc, active: false, pinned: true },
+            SessionTab { path: path.with_file_name("other.epub"), active: true, pinned: false },
+        ];
+        library.save_session(tabs.clone());
+        drop(library);
+        let reopened = FileLibrary::open(path.clone());
+        assert!(reopened.problem().is_none());
+        assert_eq!(reopened.last_session(), tabs);
+        let saved = serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert_eq!(saved["documents"], before["documents"]);
+        assert_eq!(saved["bookmarks"], before["bookmarks"]);
+        let mut unpinned = reopened.last_session();
+        unpinned[0].pinned = false;
+        reopened.save_session(unpinned.clone());
+        assert_eq!(FileLibrary::open(path.clone()).last_session(), unpinned);
+        std::fs::remove_dir_all(path.parent().unwrap()).expect("remove test directory");
+    }
+
+    #[test]
+    fn every_format_roundtrips_through_library_json() {
+        let formats = [
+            Format::Pdf, Format::Xps, Format::Epub, Format::Mobi, Format::Fb2,
+            Format::Cbz, Format::Cbr, Format::Cb7, Format::Djvu, Format::Image,
+            Format::Txt, Format::Markdown, Format::AsciiDoc, Format::Code,
+        ];
+        let db = Db {
+            docs: formats.iter().enumerate().map(|(index, &format)| Entry {
+                path: PathBuf::from(format!("document-{index}")),
+                format,
+                ..Entry::default()
+            }).collect(),
+            ..Db::default()
+        };
+        let read = from_json(&to_json(&db).to_string()).unwrap();
+        for ((expected, entry), source) in formats.iter().zip(read.docs.iter()).zip(db.docs.iter()) {
+            assert_eq!(entry.format, *expected, "{}", format_name(source.format));
+            assert_eq!(entry.path, source.path);
+            assert_eq!(format_from_name(&format_name(*expected).to_ascii_uppercase()), *expected);
+        }
+    }
+
+    #[test]
+    fn legacy_settings_keep_contrast_and_reading_preferences() {
+        let settings = Settings::from_json(r#"{
+            "version":1,"theme":"nord","density":"standard","ui_scale":125,
+            "text_gamma":0.8,"text_gain":1.4,"open_zoom":"actual-size",
+            "startup":"last-file","page_colour":"dark"
+        }"#).expect("old settings JSON");
+        assert_eq!(settings.theme, "nord");
+        assert_eq!(settings.ui_scale, 125);
+        assert_eq!(settings.text_gamma, 0.8);
+        assert_eq!(settings.text_gain, 1.4);
+        let saved: Value = serde_json::from_str(&settings.to_json()).unwrap();
+        assert_eq!(saved["density"], "standard");
+        assert_eq!(saved["open_zoom"], "actual-size");
+        assert_eq!(saved["startup"], "last-file");
+        assert_eq!(saved["page_colour"], "dark");
+        assert_eq!(Settings::from_json(&settings.to_json()), Ok(settings));
+    }
+
+    #[test]
+    fn legacy_extension_aliases_remain_readable() {
+        for (name, format) in [
+            ("oxps", Format::Xps), ("azw3", Format::Mobi), ("djv", Format::Djvu),
+            ("png", Format::Image), ("jpeg", Format::Image), ("md", Format::Markdown),
+            ("mdown", Format::Markdown), ("adoc", Format::AsciiDoc), ("json", Format::Code),
+        ] {
+            assert_eq!(format_from_name(name), format, "{name}");
+        }
+        assert_eq!(format_from_name("unknown-future-format"), Format::Pdf);
+        let db = from_json(r#"{"documents":[{"path":"legacy.pdf"}]}"#).unwrap();
+        assert_eq!(db.docs[0].format, Format::Pdf);
+    }
 }
 
 // ── start-up ────────────────────────────────────────────────────────────

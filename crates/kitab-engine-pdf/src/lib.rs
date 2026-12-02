@@ -166,6 +166,9 @@ impl GpuResultCache {
 #[path = "gpu_cache_tests.rs"]
 mod gpu_cache_tests;
 
+#[cfg(test)]
+mod rendering_tests;
+
 /// The GPU renderer, opened once per engine.
 ///
 /// Opening it costs ~0.7 s on this machine (a Direct3D 12 device plus vello's
@@ -401,12 +404,30 @@ struct Doc {
     tile_bounds: Mutex<HashMap<u32, Arc<Vec<Option<kitab_pdf_scene::kurbo::Rect>>>>>,
 }
 
+/// A synchronous render may wait for a scene, the CPU pool or the GPU lock.
+/// Count it before those waits and balance every exit, including unwinding.
+struct RenderInFlight<'a>(&'a AtomicU64);
+
+impl<'a> RenderInFlight<'a> {
+    fn new(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for RenderInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Renders PDFs through `kitab-pdf-scene` instead of MuPDF.
 #[derive(Default)]
 pub struct PdfSceneEngine {
     next: AtomicU64,
     docs: Mutex<HashMap<DocHandle, Arc<Doc>>>,
     gpu: Arc<Mutex<Gpu>>,
+    rendering: AtomicU64,
 }
 
 impl PdfSceneEngine {
@@ -490,6 +511,50 @@ impl PdfSceneEngine {
             docs.insert(handle, doc);
         }
         handle
+    }
+
+    /// CPU drawing shared by the byte entry point and the GPU fallback. The caller
+    /// owns the in-flight guard, so one request is counted once across both paths.
+    fn render_bitmap(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String> {
+        let Some(doc) = self.doc(doc) else {
+            return Err("document is closed".to_string());
+        };
+        // A newer view change makes this request pointless.
+        if req.generation < doc.generation.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let scene = compiled_scene(&doc, req.page)?;
+        trace_gpu(&format!(
+            "cpu: page={} scale={:.3} rotation={} tile={:?}",
+            req.page, req.scale, req.rotation, req.tile
+        ));
+        let scale = f64::from(req.scale.max(0.01));
+        // A tile is asked for in device pixels of the rotated page and must come back with
+        // exactly those dimensions: the UI blits it at (x, y) without rescaling.
+        let bitmap = match (req.rotation % 360, req.tile) {
+            // A tile is given in device pixels, so the region shrinks by the scale.
+            (0, Some(tile)) => {
+                let region = (
+                    f64::from(tile.x) / scale,
+                    f64::from(tile.y) / scale,
+                    f64::from(tile.x + tile.w) / scale,
+                    f64::from(tile.y + tile.h) / scale,
+                );
+                let pixmap = render_scene_region(
+                    &scene,
+                    &SceneOptions {
+                        scale,
+                        white_background: true,
+                    },
+                    region,
+                );
+                // Rounding the region can land one pixel off; the UI blits tiles at fixed
+                // offsets and cannot rescale them.
+                into_bitmap(crop_to(pixmap, tile.w, tile.h))
+            }
+            _ => render_page_bitmap(&scene, scale),
+        };
+        Ok(Some(bitmap))
     }
 
     /// Draw `req` on the GPU into a shared texture (decisions D20).
@@ -862,45 +927,12 @@ impl DocEngine for PdfSceneEngine {
     }
 
     fn render(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String> {
-        let Some(doc) = self.doc(doc) else {
-            return Err("document is closed".to_string());
-        };
-        // A newer view change makes this request pointless.
-        if req.generation < doc.generation.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        let scene = compiled_scene(&doc, req.page)?;
-        trace_gpu(&format!(
-            "cpu: page={} scale={:.3} rotation={} tile={:?}",
-            req.page, req.scale, req.rotation, req.tile
-        ));
-        let scale = f64::from(req.scale.max(0.01));
-        // A tile is asked for in device pixels of the rotated page and must come back with
-        // exactly those dimensions: the UI blits it at (x, y) without rescaling.
-        let bitmap = match (req.rotation % 360, req.tile) {
-            // A tile is given in device pixels, so the region shrinks by the scale.
-            (0, Some(tile)) => {
-                let region = (
-                    f64::from(tile.x) / scale,
-                    f64::from(tile.y) / scale,
-                    f64::from(tile.x + tile.w) / scale,
-                    f64::from(tile.y + tile.h) / scale,
-                );
-                let pixmap = render_scene_region(
-                    &scene,
-                    &SceneOptions {
-                        scale,
-                        white_background: true,
-                    },
-                    region,
-                );
-                // Rounding the region can land one pixel off; the UI blits tiles at fixed
-                // offsets and cannot rescale them.
-                into_bitmap(crop_to(pixmap, tile.w, tile.h))
-            }
-            _ => render_page_bitmap(&scene, scale),
-        };
-        Ok(Some(bitmap))
+        let _render = RenderInFlight::new(&self.rendering);
+        self.render_bitmap(doc, req)
+    }
+
+    fn rendering(&self) -> bool {
+        self.rendering.load(Ordering::Relaxed) > 0
     }
 
     fn set_generation(&self, doc: DocHandle, generation: u64) {
@@ -915,6 +947,7 @@ impl DocEngine for PdfSceneEngine {
         doc: DocHandle,
         req: RenderRequest,
     ) -> Result<Option<Rendered>, String> {
+        let _render = RenderInFlight::new(&self.rendering);
         let Some(document) = self.doc(doc) else {
             return Err("document is closed".to_string());
         };
@@ -924,7 +957,7 @@ impl DocEngine for PdfSceneEngine {
         if let Some(shared) = self.render_on_gpu(doc, &req) {
             return Ok(Some(Rendered::Shared(shared)));
         }
-        self.render(doc, req)
+        self.render_bitmap(doc, req)
             .map(|rendered| rendered.map(Rendered::Bytes))
     }
 
@@ -1512,6 +1545,10 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
             "this document cannot be printed without the fallback engine".to_string()
         })?;
         self.fallback.write_pdf(handle, pages, out)
+    }
+
+    fn rendering(&self) -> bool {
+        self.pdf.rendering() || self.fallback.rendering()
     }
 
     fn shrink_caches(&self) {

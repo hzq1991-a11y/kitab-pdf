@@ -120,6 +120,10 @@ impl DocEngine for MupdfEngine {
         self.inner.render_when(id, req, move || wanted())
     }
 
+    fn rendering(&self) -> bool {
+        self.inner.rendering()
+    }
+
     fn set_generation(&self, doc: DocHandle, generation: u64) {
         if let Some(id) = self.id(doc) {
             self.inner.set_generation(id, generation);
@@ -256,6 +260,10 @@ impl DocEngine for MupdfEngine {
             PageOp::Move(pages, before) => {
                 p::move_pages(src, password, pages, *before, out)?;
                 format!("Moved {}", count(pages.len(), "page", "pages"))
+            }
+            PageOp::Arrange(layout) => {
+                let left = p::arrange(src, password, layout, out)?;
+                format!("Saved {}", count(left as usize, "page", "pages"))
             }
             PageOp::Rotate(pages, degrees) => {
                 p::rotate_pages(src, password, pages, *degrees, out)?;

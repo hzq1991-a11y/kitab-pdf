@@ -240,6 +240,7 @@ fn tile_offsets_match_the_page_at_high_zoom() {
 struct MarkerEngine {
     opened: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
     rendered: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    rendering: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DocEngine for MarkerEngine {
@@ -332,7 +333,22 @@ impl DocEngine for MarkerEngine {
         Ok(0)
     }
 
+    fn rendering(&self) -> bool {
+        self.rendering.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn close(&self, _doc: kitab_ui::DocHandle) {}
+}
+
+#[test]
+fn router_reports_fallback_render_activity() {
+    let marker = MarkerEngine::default();
+    let engine = kitab_engine_pdf::RoutingEngine::new(PdfSceneEngine::new(), marker.clone());
+    assert!(!engine.rendering());
+    marker.rendering.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(engine.rendering());
+    marker.rendering.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(!engine.rendering());
 }
 
 fn fixture_named(name: &str) -> Option<std::path::PathBuf> {
