@@ -1,2 +1,10 @@
-﻿target/
+/target/
+/dist/
+/dist-backup-*/
+/.research/
+/.tectonic-cache/
+*.exe
+*.zip
+*.pdb
 *.png
+!docs/images/*.png
