@@ -8,7 +8,8 @@ delivered to `kitab-ui` through its existing `DocEngine` trait. Pages that need
 something the native path does not implement are routed to MuPDF per page, so a
 document still renders while coverage is built up.
 
-![kitab-pdf rendering a form PDF](docs/images/app-forms.png)
+![kitab-pdf Home](docs/images/QQ_2026-12-05_21-26-53.png)
+![kitab-pdf rendering a form PDF](QQ_2026-12-05_21-26-23.png)
 
 <p align="center"><em>A form page rendered by the native path inside the Kitab shell.</em></p>
 
