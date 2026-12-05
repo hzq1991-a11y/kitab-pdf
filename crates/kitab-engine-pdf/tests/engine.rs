@@ -1,7 +1,8 @@
 //! The engine seen exactly as `kitab-ui` sees it: through `DocEngine`.
 
 use kitab_core::{RenderRequest, TilePx};
-use kitab_engine_pdf::PdfSceneEngine;
+use kitab_engine_mupdf::MupdfEngine;
+use kitab_engine_pdf::{PdfSceneEngine, RoutingEngine};
 use kitab_ui::engine::DocEngine;
 use std::path::Path;
 
@@ -34,6 +35,35 @@ fn opens_and_reports_page_sizes() {
         "{first:?}"
     );
     engine.close(handle);
+}
+
+#[test]
+fn routed_outline_matches_the_original_reader() {
+    let Some(path) = fixture() else { return };
+    // The router supplements the PDF engine's empty outline from MuPDF metadata,
+    // while pages are still drawn by the PDF engine (D35).
+    let routed = RoutingEngine::new(PdfSceneEngine::new(), MupdfEngine::new(1));
+    let original = MupdfEngine::new(1);
+    let (handle, info) = routed.open(&path, None).unwrap();
+    let (original_handle, original_info) = original.open(&path, None).unwrap();
+    assert_eq!(info.page_count, original_info.page_count);
+    assert_eq!(
+        info.outline, original_info.outline,
+        "outline matches the original reader"
+    );
+    assert_eq!(info.outline.len(), 8, "8 chapters");
+    let total: usize = info
+        .outline
+        .iter()
+        .map(|chapter| 1 + chapter.children.len())
+        .sum();
+    assert_eq!(total, 24, "8 chapters, 2 sections each");
+    for chapter in &info.outline {
+        assert!(chapter.page.is_some(), "chapters have page targets");
+        assert!(!chapter.children.is_empty(), "chapters have sections");
+    }
+    routed.close(handle);
+    original.close(original_handle);
 }
 
 #[test]
@@ -345,9 +375,13 @@ fn router_reports_fallback_render_activity() {
     let marker = MarkerEngine::default();
     let engine = kitab_engine_pdf::RoutingEngine::new(PdfSceneEngine::new(), marker.clone());
     assert!(!engine.rendering());
-    marker.rendering.store(true, std::sync::atomic::Ordering::Relaxed);
+    marker
+        .rendering
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(engine.rendering());
-    marker.rendering.store(false, std::sync::atomic::Ordering::Relaxed);
+    marker
+        .rendering
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     assert!(!engine.rendering());
 }
 
@@ -414,11 +448,14 @@ fn plain_pages_stay_with_the_pdf_engine() {
     );
     assert!(
         marker.rendered.lock().unwrap().is_empty(),
-        "nothing should reach the fallback"
+        "nothing should render through the fallback"
     );
-    assert!(
-        marker.opened.lock().unwrap().is_empty(),
-        "the fallback should not even open"
+    // Opening reads the outline through the fallback once (D35) and closes the
+    // handle again; pages are still the PDF engine's to draw.
+    assert_eq!(
+        marker.opened.lock().unwrap().len(),
+        1,
+        "opening reads the outline once through the fallback"
     );
     engine.close(handle);
 }
@@ -442,16 +479,32 @@ fn reports_which_pages_need_the_fallback() {
 
 #[test]
 fn zoom_renders_reuse_the_compiled_scene() {
-    let Some(path) = fixture_named("01-text-outline.pdf") else { return };
+    let Some(path) = fixture_named("01-text-outline.pdf") else {
+        return;
+    };
     let engine = PdfSceneEngine::new();
     let (handle, _info) = engine.open(&path, None).unwrap();
     let render = |scale: f32, tile: Option<kitab_core::TilePx>| {
         let started = std::time::Instant::now();
         let bitmap = engine
-            .render(handle, RenderRequest { page: 0, scale, rotation: 0, tile, generation: 0 })
+            .render(
+                handle,
+                RenderRequest {
+                    page: 0,
+                    scale,
+                    rotation: 0,
+                    tile,
+                    generation: 0,
+                },
+            )
             .unwrap()
             .expect("renders");
-        eprintln!("  scale={scale} tile={tile:?} -> {:?} ({}x{})", started.elapsed(), bitmap.width, bitmap.height);
+        eprintln!(
+            "  scale={scale} tile={tile:?} -> {:?} ({}x{})",
+            started.elapsed(),
+            bitmap.width,
+            bitmap.height
+        );
         started.elapsed()
     };
     eprintln!("cold page:");
@@ -467,10 +520,24 @@ fn zoom_renders_reuse_the_compiled_scene() {
     let mut tiles = Vec::new();
     eprintln!("tiles at 4x:");
     for tile in [(0, 0), (1024, 0), (0, 1024), (1024, 1024)] {
-        tiles.push(render(4.0, Some(kitab_core::TilePx { x: tile.0, y: tile.1, w: 512, h: 512 })));
+        tiles.push(render(
+            4.0,
+            Some(kitab_core::TilePx {
+                x: tile.0,
+                y: tile.1,
+                w: 512,
+                h: 512,
+            }),
+        ));
     }
-    eprintln!("cold {cold:?}, warm {warm:?}, tiles max {:?}", tiles.iter().max().unwrap());
-    assert!(warm < cold, "a warm render should not pay compilation again");
+    eprintln!(
+        "cold {cold:?}, warm {warm:?}, tiles max {:?}",
+        tiles.iter().max().unwrap()
+    );
+    assert!(
+        warm < cold,
+        "a warm render should not pay compilation again"
+    );
     engine.close(handle);
 }
 #[test]
@@ -483,14 +550,29 @@ fn huge_pages_render_within_a_pixel_budget() {
     let (handle, _info) = engine.open(&path, None).unwrap();
     let started = std::time::Instant::now();
     let bitmap = engine
-        .render(handle, RenderRequest { page: 0, scale: 4.0, rotation: 0, tile: None, generation: 0 })
+        .render(
+            handle,
+            RenderRequest {
+                page: 0,
+                scale: 4.0,
+                rotation: 0,
+                tile: None,
+                generation: 0,
+            },
+        )
         .unwrap()
         .expect("renders");
     let took = started.elapsed();
     let pixels = u64::from(bitmap.width) * u64::from(bitmap.height);
-    eprintln!("A0 at 4x -> {}x{} ({pixels} px) in {took:?}", bitmap.width, bitmap.height);
+    eprintln!(
+        "A0 at 4x -> {}x{} ({pixels} px) in {took:?}",
+        bitmap.width, bitmap.height
+    );
     // 2384x3370 at 4x would be 128 MPix and half a gigabyte; the cap keeps it near 24 MPix.
-    assert!(pixels <= 25_000_000, "page bitmap was not capped: {pixels} px");
+    assert!(
+        pixels <= 25_000_000,
+        "page bitmap was not capped: {pixels} px"
+    );
     assert!(took.as_millis() < 400, "capped render still took {took:?}");
     engine.close(handle);
 }

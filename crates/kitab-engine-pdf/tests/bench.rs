@@ -5,18 +5,22 @@
 //! fixtures and the scales stable between runs.
 
 use kitab_core::{RenderRequest, TilePx};
-use kitab_ui::engine::DocEngine;
 use kitab_engine_pdf::PdfSceneEngine;
 use kitab_pdf_scene::device::compile_page;
 use kitab_pdf_scene::hayro_syntax::Pdf;
 use kitab_render_cpu::native::{SceneOptions, render_scene, render_scene_region};
+use kitab_ui::engine::DocEngine;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn fixture(name: &str) -> Option<PathBuf> {
     for candidate in [
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../spike/kitab/tests/fixtures/pdf").join(name),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../spike/fixtures").join(name),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../spike/kitab/tests/fixtures/pdf")
+            .join(name),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../spike/fixtures")
+            .join(name),
     ] {
         if candidate.is_file() {
             return Some(candidate);
@@ -67,7 +71,13 @@ fn phase_timings() {
             let mut samples = Vec::new();
             for _ in 0..5 {
                 let started = Instant::now();
-                let pixmap = render_scene(&scene, &SceneOptions { scale, white_background: true });
+                let pixmap = render_scene(
+                    &scene,
+                    &SceneOptions {
+                        scale,
+                        white_background: true,
+                    },
+                );
                 samples.push(started.elapsed().as_secs_f64() * 1000.0);
                 std::hint::black_box(pixmap.width());
             }
@@ -82,7 +92,10 @@ fn phase_timings() {
             let started = Instant::now();
             let pixmap = render_scene_region(
                 &scene,
-                &SceneOptions { scale: 4.0, white_background: true },
+                &SceneOptions {
+                    scale: 4.0,
+                    white_background: true,
+                },
                 (0.0, 0.0, 128.0, 128.0),
             );
             tile_samples.push(started.elapsed().as_secs_f64() * 1000.0);
@@ -99,7 +112,13 @@ fn phase_timings() {
             let bitmap = engine
                 .render(
                     handle,
-                    RenderRequest { page: page as u32, scale: 2.0, rotation: 0, tile: None, generation: 0 },
+                    RenderRequest {
+                        page: page as u32,
+                        scale: 2.0,
+                        rotation: 0,
+                        tile: None,
+                        generation: 0,
+                    },
                 )
                 .unwrap()
                 .unwrap();
@@ -116,7 +135,12 @@ fn phase_timings() {
                         page: page as u32,
                         scale: 4.0,
                         rotation: 0,
-                        tile: Some(TilePx { x: 512, y: 512, w: 512, h: 512 }),
+                        tile: Some(TilePx {
+                            x: 512,
+                            y: 512,
+                            w: 512,
+                            h: 512,
+                        }),
                         generation: 0,
                     },
                 )

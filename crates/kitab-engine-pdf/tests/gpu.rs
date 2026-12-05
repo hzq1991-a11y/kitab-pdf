@@ -62,7 +62,6 @@ fn request(page: u32, scale: f32, tile: Option<TilePx>) -> RenderRequest {
 /// Read a shared texture back through a fresh Direct3D 11 device, exactly the
 /// way the window opens it, so the handle proves itself across devices.
 fn read_shared(handle: u64, width: u32, height: u32) -> Vec<u8> {
-    use windows::core::Interface;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D11::{
@@ -71,6 +70,7 @@ fn read_shared(handle: u64, width: u32, height: u32) -> Vec<u8> {
         D3D11CreateDevice, ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::core::Interface;
 
     unsafe {
         let mut device = None;
@@ -227,7 +227,7 @@ fn tiles_match_the_page_they_come_from() {
 }
 
 #[test]
-fn soft_mask_pages_fall_back_to_bytes() {
+fn supported_soft_masks_reach_shared_textures_without_a_readback() {
     let _gpu = gpu_lock();
     let Some(path) = fixture("smask-luminosity.pdf") else {
         return;
@@ -238,20 +238,19 @@ fn soft_mask_pages_fall_back_to_bytes() {
         .render_shared(doc, request(0, 1.0, None))
         .expect("render_shared")
         .expect("a page");
-    assert!(
-        matches!(rendered, Rendered::Bytes(_)),
-        "a soft mask is not on the GPU yet, so the page must come back as bytes"
-    );
-    let (drawn, fallbacks) = engine.gpu_counts();
-    assert_eq!(drawn, 0, "nothing should have been drawn on the GPU");
-    assert_eq!(fallbacks, 1, "the fallback should be counted");
-
-    // The bytes are the same as the plain render path's.
-    let cpu = engine.render(doc, request(0, 1.0, None)).unwrap().unwrap();
-    let Rendered::Bytes(bytes) = rendered else {
-        unreachable!()
+    let Rendered::Shared(shared) = rendered else {
+        panic!("the gray luminosity mask should use a shared texture");
     };
-    assert_eq!(bytes, cpu, "the fallback must be the ordinary render");
+    let (drawn, fallbacks) = engine.gpu_counts();
+    assert_eq!((drawn, fallbacks), (1, 0));
+    assert_eq!(engine.gpu_readbacks(), 0);
+    let texture = read_shared(shared.handle, shared.width, shared.height);
+    let cpu = engine.render(doc, request(0, 1.0, None)).unwrap().unwrap();
+    let difference = mean_abs(&cpu.bgra, &texture, (cpu.width * cpu.height) as usize);
+    assert!(
+        difference < 0.8,
+        "mask shared texture differs by {difference:.3} levels"
+    );
 }
 
 /// G3's acceptance number, measured through the engine: a page the size of a 4K
@@ -298,7 +297,10 @@ fn a_4k_page_takes_under_two_milliseconds() {
     let best = timings[0];
     eprintln!(
         "4K-class page (2380x3368, 8.0 Mpix): median {median:.2} ms, best {best:.2} ms of {:?}",
-        timings.iter().map(|t| (t * 100.0).round() / 100.0).collect::<Vec<_>>()
+        timings
+            .iter()
+            .map(|t| (t * 100.0).round() / 100.0)
+            .collect::<Vec<_>>()
     );
     // `cargo test` runs the other test binaries at the same time and they open
     // their own Direct3D 12 devices, so a sample can be inflated by contention

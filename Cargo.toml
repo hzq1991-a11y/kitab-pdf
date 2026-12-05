@@ -17,8 +17,8 @@ kitab-engine-mupdf = { path = "crates/kitab-engine-mupdf" }
 kitab-pdf-scene = { path = "crates/kitab-pdf-scene" }
 hayro = "0.9"
 kurbo = "0.13"
-vello_cpu = "0.3"
-gpui = "0.2.2"
+vello_cpu = { version = "0.3", default-features = false, features = ["std", "png", "u8_pipeline"] }
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "windows-manifest"] }
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 crc32fast = "1"
 miniz_oxide = "0.8"
@@ -39,3 +39,13 @@ gpui = { path = "../spike/kitab/vendor/gpui-0.2.2" }
 # picks 0.61 — but wgpu-hal 30 passes its own windows 0.62 handles in, so the two
 # windows-core versions cannot mix. The vendored copy only pins windows to 0.62.
 gpu-allocator = { path = "vendor/gpu-allocator-0.28.0" }
+# Vello's image atlas must evict unused earlier renders under pressure and report
+# allocation failures, so an incomplete render cannot enter the completed-page cache.
+vello = { path = "vendor/vello-0.12.0" }
+vello_encoding = { path = "vendor/vello_encoding-0.12.0" }
+# Distinguish two paint callbacks of one text show operation without deleting
+# legitimate equal-position overprints; also expose normalized Type3 d1 bounds.
+hayro-interpret = { path = "vendor/hayro-interpret-0.9.0" }
+# Preserve CMap code-space boundaries and safely resolve variation sequences in CID fonts.
+hayro-font = { path = "vendor/hayro-font-0.5.0" }
+hayro-cmap = { path = "vendor/hayro-cmap-0.1.1" }

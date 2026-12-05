@@ -17,10 +17,10 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAGS,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice, ID3D12Device, ID3D12DeviceChild, ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    D3D12CreateDevice, ID3D12Device, ID3D12DeviceChild, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -54,13 +54,41 @@ fn main() -> windows::core::Result<()> {
         let simultaneous = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
 
         let variants = [
-            ("R8G8B8A8 rt|simult", DXGI_FORMAT_R8G8B8A8_UNORM, render_target | simultaneous),
-            ("R8G8B8A8 uav|simult", DXGI_FORMAT_R8G8B8A8_UNORM, unordered | simultaneous),
-            ("R8G8B8A8 rt|uav|simult", DXGI_FORMAT_R8G8B8A8_UNORM, render_target | unordered | simultaneous),
-            ("B8G8R8A8 rt|simult", DXGI_FORMAT_B8G8R8A8_UNORM, render_target | simultaneous),
-            ("B8G8R8A8 uav|simult", DXGI_FORMAT_B8G8R8A8_UNORM, unordered | simultaneous),
-            ("B8G8R8A8 rt|uav|simult", DXGI_FORMAT_B8G8R8A8_UNORM, render_target | unordered | simultaneous),
-            ("R8G8B8A8 uav (no simult)", DXGI_FORMAT_R8G8B8A8_UNORM, unordered),
+            (
+                "R8G8B8A8 rt|simult",
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                render_target | simultaneous,
+            ),
+            (
+                "R8G8B8A8 uav|simult",
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                unordered | simultaneous,
+            ),
+            (
+                "R8G8B8A8 rt|uav|simult",
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                render_target | unordered | simultaneous,
+            ),
+            (
+                "B8G8R8A8 rt|simult",
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                render_target | simultaneous,
+            ),
+            (
+                "B8G8R8A8 uav|simult",
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                unordered | simultaneous,
+            ),
+            (
+                "B8G8R8A8 rt|uav|simult",
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                render_target | unordered | simultaneous,
+            ),
+            (
+                "R8G8B8A8 uav (no simult)",
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                unordered,
+            ),
         ];
 
         for (name, format, flags) in variants {
@@ -98,7 +126,8 @@ fn main() -> windows::core::Result<()> {
             }
             let resource: ID3D12Resource = resource.expect("a texture");
             let child: ID3D12DeviceChild = resource.cast()?;
-            let handle = device.CreateSharedHandle(&child, None, 0x1000_0000, windows::core::PCWSTR::null());
+            let handle =
+                device.CreateSharedHandle(&child, None, 0x1000_0000, windows::core::PCWSTR::null());
             let Ok(handle) = handle else {
                 println!("{name:<26} CreateSharedHandle FAILED {handle:?}");
                 continue;

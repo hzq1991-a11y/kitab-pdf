@@ -16,7 +16,8 @@ impl TestDir {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "kitab-upgrade-write-tests-{}-{id}", std::process::id()
+            "kitab-upgrade-write-tests-{}-{id}",
+            std::process::id()
         ));
         std::fs::create_dir_all(&path).expect("test directory");
         Self(path)
@@ -37,7 +38,10 @@ impl Drop for TestDir {
 fn source_pdf(path: &Path) {
     let stream = |text: &str| {
         let content = format!("BT /F1 12 Tf 20 100 Td ({text}) Tj ET\n");
-        format!("<< /Length {} >>\nstream\n{content}endstream", content.len())
+        format!(
+            "<< /Length {} >>\nstream\n{content}endstream",
+            content.len()
+        )
     };
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
@@ -62,9 +66,13 @@ fn source_pdf(path: &Path) {
     for offset in offsets.iter().skip(1) {
         pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
-    pdf.extend_from_slice(format!(
-        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len()
-    ).as_bytes());
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
     std::fs::write(path, pdf).expect("source PDF");
 }
 
@@ -85,14 +93,46 @@ fn arrange_routes_order_rotation_and_deletion_to_mupdf() {
     let reader = MupdfEngine::new(1);
     let (doc, info) = reader.open(&out, None).expect("reopen arranged PDF");
     assert_eq!(info.page_count, 2, "an omitted page must be deleted");
-    assert!(reader.page_text(doc, 0).unwrap().contains("Third original page"));
-    assert!(reader.page_text(doc, 1).unwrap().contains("First original page"));
+    assert!(
+        reader
+            .page_text(doc, 0)
+            .unwrap()
+            .contains("Third original page")
+    );
+    assert!(
+        reader
+            .page_text(doc, 1)
+            .unwrap()
+            .contains("First original page")
+    );
     assert_eq!((info.page_sizes[0].w, info.page_sizes[0].h), (280.0, 180.0));
     assert_eq!((info.page_sizes[1].w, info.page_sizes[1].h), (120.0, 200.0));
     reader.close(doc);
-    assert_eq!(std::fs::read(&src).unwrap(), before, "source remains intact");
-    assert!(engine.page_tool(&src, None, &PageOp::Arrange(vec![(0, 45)]), &dir.file("bad-turn.pdf")).is_err());
-    assert!(engine.page_tool(&src, None, &PageOp::Arrange(vec![(3, 0)]), &dir.file("bad-page.pdf")).is_err());
+    assert_eq!(
+        std::fs::read(&src).unwrap(),
+        before,
+        "source remains intact"
+    );
+    assert!(
+        engine
+            .page_tool(
+                &src,
+                None,
+                &PageOp::Arrange(vec![(0, 45)]),
+                &dir.file("bad-turn.pdf")
+            )
+            .is_err()
+    );
+    assert!(
+        engine
+            .page_tool(
+                &src,
+                None,
+                &PageOp::Arrange(vec![(3, 0)]),
+                &dir.file("bad-page.pdf")
+            )
+            .is_err()
+    );
     assert!(!dir.file("bad-turn.pdf").exists());
     assert!(!dir.file("bad-page.pdf").exists());
 }
@@ -111,14 +151,31 @@ fn original_annotation_text_saves_in_place_and_survives_reopen() {
     let original = &annotations[0];
     assert_eq!(original.text.as_deref(), Some("Original external note"));
     let edits = [
-        AnnotEdit::Text { page: original.page, index: original.index, text: "First edit".into() },
-        AnnotEdit::Text { page: original.page, index: original.index, text: "Edited existing note".into() },
+        AnnotEdit::Text {
+            page: original.page,
+            index: original.index,
+            text: "First edit".into(),
+        },
+        AnnotEdit::Text {
+            page: original.page,
+            index: original.index,
+            text: "Edited existing note".into(),
+        },
     ];
-    assert_eq!(engine.write_marks(&src, None, &[], &edits, &src).expect("save in place"), 1);
+    assert_eq!(
+        engine
+            .write_marks(&src, None, &[], &edits, &src)
+            .expect("save in place"),
+        1
+    );
     engine.close(doc);
     let (reopened, _) = engine.open(&src, None).expect("reopen saved PDF");
     let saved = engine.annotations(reopened);
-    assert_eq!(saved.len(), 1, "edit the annotation instead of adding another");
+    assert_eq!(
+        saved.len(),
+        1,
+        "edit the annotation instead of adding another"
+    );
     assert_eq!(saved[0].kind, original.kind);
     assert_eq!(saved[0].rect, original.rect);
     assert_eq!(saved[0].text.as_deref(), Some("Edited existing note"));
@@ -127,7 +184,10 @@ fn original_annotation_text_saves_in_place_and_survives_reopen() {
     // A new adapter instance must see the on-disk change too.
     let reader = MupdfEngine::new(1);
     let (fresh, _) = reader.open(&src, None).expect("fresh adapter");
-    assert_eq!(reader.annotations(fresh)[0].text.as_deref(), Some("Edited existing note"));
+    assert_eq!(
+        reader.annotations(fresh)[0].text.as_deref(),
+        Some("Edited existing note")
+    );
     reader.close(fresh);
 }
 
@@ -160,10 +220,22 @@ fn mupdf_adapter_reports_active_worker_rendering() {
         })
     };
     let worker_adapter = Arc::clone(&adapter);
-    let worker = std::thread::spawn(move || worker_adapter.render_when(doc, RenderRequest {
-        page: 0, scale: 0.25, rotation: 0, tile: None, generation: 0,
-    }, wanted));
-    let entered = entered_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+    let worker = std::thread::spawn(move || {
+        worker_adapter.render_when(
+            doc,
+            RenderRequest {
+                page: 0,
+                scale: 0.25,
+                rotation: 0,
+                tile: None,
+                generation: 0,
+            },
+            wanted,
+        )
+    });
+    let entered = entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .is_ok();
     let busy = adapter.rendering();
     let (released, wake) = &*gate;
     *released.lock().unwrap() = true;

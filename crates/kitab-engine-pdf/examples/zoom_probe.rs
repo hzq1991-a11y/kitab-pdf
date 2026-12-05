@@ -14,7 +14,11 @@ use kitab_ui::engine::DocEngine;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
-    let path = PathBuf::from(arguments.next().ok_or("usage: zoom_probe <file.pdf> <page> [scale]")?);
+    let path = PathBuf::from(
+        arguments
+            .next()
+            .ok_or("usage: zoom_probe <file.pdf> <page> [scale]")?,
+    );
     let page: u32 = arguments
         .next()
         .ok_or("usage: zoom_probe <file.pdf> <page> [scale]")?

@@ -5,20 +5,19 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
-use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ReleaseDC, SRCCOPY,
     SelectObject,
 };
+use windows::core::BOOL;
 // PrintWindow is declared with XPS, not with GDI, in the windows crate.
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetWindowThreadProcessId, HWND_TOPMOST, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, SetWindowPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_KEYDOWN,
-    WM_KEYUP, WM_MOUSEWHEEL,
+    EnumWindows, GetClientRect, GetWindowThreadProcessId, HWND_TOPMOST, IsWindowVisible,
+    PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
 
 use crate::shared::{is_green, pixel_at};
@@ -33,7 +32,12 @@ pub struct Capture {
 
 impl Capture {
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        pixel_at(&self.bgra, self.width, x.min(self.width - 1), y.min(self.height - 1))
+        pixel_at(
+            &self.bgra,
+            self.width,
+            x.min(self.width - 1),
+            y.min(self.height - 1),
+        )
     }
 
     /// Fraction of a 4-pixel grid that is the green we cleared the shared
@@ -217,7 +221,14 @@ pub unsafe fn hover_with(window: HWND, x: i32, y: i32, delay_ms: u64) -> bool {
         return false;
     }
     let lparam = (((point.y as u32) & 0xFFFF) << 16) | ((point.x as u32) & 0xFFFF);
-    let posted = unsafe { PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(0), LPARAM(lparam as isize)) };
+    let posted = unsafe {
+        PostMessageW(
+            Some(window),
+            WM_MOUSEMOVE,
+            WPARAM(0),
+            LPARAM(lparam as isize),
+        )
+    };
     if posted.is_err() {
         return false;
     }
@@ -237,7 +248,8 @@ pub unsafe fn click(window: HWND, x: i32, y: i32) -> bool {
         (WM_LBUTTONUP, WPARAM(0)),
     ];
     for (message, wparam) in messages {
-        let posted = unsafe { PostMessageW(Some(window), message, wparam, LPARAM(lparam as isize)) };
+        let posted =
+            unsafe { PostMessageW(Some(window), message, wparam, LPARAM(lparam as isize)) };
         if posted.is_err() {
             return false;
         }
@@ -386,5 +398,7 @@ pub fn capture(hwnd: HWND) -> Option<Capture> {
 unsafe fn is_blank(bits: *mut c_void, width: u32, height: u32) -> bool {
     let bytes = (width as usize) * (height as usize) * 4;
     let slice = unsafe { std::slice::from_raw_parts(bits as *const u8, bytes) };
-    slice.chunks_exact(4).all(|pixel| pixel[0] == 0 && pixel[3] == 0)
+    slice
+        .chunks_exact(4)
+        .all(|pixel| pixel[0] == 0 && pixel[3] == 0)
 }

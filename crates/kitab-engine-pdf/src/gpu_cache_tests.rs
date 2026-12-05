@@ -136,10 +136,36 @@ fn close_marks_retained_document_and_rejects_old_gpu_request() {
     engine.close(doc);
     assert!(retained.closed.load(std::sync::atomic::Ordering::Acquire));
     assert!(engine.doc(doc).is_none());
+    assert!(matches!(
+        engine.render_on_gpu_document(doc, &retained, &request(None), &|| true),
+        super::GpuAttempt::Cancelled
+    ));
+}
+
+#[test]
+fn a_page_that_became_unsupported_cannot_be_served_from_the_gpu_cache() {
+    let engine = PdfSceneEngine::new();
+    engine.warm_gpu();
+    let (doc, _) = engine.open(&fixture(), None).expect("open");
+    let whole = request(None);
+    let _first = shared(&engine, doc, whole);
+    assert_eq!(engine.gpu_cache_hits(), 0);
+    engine
+        .doc(doc)
+        .unwrap()
+        .unsupported_pages
+        .lock()
+        .unwrap()
+        .insert(0, "missing glyph outline");
+    let result = engine.render_shared(doc, whole);
     assert!(
-        engine
-            .render_on_gpu_document(doc, &retained, &request(None))
-            .is_none()
+        !matches!(result, Ok(Some(Rendered::Shared(_)))),
+        "a known-incomplete page must not return its earlier texture"
+    );
+    assert_eq!(
+        engine.gpu_cache_hits(),
+        0,
+        "the cache hit counter must not advance for a rejected page"
     );
 }
 

@@ -33,7 +33,10 @@ fn dense_page(swapped: bool) -> PageScene {
     }
     // These cross split boundaries. In particular, a translucent group must
     // keep the same backdrop in every chunk, including otherwise empty ones.
-    items.push(Item::PushGroup { alpha: 0.5 });
+    items.push(Item::PushGroup {
+        alpha: 0.5,
+        blend_mode: kitab_pdf_scene::BlendMode::Normal,
+    });
     items.push(fill(Rect::new(290.25, 50.5, 610.5, 790.75), Color::BLACK));
     items.push(fill(
         Rect::new(5.25, 390.5, 600.5, 410.75),

@@ -29,6 +29,9 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+gpui = { workspace = true, features = ["wayland", "x11"] }
+
 [[bin]]
 name = "kitab-gpu-selftest"
 path = "src/main.rs"

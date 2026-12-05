@@ -18,8 +18,7 @@ use vello::peniko::{
 /// A page the GPU cannot draw yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    /// A soft mask: its coverage is a nested drawing, which would need a
-    /// luminance-mask layer built from a sub-scene (G4).
+    /// The mask has a transfer function the GPU cannot express safely yet.
     SoftMask,
     /// A page with more drawings than vello encodes reliably: it comes out
     /// black instead of reporting anything (M02632: page 9 of ZZZ4 has 233,491
@@ -27,7 +26,16 @@ pub enum Unsupported {
     /// The page is drawn on the CPU instead, which handles it in a few hundred
     /// milliseconds.
     TooComplex,
+    /// A source image (or its visible crop) cannot fit Vello's image atlas.
+    /// Vello otherwise silently omits it while reporting a successful render.
+    ImageAtlas,
+    /// Vello 0.12 cannot preserve the backdrop of blend layers inside clips (#1198).
+    BlendClip,
 }
+
+/// The image-atlas side limit in vello_encoding 0.12. Larger resources must
+/// fail before encoding so the caller can draw them on the CPU instead.
+const MAX_IMAGE_SIDE: u32 = 8192;
 
 /// More drawings than this and vello's encoding is not trusted (see
 /// [`Unsupported::TooComplex`]). Well above a text page (~4k) and below the
@@ -70,8 +78,12 @@ fn limit(name: &str, fallback: usize) -> usize {
 impl std::fmt::Display for Unsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SoftMask => f.write_str("soft masks are not on the GPU yet"),
+            Self::SoftMask => f.write_str(
+                "colored luminosity masks or transfer functions need fallback rendering",
+            ),
             Self::TooComplex => f.write_str("too many drawings for the GPU encoder"),
+            Self::ImageAtlas => f.write_str("image exceeds the GPU image atlas"),
+            Self::BlendClip => f.write_str("GPU blend layers inside clips need CPU rendering"),
         }
     }
 }
@@ -87,8 +99,8 @@ pub fn to_vello(page: &PageScene, scale: f64) -> Result<Scene, Unsupported> {
 /// How the translation treats a soft mask.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MaskMode {
-    /// Report it: the engine draws the page on the CPU instead.
-    Refuse,
+    /// Isolate the source, then apply the completed mask at its closing edge.
+    Native,
     /// Approximate it with vello's luminance-mask layer. Probe only — see
     /// [`to_vello_with_luminance_masks`].
     LuminanceLayer,
@@ -113,7 +125,7 @@ pub fn to_vello_with_luminance_masks(page: &PageScene, root: Affine) -> Result<S
 /// out at the same pixels it would have in the full page (the "tiles on the same
 /// path" requirement of G3).
 pub fn to_vello_with(page: &PageScene, root: Affine) -> Result<Scene, Unsupported> {
-    build(page, root, MaskMode::Refuse, None, None)
+    build(page, root, MaskMode::Native, None, None)
 }
 
 /// Build the vello scene for the part of `page` that a tile covers: `tile` is
@@ -125,7 +137,7 @@ pub fn to_vello_with(page: &PageScene, root: Affine) -> Result<Scene, Unsupporte
 /// of the page, so only the drawings near it survive and the encoder sees a
 /// scene it can handle (M02632).
 pub fn to_vello_tile(page: &PageScene, root: Affine, tile: Rect) -> Result<Scene, Unsupported> {
-    build(page, root, MaskMode::Refuse, Some(tile), None)
+    build(page, root, MaskMode::Native, Some(tile), None)
 }
 
 /// [`to_vello_tile`], with `bounds` (from [`PageScene::item_bounds`]) culling
@@ -141,7 +153,7 @@ pub fn to_vello_tile_culled(
     tile: Rect,
     bounds: &[Option<Rect>],
 ) -> Result<Scene, Unsupported> {
-    build(page, root, MaskMode::Refuse, Some(tile), Some(bounds))
+    build(page, root, MaskMode::Native, Some(tile), Some(bounds))
 }
 
 /// Whether an item paints something (and so may be culled by its own bounds).
@@ -163,7 +175,7 @@ fn drop_empty_clips(items: Vec<&Item>) -> Vec<&Item> {
     let mut open: Vec<(usize, bool)> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         match item {
-            Item::PushClip(_) => open.push((index, false)),
+            Item::PushClip { .. } => open.push((index, false)),
             Item::PopClip => {
                 let Some((push, has_content)) = open.pop() else {
                     continue;
@@ -193,6 +205,44 @@ fn drop_empty_clips(items: Vec<&Item>) -> Vec<&Item> {
         .collect()
 }
 
+/// Recognize a single closed axis-aligned rectangle without approximating curves,
+/// accepting either an implicit closing edge or an explicit line back to the start.
+fn axis_aligned_rect(path: &BezPath) -> Option<Rect> {
+    use vello::kurbo::PathEl;
+
+    let [
+        PathEl::MoveTo(p0),
+        PathEl::LineTo(p1),
+        PathEl::LineTo(p2),
+        PathEl::LineTo(p3),
+        tail @ ..,
+    ] = path.elements()
+    else {
+        return None;
+    };
+    match tail {
+        [PathEl::ClosePath] => {}
+        [PathEl::LineTo(end), PathEl::ClosePath] if end == p0 => {}
+        _ => return None,
+    }
+    let corners = [*p0, *p1, *p2, *p3];
+    if corners.iter().any(|p| !p.x.is_finite() || !p.y.is_finite())
+        || corners
+            .iter()
+            .enumerate()
+            .any(|(index, point)| corners[..index].contains(point))
+    {
+        return None;
+    }
+    for index in 0..4 {
+        let (a, b) = (corners[index], corners[(index + 1) % 4]);
+        if (a.x == b.x) == (a.y == b.y) {
+            return None;
+        }
+    }
+    Some(path.bounding_box())
+}
+
 /// Which items of `items` a tile with `area` (page units) can see.
 ///
 /// Two things go, and both are pixel-exact *for this tile*:
@@ -219,7 +269,7 @@ fn keep_mask(items: &[Item], area: Rect) -> Vec<bool> {
     let mut skip = 0usize;
     for (index, item) in items.iter().enumerate() {
         match item {
-            Item::PushClip(path) => {
+            Item::PushClip { path, .. } => {
                 if skip > 0 {
                     skip += 1;
                     keep[index] = false;
@@ -227,8 +277,9 @@ fn keep_mask(items: &[Item], area: Rect) -> Vec<bool> {
                     continue;
                 }
                 let boxed = path.bounding_box();
-                if boxed.contains_rect(area) {
-                    // Every pixel of this tile is inside the clip: no layer.
+                if axis_aligned_rect(path).is_some_and(|rect| rect.contains_rect(area)) {
+                    // A bounding box cannot prove this for a curved, concave or
+                    // multi-contour path. Only an actual rectangle is hoisted.
                     keep[index] = false;
                     effects.push(Effect::NoOp);
                     continue;
@@ -303,7 +354,7 @@ fn kept_items_inner(
             continue;
         }
         items += 1;
-        if matches!(item, Item::PushClip(_)) {
+        if matches!(item, Item::PushClip { .. }) {
             clips += 1;
         }
     }
@@ -350,31 +401,79 @@ fn build(
     if bounds.is_some() {
         items = drop_empty_clips(items);
     }
-    // Count before encoding: vello does not report "this is too much", it just
-    // draws nothing, and a black page is worse than a slow one. A tile has been
-    // culled already, so it is allowed the higher ceiling.
+    // Masks become additional drawings when their scopes close. Include their
+    // nested content and generated layers in the same encoder safety budget.
+    let (item_count, layers) = requirements(&items, mode, 0, 0)?;
     let limit = if kept.is_some() {
         max_tile_items()
     } else {
         max_items()
     };
-    if items.len() > limit {
-        return Err(Unsupported::TooComplex);
-    }
-    let clips = items
-        .iter()
-        .filter(|item| matches!(item, Item::PushClip(_)))
-        .count();
-    if clips > max_clips() {
+    if item_count > limit || layers > max_clips() {
         return Err(Unsupported::TooComplex);
     }
     let mut scene = Scene::new();
     let page_rect = Rect::new(0.0, 0.0, f64::from(page.width), f64::from(page.height));
-    // Clips and groups both push a vello layer; a group at alpha 1 pushes none,
-    // so remember which pushes were groups to pop the right one.
+    // Clips and groups both push Vello layers; track group nesting separately
+    // so malformed group pops cannot consume a clip layer.
     let mut groups: Vec<bool> = Vec::new();
-    draw_items(&mut scene, &items, page_rect, root, mode, &mut groups)?;
+    draw_items(&mut scene, &items, page_rect, root, mode, &mut groups, tile)?;
     Ok(scene)
+}
+
+/// Count nested mask content before encoding. Vello's silent-overflow limits
+/// apply to the completed encoding, not only the page's outer item vector.
+fn requirements(
+    items: &[&Item],
+    mode: MaskMode,
+    depth: usize,
+    inherited_clips: usize,
+) -> Result<(usize, usize), Unsupported> {
+    if depth > 64 || items.len() > max_items() {
+        return Err(Unsupported::TooComplex);
+    }
+    let mut count = items.len();
+    let mut layers = 0;
+    // #1198 concerns a blend opened while a clip is active, not unrelated
+    // sibling scopes or a clip opened inside an already established blend.
+    // Mask drawings are encoded under their caller's still-active clips.
+    let mut clips = inherited_clips;
+    for item in items {
+        match item {
+            Item::PushClip { .. } => {
+                layers += 1;
+                clips += 1;
+            }
+            Item::PopClip => clips = clips.saturating_sub(1).max(inherited_clips),
+            Item::PushGroup { blend_mode, .. } => {
+                layers += 1;
+                if clips != 0 && *blend_mode != kitab_pdf_scene::BlendMode::Normal {
+                    return Err(Unsupported::BlendClip);
+                }
+            }
+            Item::PushMask(mask) => {
+                if mode == MaskMode::Native
+                    && (!mask.has_grayscale_luminosity()
+                        || mask.transfer.as_ref().is_some_and(|transfer| {
+                            transfer
+                                .iter()
+                                .enumerate()
+                                .any(|(index, value)| usize::from(*value) != index)
+                        }))
+                {
+                    return Err(Unsupported::SoftMask);
+                }
+                let nested: Vec<_> = mask.items.iter().collect();
+                let (nested_count, nested_layers) = requirements(&nested, mode, depth + 1, clips)?;
+                // Source isolation + the mask-composition layer, their closes,
+                // and a possible backdrop isolation are generated here too.
+                count += nested_count + 6;
+                layers += nested_layers + 2 + usize::from(mask.background.is_some());
+            }
+            _ => {}
+        }
+    }
+    Ok((count, layers))
 }
 
 fn draw_items(
@@ -384,37 +483,67 @@ fn draw_items(
     root: Affine,
     mode: MaskMode,
     groups: &mut Vec<bool>,
+    tile: Option<Rect>,
 ) -> Result<(), Unsupported> {
+    let mut masks = Vec::new();
+    // These layers establish compositing, not clipping. Their edges must lie
+    // beyond the target's pixel centers, otherwise a fractional page edge
+    // multiplies coverage again at each pop (including the mask's own pop).
+    let canvas = root
+        .transform_rect_bbox(tile.map_or(page_rect, |tile| page_rect.union(tile)))
+        .expand()
+        .inflate(1.0, 1.0);
     for item in items {
         match *item {
             Item::Fill { path, paint, rule } => {
-                let brush = Brush::new(paint);
+                let brush = Brush::new(paint)?;
                 draw_fill(
                     scene,
                     fill_rule(*rule),
                     root,
                     &brush,
-                    item_brush_transform(paint),
+                    item_brush_transform(paint, Affine::IDENTITY),
                     path,
                 );
             }
-            Item::Stroke { path, paint, width } => {
-                let brush = Brush::new(paint);
-                let stroke = Stroke::new(*width);
-                brush.stroke(scene, &stroke, root, item_brush_transform(paint), path);
+            Item::Stroke {
+                path,
+                paint,
+                stroke,
+                transform,
+            } => {
+                let brush = Brush::new(paint)?;
+                if stroke.width == 0.0 {
+                    let (path, stroke) = device_hairline(path, stroke, root * *transform);
+                    brush.stroke(
+                        scene,
+                        &stroke,
+                        Affine::IDENTITY,
+                        item_brush_transform(paint, root),
+                        &path,
+                    );
+                } else {
+                    brush.stroke(
+                        scene,
+                        stroke,
+                        root * *transform,
+                        item_brush_transform(paint, transform.inverse()),
+                        path,
+                    );
+                }
             }
             Item::Glyph {
                 outline,
                 transform,
                 paint,
             } => {
-                let brush = Brush::new(paint);
+                let brush = Brush::new(paint)?;
                 draw_fill(
                     scene,
                     Fill::NonZero,
                     root * *transform,
                     &brush,
-                    item_brush_transform(paint),
+                    item_brush_transform(paint, transform.inverse()),
                     outline,
                 );
             }
@@ -424,27 +553,23 @@ fn draw_items(
                 rgba,
                 matrix,
             } => {
-                let brush = Brush::Image(image_brush(*width, *height, rgba));
-                if let Brush::Image(image) = &brush {
-                    // The matrix maps image pixels onto the page; vello draws the
-                    // image's pixel rect through the transform we give it.
-                    scene.draw_image(image, root * affine(*matrix));
+                if let Some((image, image_transform)) =
+                    standalone_image(*width, *height, rgba, affine(*matrix), tile)?
+                {
+                    scene.draw_image(&image, root * image_transform);
                 }
             }
-            Item::PushClip(path) => scene.push_clip_layer(Fill::NonZero, root, path),
+            Item::PushClip { path, rule } => scene.push_clip_layer(fill_rule(*rule), root, path),
             Item::PopClip => scene.pop_layer(),
-            Item::PushGroup { alpha } => {
-                let pushed = *alpha < 1.0;
-                if pushed {
-                    scene.push_layer(
-                        Fill::NonZero,
-                        BlendMode::default(),
-                        *alpha,
-                        root,
-                        &page_rect,
-                    );
-                }
-                groups.push(pushed);
+            Item::PushGroup { alpha, blend_mode } => {
+                scene.push_layer(
+                    Fill::NonZero,
+                    pdf_blend(*blend_mode),
+                    *alpha,
+                    Affine::IDENTITY,
+                    &canvas,
+                );
+                groups.push(true);
             }
             Item::PopGroup => {
                 if groups.pop().unwrap_or(false) {
@@ -452,23 +577,103 @@ fn draw_items(
                 }
             }
             Item::PushMask(mask) => match mode {
-                MaskMode::Refuse => return Err(Unsupported::SoftMask),
+                MaskMode::Native => {
+                    // A PDF mask applies once to the complete source. Keep the
+                    // page backdrop outside this layer, including overlapping
+                    // glyphs and any masks nested within the source.
+                    scene.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        1.0,
+                        Affine::IDENTITY,
+                        &canvas,
+                    );
+                    masks.push(mask.as_ref());
+                }
                 MaskMode::LuminanceLayer => {
-                    // vello's layer masks what is already drawn, so the mask is
-                    // applied here and now; the masked group keeps drawing as
-                    // usual. That is why this mode is a probe, not the real thing.
                     scene.push_luminance_mask_layer(Fill::NonZero, 1.0, root, &page_rect);
                     let mask_items: Vec<&Item> = mask.items.iter().collect();
-                    draw_items(scene, &mask_items, page_rect, root, mode, groups)?;
+                    draw_items(scene, &mask_items, page_rect, root, mode, groups, tile)?;
                     scene.pop_layer();
                 }
             },
-            // In luminance-mask mode the mask was applied at `PushMask` and the
-            // group itself is ordinary drawing, so there is nothing to pop.
-            Item::PopMask => {}
+            Item::PopMask => {
+                if let Some(mask) = masks.pop() {
+                    match mask.kind {
+                        kitab_pdf_scene::MaskKind::Luminosity => {
+                            scene.push_luminance_mask_layer(
+                                Fill::NonZero,
+                                1.0,
+                                Affine::IDENTITY,
+                                &canvas,
+                            );
+                        }
+                        kitab_pdf_scene::MaskKind::Alpha => {
+                            scene.push_layer(
+                                Fill::NonZero,
+                                vello::peniko::Compose::DestIn,
+                                1.0,
+                                Affine::IDENTITY,
+                                &canvas,
+                            );
+                        }
+                    }
+                    let background = (mask.kind == kitab_pdf_scene::MaskKind::Luminosity)
+                        .then_some(mask.background)
+                        .flatten();
+                    if let Some(background) = background {
+                        let brush = Brush::new(&Paint::Solid(background))?;
+                        draw_fill(
+                            scene,
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            &brush,
+                            None,
+                            &canvas.to_path(0.1),
+                        );
+                        scene.push_layer(
+                            Fill::NonZero,
+                            BlendMode::default(),
+                            1.0,
+                            Affine::IDENTITY,
+                            &canvas,
+                        );
+                    }
+                    let mask_items: Vec<&Item> = mask.items.iter().collect();
+                    draw_items(scene, &mask_items, page_rect, root, mode, groups, tile)?;
+                    if background.is_some() {
+                        scene.pop_layer();
+                    }
+                    scene.pop_layer(); // Mask the completed source, not the page backdrop.
+                    scene.pop_layer(); // Composite the masked source onto the page.
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Hairlines keep a one-pixel device-space width even under a non-uniform CTM.
+/// Dash the user-space centerline first so its pattern still follows PDF distances.
+fn device_hairline(path: &BezPath, stroke: &Stroke, transform: Affine) -> (BezPath, Stroke) {
+    let mut path = if stroke.dash_pattern.is_empty() {
+        path.clone()
+    } else {
+        BezPath::from_vec(
+            vello::kurbo::dash(
+                path.elements().iter().copied(),
+                stroke.dash_offset,
+                &stroke.dash_pattern,
+            )
+            .collect(),
+        )
+    };
+    path.apply_affine(transform);
+    let mut stroke = stroke.clone();
+    stroke.width = 1.0;
+    stroke.dash_pattern.clear();
+    stroke.dash_offset = 0.0;
+    (path, stroke)
 }
 
 /// One paint, ready for a vello brush.
@@ -481,8 +686,8 @@ enum Brush {
 }
 
 impl Brush {
-    fn new(paint: &Paint) -> Self {
-        match paint {
+    fn new(paint: &Paint) -> Result<Self, Unsupported> {
+        Ok(match paint {
             Paint::Solid(color) => Self::Solid(solid(color.rgba)),
             Paint::Gradient(gradient) => Self::Gradient(gradient_brush(gradient)),
             Paint::Image {
@@ -490,8 +695,8 @@ impl Brush {
                 height,
                 rgba,
                 ..
-            } => Self::Image(image_brush(*width, *height, rgba)),
-        }
+            } => Self::Image(image_brush(*width, *height, rgba)?),
+        })
     }
 
     fn stroke(
@@ -512,12 +717,13 @@ impl Brush {
     }
 }
 
-/// The transform an image paint needs (`Paint::Image` maps pixels to the page);
-/// `None` for solid and gradient paints, which are in page space.
-fn item_brush_transform(paint: &Paint) -> Option<Affine> {
+/// Convert page-space paints to the geometry's local coordinates. Vello then
+/// composes this with the geometry transform, applying the page transform once.
+fn item_brush_transform(paint: &Paint, page_to_local: Affine) -> Option<Affine> {
     match paint {
-        Paint::Image { matrix, .. } => Some(affine(*matrix)),
-        _ => None,
+        Paint::Solid(_) => None,
+        Paint::Gradient(_) => Some(page_to_local),
+        Paint::Image { matrix, .. } => Some(page_to_local * affine(*matrix)),
     }
 }
 
@@ -534,6 +740,30 @@ fn draw_fill(
         Brush::Gradient(gradient) => scene.fill(style, transform, gradient, brush_transform, path),
         Brush::Image(image) => scene.fill(style, transform, image, brush_transform, path),
     }
+}
+
+fn pdf_blend(mode: kitab_pdf_scene::BlendMode) -> BlendMode {
+    use kitab_pdf_scene::BlendMode as Pdf;
+    use vello::peniko::Mix;
+    match mode {
+        Pdf::Normal => Mix::Normal,
+        Pdf::Multiply => Mix::Multiply,
+        Pdf::Screen => Mix::Screen,
+        Pdf::Overlay => Mix::Overlay,
+        Pdf::Darken => Mix::Darken,
+        Pdf::Lighten => Mix::Lighten,
+        Pdf::ColorDodge => Mix::ColorDodge,
+        Pdf::ColorBurn => Mix::ColorBurn,
+        Pdf::HardLight => Mix::HardLight,
+        Pdf::SoftLight => Mix::SoftLight,
+        Pdf::Difference => Mix::Difference,
+        Pdf::Exclusion => Mix::Exclusion,
+        Pdf::Hue => Mix::Hue,
+        Pdf::Saturation => Mix::Saturation,
+        Pdf::Color => Mix::Color,
+        Pdf::Luminosity => Mix::Luminosity,
+    }
+    .into()
 }
 
 fn fill_rule(rule: FillRule) -> Fill {
@@ -586,9 +816,80 @@ fn gradient_brush(gradient: &Gradient) -> VelloGradient {
     brush
 }
 
-fn image_brush(width: u32, height: u32, rgba: &[u8]) -> ImageBrush {
+/// A standalone image can be cropped because its pixel rectangle is also its
+/// drawing geometry. Image paints keep their full resource and Extend::Pad semantics.
+fn standalone_image(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    matrix: Affine,
+    tile: Option<Rect>,
+) -> Result<Option<(ImageBrush, Affine)>, Unsupported> {
+    let Some(tile) = tile else {
+        return Ok(Some((image_brush(width, height, rgba)?, matrix)));
+    };
+    let inverse = matrix.inverse();
+    if !inverse.is_finite() {
+        // A degenerate transform has no reliable source crop. Keep the existing
+        // geometry and let the normal atlas-size check decide whether it is usable.
+        return Ok(Some((image_brush(width, height, rgba)?, matrix)));
+    }
+    let source = inverse.transform_rect_bbox(tile);
+    if ![source.x0, source.y0, source.x1, source.y1]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return Err(Unsupported::ImageAtlas);
+    }
+    // The inverse of a rotated/sheared tile is a parallelogram. Its bounding
+    // rectangle conservatively contains every sample. One source pixel beyond
+    // each rounded edge keeps Medium-quality bilinear sampling unchanged.
+    let x0 = (source.x0.floor() - 1.0).clamp(0.0, f64::from(width)) as u32;
+    let y0 = (source.y0.floor() - 1.0).clamp(0.0, f64::from(height)) as u32;
+    let x1 = (source.x1.ceil() + 1.0).clamp(0.0, f64::from(width)) as u32;
+    let y1 = (source.y1.ceil() + 1.0).clamp(0.0, f64::from(height)) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return Ok(None);
+    }
+    let (crop_width, crop_height) = (x1 - x0, y1 - y0);
+    check_image_size(crop_width, crop_height)?;
+    let stride = (width as usize)
+        .checked_mul(4)
+        .ok_or(Unsupported::ImageAtlas)?;
+    let expected = stride
+        .checked_mul(height as usize)
+        .ok_or(Unsupported::ImageAtlas)?;
+    if rgba.len() < expected {
+        return Err(Unsupported::ImageAtlas);
+    }
+    let row_bytes = crop_width as usize * 4;
+    let mut pixels = Vec::with_capacity(row_bytes * crop_height as usize);
+    for y in y0..y1 {
+        let start = y as usize * stride + x0 as usize * 4;
+        pixels.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+    let image = image_brush_from_pixels(crop_width, crop_height, pixels);
+    // Cropped pixel (0,0) was source (x0,y0); retain the original affine,
+    // including its rotation/shear, rather than rebuilding an axis-aligned one.
+    let transform = matrix * Affine::translate((f64::from(x0), f64::from(y0)));
+    Ok(Some((image, transform)))
+}
+
+fn check_image_size(width: u32, height: u32) -> Result<(), Unsupported> {
+    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return Err(Unsupported::ImageAtlas);
+    }
+    Ok(())
+}
+
+fn image_brush(width: u32, height: u32, rgba: &[u8]) -> Result<ImageBrush, Unsupported> {
+    check_image_size(width, height)?;
+    Ok(image_brush_from_pixels(width, height, rgba.to_vec()))
+}
+
+fn image_brush_from_pixels(width: u32, height: u32, pixels: Vec<u8>) -> ImageBrush {
     let image = ImageData {
-        data: Blob::from(rgba.to_vec()),
+        data: Blob::from(pixels),
         format: ImageFormat::Rgba8,
         alpha_type: ImageAlphaType::Alpha,
         width: width.max(1),

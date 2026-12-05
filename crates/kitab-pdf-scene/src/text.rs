@@ -8,12 +8,17 @@
 use crate::SceneError;
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::util::{RectExt, TransformExt};
-use hayro::hayro_interpret::{Context, Device, DrawMode, DrawProps, Image, ImageDrawProps, InterpreterCache, InterpreterSettings};
-use hayro::hayro_syntax::object::{Array, Dict, Name, Object, Rect as PdfRect, String as PdfString};
-use hayro::hayro_syntax::page::Page;
+use hayro::hayro_interpret::{
+    Context, Device, DrawMode, DrawProps, Image, ImageDrawProps, InterpreterCache,
+};
 use hayro::hayro_syntax::Pdf;
+use hayro::hayro_syntax::object::{
+    Array, Dict, MaybeRef, Name, Object, Rect as PdfRect, String as PdfString,
+};
+use hayro::hayro_syntax::page::Page;
 use kurbo::Shape;
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 
 /// One extracted glyph with its box in page points, y down.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,55 +59,75 @@ pub struct PageLink {
     pub h: f32,
     /// Where clicking it leads.
     pub target: LinkRef,
+    /// Whether its destination can be a note. Known equation/section destinations
+    /// still jump normally but must not turn a numeric link into a note popover.
+    pub note_candidate: bool,
 }
 
 /// Extract every glyph of `page_index`, with lines assigned in reading order.
 pub fn extract_text(pdf: &Pdf, page_index: usize) -> Result<Vec<GlyphChar>, SceneError> {
-    let page = pdf.pages().get(page_index).ok_or(SceneError::PageOutOfRange {
-        page: page_index,
-        count: pdf.pages().len(),
-    })?;
+    let page = pdf
+        .pages()
+        .get(page_index)
+        .ok_or(SceneError::PageOutOfRange {
+            page: page_index,
+            count: pdf.pages().len(),
+        })?;
     let mut device = TextDevice::default();
     run_device(pdf, page, &mut device)?;
-    let mut chars = device.chars;
+    let mut chars = device.finish();
     assign_lines(&mut chars);
     Ok(chars)
 }
 
 /// Collect the link annotations of `page_index`, resolving `/Dest` page references.
 pub fn page_links(pdf: &Pdf, page_index: usize) -> Result<Vec<PageLink>, SceneError> {
-    let page = pdf.pages().get(page_index).ok_or(SceneError::PageOutOfRange {
-        page: page_index,
-        count: pdf.pages().len(),
-    })?;
-    let page_index_of = page_index_map(pdf);
-    let height = page.render_dimensions().1;
+    let page = pdf
+        .pages()
+        .get(page_index)
+        .ok_or(SceneError::PageOutOfRange {
+            page: page_index,
+            count: pdf.pages().len(),
+        })?;
     let mut links = Vec::new();
-
     let Some(annots) = page.raw().get::<Array<'_>>(b"Annots") else {
         return Ok(links);
     };
-    for annot in annots.iter::<Dict<'_>>() {
+    let resolver = DestinationResolver {
+        pdf,
+        page_index_of: page_index_map(pdf),
+        named: OnceCell::new(),
+    };
+    let transform = page.initial_transform(true).to_kurbo();
+    for annot in annots.raw_iter() {
+        let Some(Object::Dict(annot)) = resolver.resolve(annot) else {
+            continue;
+        };
         if annot
             .get::<Name<'_>>(b"Subtype")
             .is_none_or(|subtype| subtype.as_str() != "Link")
         {
             continue;
         }
-        let Some(rect) = annot.get::<PdfRect>(b"Rect") else { continue };
-        let (x0, y0, x1, y1) = (rect.x0, rect.y0, rect.x1, rect.y1);
-        let target = match action_target(&annot, &page_index_of) {
-            Some(target) => target,
-            None => continue,
+        let Some(rect) = annot.get::<PdfRect>(b"Rect") else {
+            continue;
         };
-        let (left, right) = (x0.min(x1) as f32, x0.max(x1) as f32);
-        let (bottom, top) = (y0.min(y1) as f32, y0.max(y1) as f32);
+        let Some((target, note_candidate)) = resolver.action_target(&annot) else {
+            continue;
+        };
+        // Annotations and content must share crop offsets and intrinsic /Rotate.
+        let rect = transform.transform_rect_bbox(rect.to_kurbo().abs());
+        let values = [rect.x0, rect.y0, rect.width(), rect.height()].map(|v| v as f32);
+        if values.iter().any(|value| !value.is_finite()) || values[2] <= 0.0 || values[3] <= 0.0 {
+            continue;
+        }
         links.push(PageLink {
-            x: left,
-            y: height - top,
-            w: right - left,
-            h: top - bottom,
+            x: values[0],
+            y: values[1],
+            w: values[2],
+            h: values[3],
             target,
+            note_candidate,
         });
     }
     Ok(links)
@@ -119,61 +144,279 @@ pub fn page_index_map(pdf: &Pdf) -> HashMap<u32, u32> {
     map
 }
 
-fn action_target(annot: &Dict<'_>, page_index_of: &HashMap<u32, u32>) -> Option<LinkRef> {
-    if let Some(action) = annot.get::<Dict<'_>>(b"A") {
-        if let Some(uri) = action.get::<PdfString<'_>>(b"URI").map(|value| decode_pdf_string(value.as_bytes())) {
-            return Some(LinkRef::Uri(uri));
-        }
-        if let Some(dest) = action.get::<Object<'_>>(b"D") {
-            return dest_target(&dest, page_index_of);
-        }
-    }
-    annot
-        .get::<Object<'_>>(b"Dest")
-        .and_then(|dest| dest_target(&dest, page_index_of))
+/// Resolves link destinations for one page. The name tree is indexed lazily on
+/// the first named lookup, so URI and direct links pay nothing for it.
+struct DestinationResolver<'a> {
+    pdf: &'a Pdf,
+    page_index_of: HashMap<u32, u32>,
+    named: OnceCell<HashMap<Vec<u8>, Object<'a>>>,
 }
 
-fn dest_target(dest: &Object<'_>, page_index_of: &HashMap<u32, u32>) -> Option<LinkRef> {
-    let array = dest.clone().into_array()?;
-    let mut items = array.iter::<Object<'_>>();
-    let first = items.next()?;
-    let page = match &first {
-        Object::Number(number) => page_index_of.get(&(number.as_i64() as u32)).copied(),
-        Object::Dict(dict) => dict.obj_id().and_then(|id| page_index_of.get(&id.obj_number).copied()),
-        _ => None,
-    }?;
-    // The next object is the destination kind; `/XYZ x y zoom` carries a y.
-    let y = items.next().and_then(|kind| match kind {
-        Object::Name(name) if name.as_str() == "XYZ" => {
-            let _x = items.next();
-            items.next().and_then(|value| match value {
-                Object::Number(number) => Some(number.as_f32()),
-                _ => None,
-            })
+impl<'a> DestinationResolver<'a> {
+    fn resolve(&self, value: MaybeRef<Object<'a>>) -> Option<Object<'a>> {
+        match value {
+            MaybeRef::Ref(id) => self.pdf.xref().get(id.into()),
+            MaybeRef::NotRef(value) => Some(value),
         }
-        _ => None,
-    });
-    Some(LinkRef::Page(page, y))
+    }
+
+    fn named_destinations(&self) -> &HashMap<Vec<u8>, Object<'a>> {
+        self.named.get_or_init(|| {
+            let mut names = HashMap::new();
+            let Some(root) = self.pdf.xref().get::<Dict<'_>>(self.pdf.xref().root_id()) else {
+                return names;
+            };
+            if let Some(legacy) = root.get::<Dict<'_>>(b"Dests") {
+                for key in legacy.keys() {
+                    if let Some(value) = legacy.get::<Object<'_>>(key.as_ref()) {
+                        names.insert(key.as_ref().to_vec(), value);
+                    }
+                }
+            }
+            let tree = root
+                .get::<Dict<'_>>(b"Names")
+                .and_then(|dict| dict.get::<Dict<'_>>(b"Dests"));
+            let mut stack: Vec<_> = tree.into_iter().map(|node| (node, 0)).collect();
+            let mut visited = HashSet::new();
+            while let Some((node, depth)) = stack.pop() {
+                // Indirect cycles and excessive direct nesting must not hang the UI.
+                if depth >= 64 || node.obj_id().is_some_and(|id| !visited.insert(id)) {
+                    continue;
+                }
+                if let Some(entries) = node.get::<Array<'_>>(b"Names") {
+                    let mut entries = entries.raw_iter();
+                    while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
+                        if let (Some(Object::String(key)), Some(value)) =
+                            (self.resolve(key), self.resolve(value))
+                        {
+                            // Destination names are byte strings, not PDF text strings.
+                            names.insert(key.as_bytes().to_vec(), value);
+                        }
+                    }
+                }
+                if let Some(kids) = node.get::<Array<'_>>(b"Kids") {
+                    stack.extend(kids.raw_iter().filter_map(|kid| match self.resolve(kid) {
+                        Some(Object::Dict(kid)) => Some((kid, depth + 1)),
+                        _ => None,
+                    }));
+                }
+            }
+            names
+        })
+    }
+
+    fn action_target(&self, annot: &Dict<'a>) -> Option<(LinkRef, bool)> {
+        if let Some(action) = annot.get::<Dict<'_>>(b"A") {
+            let target = match action.get::<Name<'_>>(b"S").as_deref() {
+                Some(b"URI") => action
+                    .get::<PdfString<'_>>(b"URI")
+                    .map(|uri| (LinkRef::Uri(decode_pdf_string(uri.as_bytes())), false)),
+                Some(b"GoTo") => action
+                    .get::<Object<'_>>(b"D")
+                    .and_then(|dest| self.dest_target(dest)),
+                // In particular, a GoToR's page number belongs to a different file.
+                _ => None,
+            };
+            if target.is_some() {
+                return target;
+            }
+        }
+        annot
+            .get::<Object<'_>>(b"Dest")
+            .and_then(|dest| self.dest_target(dest))
+    }
+
+    fn dest_target(&self, mut dest: Object<'a>) -> Option<(LinkRef, bool)> {
+        let mut note_candidate = true;
+        // Also bounds malformed dictionary/name aliases (including self-references).
+        for _ in 0..32 {
+            dest = match dest {
+                Object::Name(name) => {
+                    note_candidate &= named_note_candidate(name.as_ref());
+                    self.named_destinations().get(name.as_ref())?.clone()
+                }
+                Object::String(name) => {
+                    note_candidate &= named_note_candidate(name.as_bytes());
+                    self.named_destinations().get(name.as_bytes())?.clone()
+                }
+                Object::Dict(dict) => dict.get::<Object<'_>>(b"D")?,
+                Object::Array(array) => return Some((self.array_target(&array)?, note_candidate)),
+                _ => return None,
+            };
+        }
+        None
+    }
+
+    fn array_target(&self, array: &Array<'a>) -> Option<LinkRef> {
+        let mut items = array.raw_iter();
+        let page_index = match items.next()? {
+            MaybeRef::Ref(id) => self.page_index_of.get(&id.obj_number).copied(),
+            MaybeRef::NotRef(Object::Number(number)) => {
+                // Be lenient about local zero-based page numbers, but never treat
+                // a number as an object ID or truncate a fractional page number.
+                let value = number.as_f64();
+                (value >= 0.0 && value < self.pdf.pages().len() as f64 && value.fract() == 0.0)
+                    .then_some(value as u32)
+            }
+            _ => None,
+        }?;
+        let page = self.pdf.pages().get(page_index as usize)?;
+        let Object::Name(kind) = self.resolve(items.next()?)? else {
+            return None;
+        };
+        // Keep null/unresolved positions: resolved iterators skip invalid references.
+        let mut number = || match items.next().and_then(|value| self.resolve(value)) {
+            Some(Object::Number(value)) if value.as_f64().is_finite() => Some(value.as_f64()),
+            _ => None,
+        };
+        let y = match kind.as_ref() {
+            b"XYZ" => {
+                let x = number();
+                destination_y(page, x, number())
+            }
+            b"FitH" | b"FitBH" => destination_y(page, None, number()),
+            b"FitV" | b"FitBV" => destination_y(page, number(), None),
+            b"FitR" => {
+                let rect = kurbo::Rect::new(number()?, number()?, number()?, number()?).abs();
+                Some(
+                    page.initial_transform(true)
+                        .to_kurbo()
+                        .transform_rect_bbox(rect)
+                        .y0 as f32,
+                )
+            }
+            b"Fit" | b"FitB" => None,
+            _ => return None,
+        };
+        let height = page.render_dimensions().1;
+        Some(LinkRef::Page(
+            page_index,
+            y.filter(|value| value.is_finite())
+                .map(|y| y.clamp(0.0, height)),
+        ))
+    }
+}
+
+/// Hyperref names identify equations and document structure before their text is
+/// flattened into a generic page destination. Unknown names and direct arrays stay
+/// candidates, so other PDF producers and ordinary footnotes keep working.
+fn named_note_candidate(name: &[u8]) -> bool {
+    let prefix = name
+        .split(|byte| matches!(*byte, b'.' | b' '))
+        .next()
+        .unwrap_or(name);
+    let prefix = prefix.strip_suffix(b"*").unwrap_or(prefix);
+    ![
+        b"equation".as_slice(),
+        b"AMS",
+        b"section",
+        b"subsection",
+        b"subsubsection",
+        b"paragraph",
+        b"subparagraph",
+        b"chapter",
+        b"part",
+        b"appendix",
+        b"figure",
+        b"subfigure",
+        b"table",
+        b"subtable",
+        b"page",
+    ]
+    .iter()
+    .any(|known| prefix.eq_ignore_ascii_case(known))
+}
+
+/// LinkTarget represents vertical positioning only. Intrinsic 90/270 degree
+/// rotation makes PDF x (rather than y) determine the displayed vertical axis.
+fn destination_y(page: &Page<'_>, x: Option<f64>, y: Option<f64>) -> Option<f32> {
+    let transform = page.initial_transform(true).to_kurbo();
+    let [_, b, _, d, _, _] = transform.as_coeffs();
+    if (b.abs() > f64::EPSILON && x.is_none()) || (d.abs() > f64::EPSILON && y.is_none()) {
+        return None;
+    }
+    Some((transform * kurbo::Point::new(x.unwrap_or(0.0), y.unwrap_or(0.0))).y as f32)
 }
 
 fn decode_pdf_string(bytes: &[u8]) -> String {
-    // PDF strings are PDFDocEncoding or UTF-16BE with a BOM; URIs are practically ASCII.
     if bytes.starts_with(&[0xfe, 0xff]) {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect();
         String::from_utf16_lossy(&units)
+    } else if let Some(bytes) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        // PDF 2.0 also permits a UTF-8 BOM in a text string.
+        String::from_utf8_lossy(bytes).into_owned()
     } else {
-        bytes.iter().map(|byte| char::from(*byte)).collect()
+        // A PDF text string without a BOM uses PDFDocEncoding, not Latin-1.
+        // In particular, ActualText may contain the fi/fl ligature or Euro here.
+        bytes.iter().map(|byte| pdf_doc_char(*byte)).collect()
     }
 }
 
-fn run_device<'a>(_pdf: &'a Pdf, page: &Page<'a>, device: &mut impl Device<'a>) -> Result<(), SceneError> {
+fn pdf_doc_char(byte: u8) -> char {
+    match byte {
+        0x18 => '\u{02d8}',
+        0x19 => '\u{02c7}',
+        0x1a => '\u{02c6}',
+        0x1b => '\u{02d9}',
+        0x1c => '\u{02dd}',
+        0x1d => '\u{02db}',
+        0x1e => '\u{02da}',
+        0x1f => '\u{02dc}',
+        0x80 => '\u{2022}',
+        0x81 => '\u{2020}',
+        0x82 => '\u{2021}',
+        0x83 => '\u{2026}',
+        0x84 => '\u{2014}',
+        0x85 => '\u{2013}',
+        0x86 => '\u{0192}',
+        0x87 => '\u{2044}',
+        0x88 => '\u{2039}',
+        0x89 => '\u{203a}',
+        0x8a => '\u{2212}',
+        0x8b => '\u{2030}',
+        0x8c => '\u{201e}',
+        0x8d => '\u{201c}',
+        0x8e => '\u{201d}',
+        0x8f => '\u{2018}',
+        0x90 => '\u{2019}',
+        0x91 => '\u{201a}',
+        0x92 => '\u{2122}',
+        0x93 => '\u{fb01}',
+        0x94 => '\u{fb02}',
+        0x95 => '\u{0141}',
+        0x96 => '\u{0152}',
+        0x97 => '\u{0160}',
+        0x98 => '\u{0178}',
+        0x99 => '\u{017d}',
+        0x9a => '\u{0131}',
+        0x9b => '\u{0142}',
+        0x9c => '\u{0153}',
+        0x9d => '\u{0161}',
+        0x9e => '\u{017e}',
+        0xa0 => '\u{20ac}',
+        0x7f | 0x9f | 0xad => '\u{fffd}',
+        _ => char::from(byte),
+    }
+}
+
+fn run_device<'a>(
+    _pdf: &'a Pdf,
+    page: &Page<'a>,
+    device: &mut impl Device<'a>,
+) -> Result<(), SceneError> {
     let cache = InterpreterCache::new();
     let transform = page.initial_transform(true).to_kurbo();
     let crop_box = page.intersected_crop_box().to_kurbo();
-    let mut state = Context::new(transform, crop_box, &cache, page.xref(), InterpreterSettings::default());
+    let mut state = Context::new(
+        transform,
+        crop_box,
+        &cache,
+        page.xref(),
+        crate::fonts::interpreter_settings(),
+    );
     hayro::hayro_interpret::interpret_page(page, &mut state, device);
     Ok(())
 }
@@ -181,10 +424,75 @@ fn run_device<'a>(_pdf: &'a Pdf, page: &Page<'a>, device: &mut impl Device<'a>) 
 #[derive(Default)]
 struct TextDevice {
     chars: Vec<GlyphChar>,
+    marked_content: Vec<MarkedContent>,
+}
+
+struct MarkedContent {
+    start: usize,
+    actual_text: Option<String>,
+    bounds: Option<kurbo::Rect>,
+}
+
+impl TextDevice {
+    fn finish(mut self) -> Vec<GlyphChar> {
+        // Retain replacement text even in a malformed stream missing its final EMC.
+        while !self.marked_content.is_empty() {
+            self.end_scope();
+        }
+        self.chars
+    }
+
+    fn note_bounds(&mut self, bounds: kurbo::Rect) {
+        if !bounds.is_finite() {
+            return;
+        }
+        for scope in &mut self.marked_content {
+            if scope.actual_text.is_some() {
+                scope.bounds = Some(scope.bounds.map_or(bounds, |old| old.union(bounds)));
+            }
+        }
+    }
+
+    fn append_text(&mut self, text: &str, bounds: kurbo::Rect) {
+        // A Unicode sequence mapped from one glyph shares one geometry. Keep its
+        // original order; assigning invented per-codepoint advances breaks clusters.
+        self.chars.extend(text.chars().map(|ch| GlyphChar {
+            ch,
+            x: bounds.x0 as f32,
+            y: bounds.y0 as f32,
+            w: bounds.width() as f32,
+            h: bounds.height() as f32,
+            line: 0,
+        }));
+    }
+
+    fn end_scope(&mut self) {
+        let Some(scope) = self.marked_content.pop() else {
+            return;
+        };
+        let Some(actual_text) = scope.actual_text else {
+            return;
+        };
+        self.chars.truncate(scope.start);
+        // An empty ActualText deliberately removes the enclosed text. A replacement
+        // over vector outlines can have bounds despite there being no glyph callbacks.
+        let bounds = scope.bounds.unwrap_or(kurbo::Rect::ZERO);
+        self.append_text(&actual_text, bounds);
+    }
 }
 
 impl<'a> Device<'a> for TextDevice {
-    fn draw_path(&mut self, _path: &kurbo::BezPath, _props: DrawProps<'a>, _draw_mode: &DrawMode) {}
+    fn draw_path(&mut self, path: &kurbo::BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
+        if self
+            .marked_content
+            .iter()
+            .any(|scope| scope.actual_text.is_some())
+        {
+            if let Some(bounds) = drawn_path_bounds(path, props.transform, draw_mode) {
+                self.note_bounds(bounds);
+            }
+        }
+    }
 
     fn push_clip_path(&mut self, _clip_path: &hayro::hayro_interpret::ClipPath) {}
 
@@ -196,57 +504,199 @@ impl<'a> Device<'a> for TextDevice {
     ) {
     }
 
-    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _draw_mode: &DrawMode) {
+    fn draw_glyph_run(
+        &mut self,
+        run: &GlyphRun<'_, 'a>,
+        props: DrawProps<'a>,
+        _draw_mode: &DrawMode,
+    ) {
+        // The interpreter marks the second paint pass of one logical run. Do
+        // not deduplicate by coordinates: distinct overprinted Tj operations
+        // may legitimately have identical glyphs and positions.
+        if !run.is_text_extraction_pass() {
+            return;
+        }
         let mut previous: Option<kurbo::Rect> = None;
         for glyph in run.glyphs() {
             let matrix = props.transform * glyph.transform();
-            let ch = glyph.as_unicode().and_then(first_char).unwrap_or(' ');
-            // A space has no outline, so it has no box either: keep it as a zero-width
-            // character at its origin, otherwise "Chapter 1" copies as "Chapter1".
-            let rect = match glyph_box(glyph, matrix) {
-                Some(rect) => rect,
-                None if ch.is_whitespace() => {
-                    // Spaces carry no box of their own; borrow the vertical extent of the
-                    // glyph before them so line clustering keeps them on that line.
-                    let origin = matrix * kurbo::Point::new(0.0, 0.0);
-                    match previous {
-                        Some(rect) => kurbo::Rect::new(origin.x, rect.y0, origin.x, rect.y1),
-                        None => kurbo::Rect::new(origin.x, origin.y, origin.x, origin.y),
-                    }
+            let text = glyph
+                .as_unicode()
+                .map(unicode_text)
+                .unwrap_or_else(|| " ".into());
+            if text.is_empty() {
+                continue;
+            }
+            let rect = glyph_box(glyph, matrix, &props.paint, 0).unwrap_or_else(|| {
+                // Empty outlines include spaces and logical characters such as ZWJ.
+                // Keep all mapped codepoints at their actual origin rather than
+                // deleting non-whitespace characters which have no ink of their own.
+                let origin = matrix * kurbo::Point::ORIGIN;
+                match previous {
+                    Some(rect) => kurbo::Rect::new(origin.x, rect.y0, origin.x, rect.y1),
+                    None => kurbo::Rect::new(origin.x, origin.y, origin.x, origin.y),
                 }
-                None => continue,
-            };
-            previous = Some(rect);
-            self.chars.push(GlyphChar {
-                ch,
-                x: rect.x0 as f32,
-                y: rect.y0 as f32,
-                w: (rect.x1 - rect.x0) as f32,
-                h: (rect.y1 - rect.y0) as f32,
-                line: 0,
             });
+            if !rect.is_finite() {
+                continue;
+            }
+            previous = Some(rect);
+            self.note_bounds(rect);
+            self.append_text(&text, rect);
         }
     }
 
-    fn draw_image(&mut self, _image: Image<'a, '_>, _props: ImageDrawProps<'a>) {}
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        if self
+            .marked_content
+            .iter()
+            .any(|scope| scope.actual_text.is_some())
+        {
+            self.note_bounds(image_bounds(&image, props.transform));
+        }
+    }
 
     fn pop_clip(&mut self) {}
 
     fn pop_transparency_group(&mut self) {}
+
+    fn begin_marked_content(&mut self, _tag: &[u8], properties: Option<&Dict<'_>>) {
+        let actual_text = properties
+            .and_then(|properties| properties.get::<PdfString<'_>>(b"ActualText"))
+            .map(|text| decode_pdf_string(text.as_bytes()));
+        self.marked_content.push(MarkedContent {
+            start: self.chars.len(),
+            actual_text,
+            bounds: None,
+        });
+    }
+
+    fn end_marked_content(&mut self) {
+        self.end_scope();
+    }
 }
 
-fn glyph_box(glyph: &Glyph<'_>, matrix: kurbo::Affine) -> Option<kurbo::Rect> {
-    let outline = match glyph {
-        Glyph::Outline(outline) => outline.outline(),
-        // Type 3 glyphs have their own procedurally built paths; the appearance pass in the
-        // renderer handles those, and their text box is not worth inventing here.
-        Glyph::Type3(_) => return None,
-    };
-    let bounds = outline.bounding_box();
-    if !bounds.is_finite() || bounds.width() == 0.0 || bounds.height() == 0.0 {
+fn glyph_box<'a>(
+    glyph: &Glyph<'a>,
+    matrix: kurbo::Affine,
+    paint: &hayro::hayro_interpret::Paint<'a>,
+    depth: u8,
+) -> Option<kurbo::Rect> {
+    match glyph {
+        Glyph::Outline(outline) => {
+            let bounds = outline.outline().bounding_box();
+            if !bounds.is_finite() || bounds.width() == 0.0 || bounds.height() == 0.0 {
+                return None;
+            }
+            Some(matrix.transform_rect_bbox(bounds))
+        }
+        Glyph::Type3(glyph) if depth < 16 => {
+            // The interpreter normalizes d1's declared rectangle through the
+            // actual FontMatrix. A declared ink box is independent of advance;
+            // zero/negative advances must not remove a character from extraction.
+            if let Some(bounds) = glyph.declared_bounds()
+                && bounds.is_finite()
+                && bounds.width() > 0.0
+                && bounds.height() > 0.0
+            {
+                let bounds = matrix.transform_rect_bbox(bounds);
+                if bounds.is_finite() && bounds.width() > 0.0 && bounds.height() > 0.0 {
+                    return Some(bounds);
+                }
+            }
+            // Colored d0 glyphs have no declared rectangle. Replaying into a
+            // geometry-only device applies CharProc transforms without decoding
+            // images or fabricating a 1000-unit em on the wrong side of a baseline.
+            let mut device = GlyphBounds {
+                bounds: None,
+                depth: depth + 1,
+            };
+            glyph.interpret(&mut device, matrix, kurbo::Affine::IDENTITY, paint);
+            device.bounds
+        }
+        Glyph::Type3(_) => None,
+    }
+}
+
+fn image_bounds(image: &Image<'_, '_>, matrix: kurbo::Affine) -> kurbo::Rect {
+    matrix.transform_rect_bbox(kurbo::Rect::new(
+        0.0,
+        0.0,
+        f64::from(image.width()),
+        f64::from(image.height()),
+    ))
+}
+
+fn drawn_path_bounds(
+    path: &kurbo::BezPath,
+    matrix: kurbo::Affine,
+    mode: &DrawMode,
+) -> Option<kurbo::Rect> {
+    if matches!(mode, DrawMode::Invisible) || path.elements().is_empty() {
         return None;
     }
-    Some(matrix.transform_rect_bbox(bounds))
+    let mut bounds = path.bounding_box();
+    if let DrawMode::Stroke(stroke) | DrawMode::FillAndStroke(_, stroke) = mode {
+        // Bound in local space before applying the entire CTM: a nonuniform
+        // transform scales stroke width too. Include caps and miter joins; clip
+        // and dash gaps can only shrink the conservative selection rectangle.
+        let radius =
+            f64::from(stroke.line_width.abs()) * 0.5 * f64::from(stroke.miter_limit.max(1.0));
+        bounds = bounds.inflate(radius, radius);
+    }
+    let bounds = matrix.transform_rect_bbox(bounds);
+    bounds.is_finite().then_some(bounds)
+}
+
+struct GlyphBounds {
+    bounds: Option<kurbo::Rect>,
+    depth: u8,
+}
+
+impl GlyphBounds {
+    fn include(&mut self, bounds: kurbo::Rect) {
+        if bounds.is_finite() {
+            self.bounds = Some(self.bounds.map_or(bounds, |old| old.union(bounds)));
+        }
+    }
+}
+
+impl<'a> Device<'a> for GlyphBounds {
+    fn draw_path(&mut self, path: &kurbo::BezPath, props: DrawProps<'a>, mode: &DrawMode) {
+        if let Some(bounds) = drawn_path_bounds(path, props.transform, mode) {
+            self.include(bounds);
+        }
+    }
+
+    fn push_clip_path(&mut self, _: &hayro::hayro_interpret::ClipPath) {}
+    fn pop_clip(&mut self) {}
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<hayro::hayro_interpret::SoftMask<'a>>,
+        _: hayro::hayro_interpret::BlendMode,
+    ) {
+    }
+    fn pop_transparency_group(&mut self) {}
+
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        if matches!(mode, DrawMode::Invisible) {
+            return;
+        }
+        for glyph in run.glyphs() {
+            if let Some(bounds) = glyph_box(
+                glyph,
+                props.transform * glyph.transform(),
+                &props.paint,
+                self.depth,
+            ) {
+                self.include(bounds);
+            }
+        }
+    }
+
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        self.include(image_bounds(&image, props.transform));
+    }
 }
 
 /// Assign reading-order line numbers by clustering glyph tops.
@@ -279,10 +729,9 @@ fn assign_lines(chars: &mut [GlyphChar]) {
         chars[index].line = line;
     }
 }
-/// The first character of a Unicode mapping, whatever shape the CMap produced.
-fn first_char(text: hayro::hayro_interpret::hayro_cmap::BfString) -> Option<char> {
+fn unicode_text(text: hayro::hayro_interpret::hayro_cmap::BfString) -> String {
     match text {
-        hayro::hayro_interpret::hayro_cmap::BfString::Char(ch) => Some(ch),
-        hayro::hayro_interpret::hayro_cmap::BfString::String(string) => string.chars().next(),
+        hayro::hayro_interpret::hayro_cmap::BfString::Char(ch) => ch.to_string(),
+        hayro::hayro_interpret::hayro_cmap::BfString::String(string) => string,
     }
 }

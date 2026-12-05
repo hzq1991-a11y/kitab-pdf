@@ -1,0 +1,138 @@
+//! Diagnostics collected before a scene can enter the rendering caches.
+//!
+//! Text extraction alone cannot prove that a page has drawable glyphs. Conversely,
+//! empty outlines are normal for spaces and formatting characters. Keep those
+//! cases separate so the router can reject a damaged scene without rejecting
+//! ordinary whitespace or PDFs that omit ToUnicode.
+
+use hayro::hayro_interpret::font::{GlyphId, OutlineGlyph};
+use hayro::hayro_interpret::hayro_cmap::BfString;
+use kurbo::BezPath;
+
+/// Counts for a single page, including recursively interpreted soft masks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneDiagnostics {
+    pub outline_glyphs: usize,
+    pub type3_glyphs: usize,
+    /// A visible Unicode character mapped to the font's .notdef glyph.
+    pub missing_glyphs: usize,
+    /// A visible Unicode character produced no outline geometry.
+    pub empty_visible_outlines: usize,
+    /// No Unicode mapping is available; this does not imply a rendering failure.
+    pub unmapped_glyphs: usize,
+    /// A Type3 CharProc was missing or could not be decoded.
+    pub failed_type3_glyphs: usize,
+    pub unavailable_fonts: usize,
+    pub failed_images: usize,
+    pub unresolved_appearances: usize,
+    /// Backdrop-dependent groups or compositing not representable by the scene.
+    pub unsupported_compositing: usize,
+}
+
+impl SceneDiagnostics {
+    pub fn observe_warning(&mut self, warning: hayro::hayro_interpret::InterpreterWarning) {
+        use hayro::hayro_interpret::InterpreterWarning;
+        match warning {
+            InterpreterWarning::UnsupportedFont => self.unavailable_fonts += 1,
+            InterpreterWarning::ImageDecodeFailure => self.failed_images += 1,
+            InterpreterWarning::UnresolvedAnnotationAppearance => self.unresolved_appearances += 1,
+            InterpreterWarning::UnsupportedTransparencyGroup => self.unsupported_compositing += 1,
+            _ => {}
+        }
+    }
+
+    pub fn observe_outline(&mut self, glyph: &OutlineGlyph, outline: &BezPath) {
+        self.outline_glyphs += 1;
+        let visible = match glyph.as_unicode() {
+            Some(BfString::Char(ch)) => Some(is_visible_character(ch)),
+            Some(BfString::String(text)) => Some(text.chars().any(is_visible_character)),
+            None => {
+                self.unmapped_glyphs += 1;
+                None
+            }
+        };
+        if visible != Some(false) && glyph.glyph_id() == GlyphId::NOTDEF {
+            self.missing_glyphs += 1;
+        }
+        if visible == Some(true) {
+            self.empty_visible_outlines += usize::from(outline.elements().is_empty());
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.outline_glyphs += other.outline_glyphs;
+        self.type3_glyphs += other.type3_glyphs;
+        self.missing_glyphs += other.missing_glyphs;
+        self.empty_visible_outlines += other.empty_visible_outlines;
+        self.unmapped_glyphs += other.unmapped_glyphs;
+        self.failed_type3_glyphs += other.failed_type3_glyphs;
+        self.unavailable_fonts += other.unavailable_fonts;
+        self.failed_images += other.failed_images;
+        self.unresolved_appearances += other.unresolved_appearances;
+        self.unsupported_compositing += other.unsupported_compositing;
+    }
+
+    /// A concrete failure that requires an independent renderer.
+    pub fn fallback_reason(&self) -> Option<&'static str> {
+        if self.unavailable_fonts != 0 {
+            Some("unavailable font")
+        } else if self.missing_glyphs != 0 || self.empty_visible_outlines != 0 {
+            Some("missing glyph outline")
+        } else if self.failed_type3_glyphs != 0 {
+            Some("invalid Type3 glyph program")
+        } else if self.failed_images != 0 {
+            Some("image decode failure")
+        } else if self.unresolved_appearances != 0 {
+            Some("unresolved annotation appearance")
+        } else if self.unsupported_compositing != 0 {
+            Some("unsupported PDF compositing")
+        } else {
+            None
+        }
+    }
+}
+
+// Unicode whitespace and default-ignorable formatting characters may advance
+// the cursor while intentionally painting nothing. Variation selectors must not
+// turn an otherwise valid page into a missing-glyph report.
+fn is_visible_character(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !ch.is_control()
+        && !matches!(ch as u32,
+            0x00ad | 0x034f | 0x061c | 0x115f..=0x1160 | 0x17b4..=0x17b5
+            | 0x180b..=0x180f | 0x200b..=0x200f | 0x202a..=0x202e
+            | 0x2060..=0x206f | 0x3164 | 0xfe00..=0xfe0f | 0xfeff | 0xffa0
+            | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spaces_and_default_ignorables_do_not_require_ink() {
+        for ch in [' ', '\u{3000}', '\n', '\u{200d}', '\u{fe0f}', '\u{e0100}'] {
+            assert!(!is_visible_character(ch), "{ch:?}");
+        }
+        for ch in ['中', '漢', 'あ', '한', 'A', '\u{20000}'] {
+            assert!(is_visible_character(ch), "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn unmapped_text_is_diagnostic_but_does_not_hide_valid_outlines() {
+        let mut counts = SceneDiagnostics {
+            unmapped_glyphs: 9,
+            ..Default::default()
+        };
+        assert_eq!(counts.fallback_reason(), None);
+        counts.merge(SceneDiagnostics {
+            failed_type3_glyphs: 1,
+            ..Default::default()
+        });
+        assert_eq!(
+            counts.fallback_reason(),
+            Some("invalid Type3 glyph program")
+        );
+    }
+}

@@ -4,45 +4,31 @@
 //! after both devices have let go of it — the "zoom and page turns mixed, the
 //! memory never comes back" report.
 //!
-//! The test watches the process's handle count rather than the video memory (a
-//! number the video memory manager can page out and no portable API reports
-//! synchronously). Every shared texture takes exactly one handle, so eight
-//! created-and-dropped textures must leave the count where it was.
+//! Check each exported handle itself: driver worker/event handles can appear
+//! asynchronously, so the process-wide count cannot establish ownership here.
 #![cfg(windows)]
 
 use kitab_render_gpu::{GpuRenderer, interop};
+use windows::Win32::Foundation::{ERROR_INVALID_HANDLE, GetHandleInformation, HANDLE};
 
 #[test]
 fn a_page_texture_closes_its_share_handle_when_dropped() {
     let renderer = GpuRenderer::new().expect("a Direct3D 12 adapter");
-    // Warm-up: the first texture may also create the device's internal handles.
-    drop(
-        interop::create_shared_texture(renderer.device(), 256, 256)
-            .expect("a warm-up shared texture"),
-    );
-    std::thread::sleep(std::time::Duration::from_millis(50));
-
-    let before = handles();
-    for _ in 0..8 {
-        let texture =
-            interop::create_shared_texture(renderer.device(), 256, 256).expect("a shared texture");
+    // Hold all allocations before checking drops. No subsequent texture creation
+    // can reuse a just-closed handle and hide the ownership result.
+    let textures: Vec<_> = (0..8)
+        .map(|_| {
+            interop::create_shared_texture(renderer.device(), 256, 256).expect("a shared texture")
+        })
+        .collect();
+    for texture in textures {
+        let handle = HANDLE(texture.handle as usize as *mut std::ffi::c_void);
+        let mut flags = 0;
+        unsafe { GetHandleInformation(handle, &mut flags) }
+            .expect("the live texture must own a valid NT share handle");
         drop(texture);
+        let error = unsafe { GetHandleInformation(handle, &mut flags) }
+            .expect_err("dropping a texture must close its exported NT handle");
+        assert_eq!(error.code(), ERROR_INVALID_HANDLE.to_hresult());
     }
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    let after = handles();
-
-    assert!(
-        after <= before + 1,
-        "{} handles stayed open after eight textures went (before {before}, after {after}); \
-         the NT handle from CreateSharedHandle is not being closed",
-        after.saturating_sub(before)
-    );
-}
-
-#[cfg(windows)]
-fn handles() -> u32 {
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-    let mut count = 0u32;
-    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.expect("handle count");
-    count
 }

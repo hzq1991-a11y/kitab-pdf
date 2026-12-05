@@ -51,8 +51,11 @@ fn a_text_page_is_exactly_its_coverage() {
     // CPU renderer (whose antialiasing differs from vello's anyway).
     let colour = renderer.render_page(&page, 1.0).expect("the colour page");
     let rgba = renderer.read_pixels(&colour).expect("readback");
+    // The mask pass applies the reader's text contrast (D31: gamma 0.65, gain 1.35
+    // by default), while the colour page is drawn as-is. Pin the curve here: this
+    // test is about the coverage reconstruction, not about the chosen contrast.
     let image = renderer
-        .render_page_masked(&page, 1.0, tint)
+        .render_page_masked_with_contrast(&page, 1.0, tint, 1.0, 1.0)
         .expect("the mask pass");
     assert_eq!(image.mask, Some(tint));
     let mask = renderer.read_mask(&image).expect("readback");

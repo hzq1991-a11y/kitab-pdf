@@ -14,7 +14,11 @@ use kitab_ui::engine::DocEngine;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
-    let path = PathBuf::from(arguments.next().ok_or("usage: page_probe <file.pdf> <page>")?);
+    let path = PathBuf::from(
+        arguments
+            .next()
+            .ok_or("usage: page_probe <file.pdf> <page>")?,
+    );
     let page: u32 = arguments
         .next()
         .ok_or("usage: page_probe <file.pdf> <page>")?
@@ -48,7 +52,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut parts = value.split(',');
             let x: u32 = parts.next().ok_or("tile x?")?.trim().parse()?;
             let y: u32 = parts.next().ok_or("tile y?")?.trim().parse()?;
-            tile = Some(TilePx { x, y, w: 512, h: 512 });
+            tile = Some(TilePx {
+                x,
+                y,
+                w: 512,
+                h: 512,
+            });
         } else {
             cpu_scale = value.trim().parse()?;
         }

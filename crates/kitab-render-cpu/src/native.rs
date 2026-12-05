@@ -6,7 +6,7 @@
 //! when rendering a tile).
 
 use kitab_pdf_scene::{FillRule, GradientKind, Item, PageScene, Paint};
-use vello_cpu::kurbo::{Affine, BezPath, Stroke};
+use vello_cpu::kurbo::{Affine, BezPath};
 use vello_cpu::peniko::Color;
 use vello_cpu::{Pixmap, RenderContext, RenderSettings};
 
@@ -50,7 +50,9 @@ pub fn render_scene_region(page: &PageScene, options: &SceneOptions, region: Reg
     render_with_transform(page, options, width, height, transform)
 }
 
-fn render_with_transform(
+/// Rasterize with an explicit page-to-device transform and output dimensions.
+/// Callers can rotate a page and translate directly to a tile without a full-page buffer.
+pub fn render_with_transform(
     page: &PageScene,
     options: &SceneOptions,
     width: u16,
@@ -202,28 +204,68 @@ fn paint_scene(
             f64::from(height),
         ));
     }
-    ctx.set_transform(base);
+    paint_items(ctx, &page.items, width, height, base);
+}
 
+/// Paint page-space items without initializing a background. Soft masks use the same
+/// drawing semantics as the page, including clips, images and transparency groups.
+fn paint_items(ctx: &mut RenderContext, items: &[Item], width: u16, height: u16, base: Affine) {
+    ctx.set_transform(base);
     let mut group_layers: Vec<bool> = Vec::new();
-    for item in &page.items {
+    for item in items {
         match item {
             Item::Fill { path, paint, rule } => {
-                apply_paint(ctx, paint);
+                apply_paint(ctx, paint, Affine::IDENTITY);
                 set_fill_rule(ctx, *rule);
                 ctx.fill_path(path);
             }
-            Item::Stroke { path, paint, width } => {
-                apply_paint(ctx, paint);
-                ctx.set_stroke(Stroke::new(*width));
-                ctx.stroke_path(path);
+            Item::Stroke {
+                path,
+                paint,
+                stroke,
+                transform,
+            } => {
+                if stroke.width == 0.0 {
+                    // PDF calls a zero width a hairline: one *device* pixel, however the
+                    // CTM scales. Dash in user space, map the centreline to device space,
+                    // then stroke under an identity transform so a nonuniform CTM cannot
+                    // turn a 1 px hairline into an ellipse.
+                    let mut centreline = BezPath::new();
+                    if stroke.dash_pattern.is_empty() {
+                        centreline.extend(path.elements().iter().copied());
+                    } else {
+                        centreline.extend(vello_cpu::kurbo::dash(
+                            path.elements().iter().copied(),
+                            stroke.dash_offset,
+                            &stroke.dash_pattern,
+                        ));
+                    }
+                    centreline.apply_affine(base * *transform);
+                    let mut hairline = stroke.clone();
+                    hairline.width = 1.0;
+                    hairline.dash_pattern.clear();
+                    hairline.dash_offset = 0.0;
+                    ctx.set_transform(Affine::IDENTITY);
+                    // The stroke geometry is now device space, so the paint must be too.
+                    apply_paint(ctx, paint, base);
+                    ctx.set_stroke(hairline);
+                    ctx.stroke_path(&centreline);
+                } else {
+                    ctx.set_transform(base * *transform);
+                    apply_paint(ctx, paint, transform.inverse());
+                    ctx.set_stroke(stroke.clone());
+                    ctx.stroke_path(path);
+                }
+                ctx.set_transform(base);
             }
             Item::Glyph {
                 outline,
                 transform,
                 paint,
             } => {
-                apply_paint(ctx, paint);
                 ctx.set_transform(base * *transform);
+                apply_paint(ctx, paint, transform.inverse());
+                set_fill_rule(ctx, FillRule::NonZero);
                 ctx.fill_path(outline);
                 ctx.set_transform(base);
             }
@@ -235,21 +277,17 @@ fn paint_scene(
             } => {
                 draw_image(ctx, *image_width, *image_height, rgba, *matrix);
             }
-            Item::PushClip(path) => {
-                // Clips arrive in page space, so they go through the same base transform.
+            Item::PushClip { path, rule } => {
+                // Clips arrive in page space, so they use only the page-to-device map.
                 ctx.set_transform(base);
+                set_fill_rule(ctx, *rule);
                 ctx.push_clip_path(path);
-                ctx.set_transform(base);
             }
             Item::PopClip => ctx.pop_clip(),
-            Item::PushGroup { alpha } => {
-                // A group with opacity becomes a real layer so its contents composite once:
-                // two overlapping shapes at 50% must not double-darken.
-                let pushed = *alpha < 1.0;
-                if pushed {
-                    ctx.push_layer(None, None, Some(*alpha), None, None);
-                }
-                group_layers.push(pushed);
+            Item::PushGroup { alpha, blend_mode } => {
+                // Even alpha-one groups isolate their children's blend backdrop.
+                ctx.push_layer(None, Some(pdf_blend(*blend_mode)), Some(*alpha), None, None);
+                group_layers.push(true);
             }
             Item::PopGroup => {
                 if group_layers.pop().unwrap_or(false) {
@@ -258,9 +296,12 @@ fn paint_scene(
             }
             Item::PushMask(mask) => {
                 let coverage = render_mask(mask, width, height, base);
-                ctx.set_mask(coverage);
+                // A PDF transparency group's mask applies to its composited
+                // result. Per-path set_mask would darken overlapping glyphs
+                // repeatedly and would replace, rather than nest, outer masks.
+                ctx.push_mask_layer(coverage);
             }
-            Item::PopMask => ctx.reset_mask(),
+            Item::PopMask => ctx.pop_layer(),
         }
     }
     ctx.flush();
@@ -353,8 +394,7 @@ fn draw_into_with_settings(
 
 /// Rasterize a soft mask into device-space coverage.
 ///
-/// The mask drawing is in page space, so it goes through the same `base` transform as the
-/// page; only opaque geometry participates (masks do not use images).
+/// The mask uses the same page-to-device transform and item semantics as its page.
 fn render_mask(
     mask: &kitab_pdf_scene::MaskScene,
     width: u16,
@@ -369,39 +409,72 @@ fn render_mask(
             ..RenderSettings::default()
         },
     );
-    ctx.set_transform(base);
-    for item in &mask.items {
-        match item {
-            Item::Fill { path, paint, rule } => {
-                apply_paint(&mut ctx, paint);
-                set_fill_rule(&mut ctx, *rule);
-                ctx.fill_path(path);
-            }
-            Item::Stroke { path, paint, width } => {
-                apply_paint(&mut ctx, paint);
-                ctx.set_stroke(Stroke::new(*width));
-                ctx.stroke_path(path);
-            }
-            Item::Glyph {
-                outline,
-                transform,
-                paint,
-            } => {
-                apply_paint(&mut ctx, paint);
-                ctx.set_transform(base * *transform);
-                ctx.fill_path(outline);
-                ctx.set_transform(base);
-            }
-            _ => {}
-        }
+    // PDF /BC belongs to luminosity masks. Alpha masks always start transparent.
+    let background = match mask.kind {
+        kitab_pdf_scene::MaskKind::Luminosity => mask.background,
+        kitab_pdf_scene::MaskKind::Alpha => None,
+    };
+    if let Some(background) = background {
+        let [r, g, b, a] = background.rgba;
+        ctx.set_paint(Color::from_rgba8(
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ));
+        ctx.fill_rect(&vello_cpu::kurbo::Rect::new(
+            0.0,
+            0.0,
+            f64::from(width),
+            f64::from(height),
+        ));
+        ctx.push_layer(None, None, None, None, None);
     }
-    ctx.flush();
+    paint_items(&mut ctx, &mask.items, width, height, base);
+    if background.is_some() {
+        ctx.pop_layer();
+    }
     let mut pixmap = Pixmap::new(width.max(1), height.max(1));
     ctx.render(pixmap.as_mut(), &mut vello_cpu::Resources::new());
-    match mask.kind {
+    let coverage = match mask.kind {
         kitab_pdf_scene::MaskKind::Luminosity => vello_cpu::Mask::new_luminance(&pixmap),
         kitab_pdf_scene::MaskKind::Alpha => vello_cpu::Mask::new_alpha(&pixmap),
+    };
+    if let Some(transfer) = &mask.transfer {
+        let mut samples = Vec::with_capacity(usize::from(width) * usize::from(height));
+        for y in 0..height {
+            for x in 0..width {
+                samples.push(transfer[usize::from(coverage.sample(x, y))]);
+            }
+        }
+        vello_cpu::Mask::from_parts(samples, width, height)
+    } else {
+        coverage
     }
+}
+
+fn pdf_blend(mode: kitab_pdf_scene::BlendMode) -> vello_cpu::peniko::BlendMode {
+    use kitab_pdf_scene::BlendMode as Pdf;
+    use vello_cpu::peniko::Mix;
+    match mode {
+        Pdf::Normal => Mix::Normal,
+        Pdf::Multiply => Mix::Multiply,
+        Pdf::Screen => Mix::Screen,
+        Pdf::Overlay => Mix::Overlay,
+        Pdf::Darken => Mix::Darken,
+        Pdf::Lighten => Mix::Lighten,
+        Pdf::ColorDodge => Mix::ColorDodge,
+        Pdf::ColorBurn => Mix::ColorBurn,
+        Pdf::HardLight => Mix::HardLight,
+        Pdf::SoftLight => Mix::SoftLight,
+        Pdf::Difference => Mix::Difference,
+        Pdf::Exclusion => Mix::Exclusion,
+        Pdf::Hue => Mix::Hue,
+        Pdf::Saturation => Mix::Saturation,
+        Pdf::Color => Mix::Color,
+        Pdf::Luminosity => Mix::Luminosity,
+    }
+    .into()
 }
 
 fn set_fill_rule(ctx: &mut RenderContext, rule: FillRule) {
@@ -411,7 +484,8 @@ fn set_fill_rule(ctx: &mut RenderContext, rule: FillRule) {
     });
 }
 
-fn apply_paint(ctx: &mut RenderContext, paint: &Paint) {
+fn apply_paint(ctx: &mut RenderContext, paint: &Paint, page_to_local: Affine) {
+    ctx.reset_paint_transform();
     match paint {
         Paint::Solid(color) => {
             let [r, g, b, a] = color.rgba;
@@ -474,6 +548,10 @@ fn apply_paint(ctx: &mut RenderContext, paint: &Paint) {
             matrix,
         } => set_image_paint(ctx, *width, *height, rgba, *matrix),
     }
+    if !matches!(paint, Paint::Solid(_)) {
+        // Geometry is local, but gradients and image matrices are already in page space.
+        ctx.set_paint_transform(page_to_local * *ctx.paint_transform());
+    }
 }
 
 /// Point the context at an image paint whose pixels map onto the page through `matrix`.
@@ -524,6 +602,7 @@ fn draw_image(ctx: &mut RenderContext, width: u32, height: u32, rgba: &[u8], mat
         }
     }
     quad.close_path();
+    set_fill_rule(ctx, FillRule::NonZero);
     ctx.fill_path(&quad);
     ctx.reset_paint_transform();
 }

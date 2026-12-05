@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut min_depth = 0i64;
     for item in &scene.items {
         match item {
-            kitab_pdf_scene::Item::PushClip(_) => {
+            kitab_pdf_scene::Item::PushClip { .. } => {
                 pushes += 1;
                 depth += 1;
             }
@@ -76,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut open = 0i32;
         for item in &prefix.items {
             match item {
-                kitab_pdf_scene::Item::PushClip(_) => open += 1,
+                kitab_pdf_scene::Item::PushClip { .. } => open += 1,
                 kitab_pdf_scene::Item::PopClip => open -= 1,
                 _ => {}
             }
@@ -126,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let clips: usize = prefix
             .items
             .iter()
-            .filter(|item| matches!(item, kitab_pdf_scene::Item::PushClip(_)))
+            .filter(|item| matches!(item, kitab_pdf_scene::Item::PushClip { .. }))
             .count();
         println!(
             "{cut:>7} items / {clips:>6} clips: dark gpu {dark_gpu:>8} cpu {dark_cpu:>8} | differ {:>6.2}% of page",

@@ -38,7 +38,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--scroll-ms" => {
-                scroll_ms = arguments.next().ok_or("--scroll-ms needs a count")?.parse()?;
+                scroll_ms = arguments
+                    .next()
+                    .ok_or("--scroll-ms needs a count")?
+                    .parse()?;
             }
             "--scroll" => notches = arguments.next().ok_or("--scroll needs a count")?.parse()?,
             "--zoom" => zooms = arguments.next().ok_or("--zoom needs a count")?.parse()?,
@@ -52,7 +55,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 zoom_ms = arguments.next().ok_or("--zoom-ms needs ms")?.parse()?;
             }
             "--zoom-wheel" => {
-                zooms = arguments.next().ok_or("--zoom-wheel needs a count")?.parse()?;
+                zooms = arguments
+                    .next()
+                    .ok_or("--zoom-wheel needs a count")?
+                    .parse()?;
                 wheel_zoom = true;
             }
             "--topmost" => top = true,
@@ -75,7 +81,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if positional.len() != 2 {
-        return Err("usage: window_shot <pid> <out.png> [--scroll n] [--zoom n] [--wait ms]".into());
+        return Err(
+            "usage: window_shot <pid> <out.png> [--scroll n] [--zoom n] [--wait ms]".into(),
+        );
     }
     let pid: u32 = positional[0].parse()?;
     let out = PathBuf::from(&positional[1]);

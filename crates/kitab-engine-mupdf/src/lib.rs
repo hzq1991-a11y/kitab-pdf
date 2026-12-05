@@ -13,9 +13,7 @@ use kitab_core::{
     SignatureCheck, TextChar,
 };
 use kitab_mupdf::{DocId, Engine};
-use kitab_ui::engine::{
-    ExportKind, Exported, PageOp, SignRequest, TrustedCert, Wanted,
-};
+use kitab_ui::engine::{ExportKind, Exported, PageOp, SignRequest, TrustedCert, Wanted};
 use kitab_ui::{DocEngine, DocHandle};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -116,7 +114,9 @@ impl DocEngine for MupdfEngine {
         req: RenderRequest,
         wanted: Wanted,
     ) -> Result<Option<Bitmap>, String> {
-        let id = self.id(doc).ok_or_else(|| "document is closed".to_string())?;
+        let id = self
+            .id(doc)
+            .ok_or_else(|| "document is closed".to_string())?;
         self.inner.render_when(id, req, move || wanted())
     }
 
@@ -172,7 +172,9 @@ impl DocEngine for MupdfEngine {
     }
 
     fn relayout(&self, doc: DocHandle, layout: BookLayout) -> Result<DocInfo, String> {
-        let id = self.id(doc).ok_or_else(|| "document is closed".to_string())?;
+        let id = self
+            .id(doc)
+            .ok_or_else(|| "document is closed".to_string())?;
         self.inner.relayout(id, layout)
     }
 
@@ -202,7 +204,9 @@ impl DocEngine for MupdfEngine {
     }
 
     fn set_field(&self, doc: DocHandle, edit: kitab_core::FieldEdit) -> Result<Vec<u32>, String> {
-        let id = self.id(doc).ok_or_else(|| "document is closed".to_string())?;
+        let id = self
+            .id(doc)
+            .ok_or_else(|| "document is closed".to_string())?;
         self.inner.set_field(id, edit)
     }
 
@@ -306,7 +310,10 @@ impl DocEngine for MupdfEngine {
             }
             PageOp::Text => {
                 let pages = p::extract_text(src, password, out)?;
-                format!("Saved the text of {}", count(pages as usize, "page", "pages"))
+                format!(
+                    "Saved the text of {}",
+                    count(pages as usize, "page", "pages")
+                )
             }
             PageOp::Images => {
                 let pictures = p::extract_images(src, password, out)?;
@@ -470,7 +477,8 @@ fn export_document(
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
     let done = if is_markdown {
         // Markdown is already Markdown (and already text): a copy.
-        let text = std::fs::read_to_string(src).map_err(|error| format!("could not read the file: {error}"))?;
+        let text = std::fs::read_to_string(src)
+            .map_err(|error| format!("could not read the file: {error}"))?;
         kitab_mupdf::export::Exported {
             text,
             pages: 1,

@@ -13,7 +13,7 @@
 //! that remembered nothing, so every launch started from page 1 with an empty home screen.
 
 use gpui::{App, Application};
-use kitab_core::{DocInfo, Format, ReadingState, ZoomMode};
+use kitab_core::{DocInfo, Format, ReadingState, RenderRequest, ZoomMode};
 use kitab_engine_mupdf::MupdfEngine;
 use kitab_engine_pdf::{PdfSceneEngine, RoutingEngine};
 use kitab_ui::library::{RecentItem, SessionTab};
@@ -21,7 +21,7 @@ use kitab_ui::{DocEngine, Library, Settings};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Append one milestone to `KITAB_PDF_LOG`, when it is set.
 fn write_log(path: &Option<std::ffi::OsString>, line: &str) {
@@ -29,7 +29,11 @@ fn write_log(path: &Option<std::ffi::OsString>, line: &str) {
         return;
     };
     use std::io::Write as _;
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(file, "{line}");
     }
 }
@@ -61,6 +65,14 @@ struct Entry {
     format: Format,
     progress: f32,
     last_opened_ms: i64,
+    /// When the library first met the document (the Added shelf order).
+    added_ms: i64,
+    /// The file's mtime when it was last seen (the Modified shelf order).
+    modified_ms: i64,
+    favourite: bool,
+    collections: Vec<i64>,
+    /// Explicit completion overrides progress inferred from the reading position.
+    finished: Option<bool>,
     /// Where the reader was, when it was there.
     state: Option<State>,
 }
@@ -75,6 +87,11 @@ impl Default for Entry {
             format: Format::Pdf,
             progress: 0.0,
             last_opened_ms: 0,
+            added_ms: 0,
+            modified_ms: 0,
+            favourite: false,
+            collections: Vec::new(),
+            finished: None,
             state: None,
         }
     }
@@ -96,10 +113,17 @@ struct Bookmark {
     title: String,
 }
 
+#[derive(Clone)]
+struct Collection {
+    id: i64,
+    name: String,
+}
+
 #[derive(Default)]
 struct Db {
     /// Most recently opened first.
     docs: Vec<Entry>,
+    collections: Vec<Collection>,
     session: Vec<SessionTab>,
     bookmarks: HashMap<PathBuf, Vec<Bookmark>>,
     next_id: i64,
@@ -111,6 +135,8 @@ struct FileLibrary {
     db: Mutex<Db>,
     /// Why the file couldn't be read, shown once by the shell.
     problem: Option<String>,
+    /// Renders Home's covers; set once at start-up, before any cover is asked for.
+    cover_engine: OnceLock<Arc<MupdfEngine>>,
 }
 
 impl FileLibrary {
@@ -124,7 +150,9 @@ impl FileLibrary {
                         next_id: 1,
                         ..Db::default()
                     },
-                    Some(format!("library.json could not be read ({error}); starting empty")),
+                    Some(format!(
+                        "library.json could not be read ({error}); starting empty"
+                    )),
                 ),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
@@ -139,14 +167,22 @@ impl FileLibrary {
                     next_id: 1,
                     ..Db::default()
                 },
-                Some(format!("library.json could not be read ({error}); starting empty")),
+                Some(format!(
+                    "library.json could not be read ({error}); starting empty"
+                )),
             ),
         };
         Self {
             path,
             db: Mutex::new(db),
             problem,
+            cover_engine: OnceLock::new(),
         }
+    }
+
+    /// Hand the library the engine Home's covers are drawn with.
+    fn set_cover_engine(&self, engine: MupdfEngine) {
+        let _ = self.cover_engine.set(Arc::new(engine));
     }
     fn persist(&self, db: &Db) {
         let json = to_json(db).to_string();
@@ -181,6 +217,8 @@ impl Library for FileLibrary {
                         0,
                         Entry {
                             path: path.clone(),
+                            added_ms: now,
+                            modified_ms: mtime_ms(path).unwrap_or(now),
                             ..Entry::default()
                         },
                     );
@@ -190,13 +228,11 @@ impl Library for FileLibrary {
             let entry = db.docs.remove(position);
             let state = entry.state;
             let mut entry = entry;
-            entry.title = info
-                .title
-                .clone()
-                .unwrap_or_else(|| file_stem(path));
+            entry.title = info.title.clone().unwrap_or_else(|| file_stem(path));
             entry.author = info.author.clone();
             entry.format = info.format;
             entry.last_opened_ms = now;
+            entry.modified_ms = mtime_ms(path).unwrap_or(entry.modified_ms);
             let title = entry.title.clone();
             db.docs.insert(0, entry);
             (state, title)
@@ -249,6 +285,8 @@ impl Library for FileLibrary {
                         .unwrap_or(Format::Pdf),
                         progress: state.progress,
                         last_opened_ms: now_ms(),
+                        added_ms: now_ms(),
+                        modified_ms: mtime_ms(path).unwrap_or_else(now_ms),
                         state: Some(saved),
                         ..Entry::default()
                     },
@@ -261,6 +299,7 @@ impl Library for FileLibrary {
         let db = self.db.lock().unwrap_or_else(|poison| poison.into_inner());
         db.docs
             .iter()
+            .filter(|doc| doc.last_opened_ms > 0)
             .take(limit)
             .map(|doc| RecentItem {
                 path: doc.path.clone(),
@@ -274,9 +313,170 @@ impl Library for FileLibrary {
                 progress: doc.progress,
                 last_opened_ms: doc.last_opened_ms,
                 missing: !doc.path.exists(),
-                favourite: false,
+                favourite: doc.favourite,
             })
             .collect()
+    }
+
+    fn shelf(&self, kind: kitab_ui::ShelfKind, sort: kitab_ui::ShelfSort) -> Vec<RecentItem> {
+        if kind == kitab_ui::ShelfKind::Recent {
+            return self.recent(usize::MAX);
+        }
+        let db = self.db.lock().unwrap_or_else(|poison| poison.into_inner());
+        shelf_items(&db, kind, sort)
+    }
+
+    fn doc_flags(&self, path: &Path) -> Option<(bool, Vec<i64>)> {
+        let path = canonical(path);
+        let db = self.db.lock().unwrap_or_else(|poison| poison.into_inner());
+        let doc = db.docs.iter().find(|doc| doc.path == path)?;
+        Some((doc.favourite, doc.collections.clone()))
+    }
+
+    fn set_favourite(&self, path: &Path, favourite: bool) {
+        let path = canonical(path);
+        self.with_db(|db| {
+            if let Some(doc) = db.docs.iter_mut().find(|doc| doc.path == path) {
+                doc.favourite = favourite;
+            }
+        });
+    }
+
+    fn set_finished(&self, path: &Path, finished: bool) {
+        let path = canonical(path);
+        self.with_db(|db| {
+            if let Some(doc) = db.docs.iter_mut().find(|doc| doc.path == path) {
+                doc.finished = Some(finished);
+            }
+        });
+    }
+
+    fn collections(&self) -> Vec<kitab_ui::library::CollectionInfo> {
+        let db = self.db.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut result = db
+            .collections
+            .iter()
+            .map(|collection| kitab_ui::library::CollectionInfo {
+                id: collection.id,
+                name: collection.name.clone(),
+                count: db
+                    .docs
+                    .iter()
+                    .filter(|doc| doc.collections.contains(&collection.id))
+                    .count() as u32,
+                synced: false,
+            })
+            .collect::<Vec<_>>();
+        result.sort_by_cached_key(|collection| collection.name.to_lowercase());
+        result
+    }
+
+    fn create_collection(&self, name: &str) -> Option<i64> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        self.with_db(|db| {
+            if let Some(collection) = db
+                .collections
+                .iter()
+                .find(|collection| collection.name == name)
+            {
+                return Some(collection.id);
+            }
+            let id = db.next_id.max(1);
+            db.next_id = id.checked_add(1)?;
+            db.collections.push(Collection {
+                id,
+                name: name.into(),
+            });
+            Some(id)
+        })
+    }
+
+    fn rename_collection(&self, id: i64, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        self.with_db(|db| {
+            if db
+                .collections
+                .iter()
+                .any(|collection| collection.id != id && collection.name == name)
+            {
+                return;
+            }
+            if let Some(collection) = db
+                .collections
+                .iter_mut()
+                .find(|collection| collection.id == id)
+            {
+                collection.name = name.into();
+            }
+        });
+    }
+
+    fn delete_collection(&self, id: i64) {
+        self.with_db(|db| {
+            db.collections.retain(|collection| collection.id != id);
+            for doc in &mut db.docs {
+                doc.collections.retain(|member| *member != id);
+            }
+        });
+    }
+
+    fn set_in_collection(&self, id: i64, path: &Path, inside: bool) {
+        let path = canonical(path);
+        self.with_db(|db| {
+            if !db.collections.iter().any(|collection| collection.id == id) {
+                return;
+            }
+            if let Some(doc) = db.docs.iter_mut().find(|doc| doc.path == path) {
+                if inside && !doc.collections.contains(&id) {
+                    doc.collections.push(id);
+                } else if !inside {
+                    doc.collections.retain(|member| *member != id);
+                }
+            }
+        });
+    }
+
+    fn forget(&self, path: &Path) -> bool {
+        let path = canonical(path);
+        self.with_db(|db| {
+            let before = db.docs.len();
+            db.docs.retain(|doc| doc.path != path);
+            db.session.retain(|tab| tab.path != path);
+            db.bookmarks.remove(&path);
+            before != db.docs.len()
+        })
+    }
+
+    fn relocate(&self, from: &Path, to: &Path) -> bool {
+        let from = canonical(from);
+        let to = canonical(to);
+        self.with_db(|db| {
+            if from != to && db.docs.iter().any(|doc| doc.path == to) {
+                return false;
+            }
+            let Some(doc) = db.docs.iter_mut().find(|doc| doc.path == from) else {
+                return false;
+            };
+            doc.path = to.clone();
+            doc.modified_ms = mtime_ms(&to).unwrap_or(doc.modified_ms);
+            if from != to {
+                if let Some(marks) = db.bookmarks.remove(&from) {
+                    db.bookmarks.entry(to.clone()).or_default().extend(marks);
+                }
+                for tab in &mut db.session {
+                    if tab.path == from {
+                        tab.path = to.clone();
+                    }
+                }
+            }
+            true
+        })
     }
 
     fn save_session(&self, tabs: Vec<SessionTab>) {
@@ -301,10 +501,7 @@ impl Library for FileLibrary {
     }
 
     fn library_size(&self) -> usize {
-        self.db
-            .lock()
-            .map(|db| db.docs.len())
-            .unwrap_or_default()
+        self.db.lock().map(|db| db.docs.len()).unwrap_or_default()
     }
 
     fn problem(&self) -> Option<String> {
@@ -353,15 +550,142 @@ impl Library for FileLibrary {
 
     fn clear_history(&self) -> bool {
         self.with_db(|db| {
-            db.docs.clear();
-            db.session.clear();
+            for doc in &mut db.docs {
+                doc.state = None;
+                doc.progress = 0.0;
+                doc.last_opened_ms = 0;
+            }
         });
         true
+    }
+
+    fn cover(&self, path: &Path, size: u32) -> Option<Vec<u8>> {
+        // One PNG per file version, cached under data_dir/covers, like the original
+        // reader's (`kitab/src/adapters.rs` `cover`).
+        use std::hash::{Hash, Hasher};
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |done| done.as_secs());
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (path, modified, meta.len(), size).hash(&mut hasher);
+        let file = kitab_os::data_dir()?
+            .join("covers")
+            .join(format!("{:016x}.png", hasher.finish()));
+        if let Ok(png) = std::fs::read(&file) {
+            return Some(png);
+        }
+        // A locked document shows its generated cover: never prompt here.
+        let engine = self.cover_engine.get()?.clone();
+        let (handle, info) = engine.open(path, None).ok()?;
+        let png = (|| -> Option<Vec<u8>> {
+            let page = info.page_sizes.first()?;
+            let scale = size as f32 / page.w.max(page.h);
+            let bitmap = engine
+                .render_page(
+                    handle,
+                    RenderRequest {
+                        page: 0,
+                        scale,
+                        rotation: 0,
+                        tile: None,
+                        generation: 0,
+                    },
+                )
+                .ok()??;
+            let mut rgba = bitmap.bgra;
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2); // BGRA -> RGBA for the PNG encoder
+            }
+            let image = image::RgbaImage::from_raw(bitmap.width, bitmap.height, rgba)?;
+            let mut png = Vec::new();
+            image
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .ok()?;
+            Some(png)
+        })();
+        engine.close(handle);
+        let png = png?;
+        if let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+        {
+            let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+            if std::fs::write(&tmp, &png).is_ok() {
+                let _ = std::fs::rename(&tmp, &file);
+            }
+        }
+        Some(png)
     }
 
     fn size_bytes(&self) -> Option<u64> {
         std::fs::metadata(&self.path).ok().map(|meta| meta.len())
     }
+}
+
+/// The documents on a shelf (not Recent), ordered as the UI asks. `missing` is
+/// left to the shell's background check, so no file is touched here.
+fn shelf_items(db: &Db, kind: kitab_ui::ShelfKind, sort: kitab_ui::ShelfSort) -> Vec<RecentItem> {
+    use kitab_ui::{ShelfKind, ShelfSort};
+    let mut items: Vec<RecentItem> = db
+        .docs
+        .iter()
+        .filter(|doc| match kind {
+            ShelfKind::All => true,
+            ShelfKind::Recent => doc.last_opened_ms > 0,
+            ShelfKind::InProgress => {
+                doc.progress > 0.0 && !doc.finished.unwrap_or(doc.progress >= 1.0)
+            }
+            ShelfKind::Finished => doc.finished.unwrap_or(doc.progress >= 1.0),
+            ShelfKind::Favourites => doc.favourite,
+            ShelfKind::Collection(id) => doc.collections.contains(&id),
+        })
+        .map(|doc| RecentItem {
+            path: doc.path.clone(),
+            title: if doc.title.is_empty() {
+                file_stem(&doc.path)
+            } else {
+                doc.title.clone()
+            },
+            author: doc.author.clone(),
+            format: doc.format,
+            progress: doc.progress,
+            last_opened_ms: doc.last_opened_ms,
+            missing: false,
+            favourite: doc.favourite,
+        })
+        .collect();
+    let added = |path: &Path| {
+        db.docs
+            .iter()
+            .find(|doc| doc.path == *path)
+            .map_or(0, |doc| doc.added_ms)
+    };
+    let modified = |path: &Path| {
+        db.docs
+            .iter()
+            .find(|doc| doc.path == *path)
+            .map_or(0, |doc| doc.modified_ms)
+    };
+    match sort {
+        ShelfSort::Opened => items.sort_by(|a, b| b.last_opened_ms.cmp(&a.last_opened_ms)),
+        ShelfSort::Title => {
+            items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        }
+        ShelfSort::FileName => items.sort_by(|a, b| {
+            let name = |item: &RecentItem| {
+                item.path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase())
+                    .unwrap_or_default()
+            };
+            name(a).cmp(&name(b))
+        }),
+        ShelfSort::Added => items.sort_by(|a, b| added(&b.path).cmp(&added(&a.path))),
+        ShelfSort::Modified => items.sort_by(|a, b| modified(&b.path).cmp(&modified(&a.path))),
+    }
+    items
 }
 
 /// A path as stored: absolute, so a later launch from another directory still finds it.
@@ -385,6 +709,17 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |done| done.as_millis() as i64)
+}
+
+/// A file's modification time in Unix milliseconds, if it can be told.
+fn mtime_ms(path: &Path) -> Option<i64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|done| done.as_millis() as i64)
 }
 
 fn file_stem(path: &Path) -> String {
@@ -479,6 +814,11 @@ fn to_json(db: &Db) -> Value {
                 "format": format_name(entry.format),
                 "progress": entry.progress,
                 "last": entry.last_opened_ms,
+                "added": entry.added_ms,
+                "modified": entry.modified_ms,
+                "favourite": entry.favourite,
+                "collections": entry.collections,
+                "finished": entry.finished,
                 "state": state,
             })
         })
@@ -511,15 +851,54 @@ fn to_json(db: &Db) -> Value {
         "documents": docs,
         "session": session,
         "bookmarks": bookmarks,
+        "collections": db.collections.iter().map(|collection| json!({
+            "id": collection.id, "name": collection.name,
+        })).collect::<Vec<_>>(),
+        "next_id": db.next_id,
     })
 }
 
 fn from_json(text: &str) -> Result<Db, String> {
     let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let mut db = Db {
-        next_id: 1,
+        next_id: value
+            .get("next_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1),
         ..Db::default()
     };
+    if let Some(collections) = value.get("collections").and_then(Value::as_array) {
+        for collection in collections {
+            let Some(id) = collection
+                .get("id")
+                .and_then(Value::as_i64)
+                .filter(|id| *id > 0 && *id < i64::MAX)
+            else {
+                continue;
+            };
+            let Some(name) = collection
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            if db
+                .collections
+                .iter()
+                .any(|collection| collection.id == id || collection.name == name)
+            {
+                continue;
+            }
+            db.next_id = db.next_id.max(id + 1);
+            db.collections.push(Collection {
+                id,
+                name: name.into(),
+            });
+        }
+    }
     if let Some(docs) = value.get("documents").and_then(Value::as_array) {
         for doc in docs {
             let Some(path) = doc.get("path").and_then(Value::as_str) else {
@@ -534,6 +913,7 @@ fn from_json(text: &str) -> Result<Db, String> {
                     rotation: state.get("rotation")?.as_u64()? as u16,
                 })
             });
+            let last_opened_ms = doc.get("last").and_then(Value::as_i64).unwrap_or(0);
             db.docs.push(Entry {
                 path: PathBuf::from(path),
                 title: doc
@@ -549,7 +929,32 @@ fn from_json(text: &str) -> Result<Db, String> {
                     doc.get("format").and_then(Value::as_str).unwrap_or("pdf"),
                 ),
                 progress: doc.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32,
-                last_opened_ms: doc.get("last").and_then(Value::as_i64).unwrap_or(0),
+                last_opened_ms,
+                // Older library.json files have no "added"/"modified": the last
+                // opened time is the best fallback for Added; Modified stays 0.
+                added_ms: doc
+                    .get("added")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(last_opened_ms),
+                modified_ms: doc.get("modified").and_then(Value::as_i64).unwrap_or(0),
+                favourite: doc
+                    .get("favourite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                finished: doc.get("finished").and_then(Value::as_bool),
+                collections: {
+                    let mut ids = doc
+                        .get("collections")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_i64)
+                        .filter(|id| db.collections.iter().any(|collection| collection.id == *id))
+                        .collect::<Vec<_>>();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    ids
+                },
                 state,
             });
         }
@@ -605,7 +1010,8 @@ mod tests {
     fn temp_library() -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("kitab-json-tests-{}-{id}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("kitab-json-tests-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("test directory");
         dir.join("library.json")
     }
@@ -631,7 +1037,10 @@ mod tests {
         assert_eq!(db.docs[0].last_opened_ms, 1234567);
         assert_eq!(db.docs[1].format, Format::Image);
         let state = db.docs[0].state.expect("saved state");
-        assert_eq!((state.page, state.x, state.y, state.rotation), (12, 0.25, 0.75, 90));
+        assert_eq!(
+            (state.page, state.x, state.y, state.rotation),
+            (12, 0.25, 0.75, 90)
+        );
         assert!(matches!(state.zoom, ZoomMode::Custom(factor) if factor == 1.5));
         assert_eq!(db.session.len(), 2);
         assert!(db.session[0].active);
@@ -639,7 +1048,10 @@ mod tests {
         assert!(db.session.iter().all(|tab| !tab.pinned));
         assert_eq!(db.next_id, 8);
         let marks = &db.bookmarks[Path::new("book.pdf")];
-        assert_eq!((marks[0].id, marks[0].page, marks[0].title.as_str()), (7, 12, "继续"));
+        assert_eq!(
+            (marks[0].id, marks[0].page, marks[0].title.as_str()),
+            (7, 12, "继续")
+        );
         let mut expected: Value = serde_json::from_str(old).unwrap();
         expected["session"][0]["pinned"] = json!(false);
         expected["session"][1]["active"] = json!(false);
@@ -648,6 +1060,21 @@ mod tests {
         expected["documents"][1]["author"] = Value::Null;
         expected["documents"][1]["progress"] = json!(0.0);
         expected["documents"][1]["state"] = Value::Null;
+        // Older files have no "added"/"modified": Added falls back to the last
+        // opened time and Modified to 0.
+        expected["documents"][0]["added"] = json!(1234567);
+        expected["documents"][0]["modified"] = json!(0);
+        expected["documents"][1]["added"] = json!(1234);
+        expected["documents"][1]["modified"] = json!(0);
+        // Organisation was added after this file was written: no favourites,
+        // collections or finished flags exist in it.
+        for document in expected["documents"].as_array_mut().unwrap() {
+            document["favourite"] = json!(false);
+            document["collections"] = json!([]);
+            document["finished"] = Value::Null;
+        }
+        expected["collections"] = json!([]);
+        expected["next_id"] = json!(8);
         assert_eq!(to_json(&db), expected);
         let roundtrip = from_json(&to_json(&db).to_string()).unwrap();
         assert_eq!(to_json(&roundtrip), to_json(&db));
@@ -658,24 +1085,41 @@ mod tests {
         let path = temp_library();
         let library = FileLibrary::open(path.clone());
         let doc = path.with_file_name("book.pdf");
-        library.save_state(&doc, ReadingState {
-            locator: kitab_core::Locator::Fixed { page: 4, x: 0.25, y: 0.75 },
-            zoom: ZoomMode::FitPage,
-            rotation: 180,
-            progress: 0.5,
-        });
+        library.save_state(
+            &doc,
+            ReadingState {
+                locator: kitab_core::Locator::Fixed {
+                    page: 4,
+                    x: 0.25,
+                    y: 0.75,
+                },
+                zoom: ZoomMode::FitPage,
+                rotation: 180,
+                progress: 0.5,
+            },
+        );
         assert_eq!(library.add_bookmark(&doc, 4, "Saved bookmark"), Some(1));
-        let before = serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let before =
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let tabs = vec![
-            SessionTab { path: doc, active: false, pinned: true },
-            SessionTab { path: path.with_file_name("other.epub"), active: true, pinned: false },
+            SessionTab {
+                path: doc,
+                active: false,
+                pinned: true,
+            },
+            SessionTab {
+                path: path.with_file_name("other.epub"),
+                active: true,
+                pinned: false,
+            },
         ];
         library.save_session(tabs.clone());
         drop(library);
         let reopened = FileLibrary::open(path.clone());
         assert!(reopened.problem().is_none());
         assert_eq!(reopened.last_session(), tabs);
-        let saved = serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let saved =
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["version"], 1);
         assert_eq!(saved["documents"], before["documents"]);
         assert_eq!(saved["bookmarks"], before["bookmarks"]);
@@ -689,33 +1133,55 @@ mod tests {
     #[test]
     fn every_format_roundtrips_through_library_json() {
         let formats = [
-            Format::Pdf, Format::Xps, Format::Epub, Format::Mobi, Format::Fb2,
-            Format::Cbz, Format::Cbr, Format::Cb7, Format::Djvu, Format::Image,
-            Format::Txt, Format::Markdown, Format::AsciiDoc, Format::Code,
+            Format::Pdf,
+            Format::Xps,
+            Format::Epub,
+            Format::Mobi,
+            Format::Fb2,
+            Format::Cbz,
+            Format::Cbr,
+            Format::Cb7,
+            Format::Djvu,
+            Format::Image,
+            Format::Txt,
+            Format::Markdown,
+            Format::AsciiDoc,
+            Format::Code,
         ];
         let db = Db {
-            docs: formats.iter().enumerate().map(|(index, &format)| Entry {
-                path: PathBuf::from(format!("document-{index}")),
-                format,
-                ..Entry::default()
-            }).collect(),
+            docs: formats
+                .iter()
+                .enumerate()
+                .map(|(index, &format)| Entry {
+                    path: PathBuf::from(format!("document-{index}")),
+                    format,
+                    ..Entry::default()
+                })
+                .collect(),
             ..Db::default()
         };
         let read = from_json(&to_json(&db).to_string()).unwrap();
-        for ((expected, entry), source) in formats.iter().zip(read.docs.iter()).zip(db.docs.iter()) {
+        for ((expected, entry), source) in formats.iter().zip(read.docs.iter()).zip(db.docs.iter())
+        {
             assert_eq!(entry.format, *expected, "{}", format_name(source.format));
             assert_eq!(entry.path, source.path);
-            assert_eq!(format_from_name(&format_name(*expected).to_ascii_uppercase()), *expected);
+            assert_eq!(
+                format_from_name(&format_name(*expected).to_ascii_uppercase()),
+                *expected
+            );
         }
     }
 
     #[test]
     fn legacy_settings_keep_contrast_and_reading_preferences() {
-        let settings = Settings::from_json(r#"{
+        let settings = Settings::from_json(
+            r#"{
             "version":1,"theme":"nord","density":"standard","ui_scale":125,
             "text_gamma":0.8,"text_gain":1.4,"open_zoom":"actual-size",
             "startup":"last-file","page_colour":"dark"
-        }"#).expect("old settings JSON");
+        }"#,
+        )
+        .expect("old settings JSON");
         assert_eq!(settings.theme, "nord");
         assert_eq!(settings.ui_scale, 125);
         assert_eq!(settings.text_gamma, 0.8);
@@ -731,15 +1197,309 @@ mod tests {
     #[test]
     fn legacy_extension_aliases_remain_readable() {
         for (name, format) in [
-            ("oxps", Format::Xps), ("azw3", Format::Mobi), ("djv", Format::Djvu),
-            ("png", Format::Image), ("jpeg", Format::Image), ("md", Format::Markdown),
-            ("mdown", Format::Markdown), ("adoc", Format::AsciiDoc), ("json", Format::Code),
+            ("oxps", Format::Xps),
+            ("azw3", Format::Mobi),
+            ("djv", Format::Djvu),
+            ("png", Format::Image),
+            ("jpeg", Format::Image),
+            ("md", Format::Markdown),
+            ("mdown", Format::Markdown),
+            ("adoc", Format::AsciiDoc),
+            ("json", Format::Code),
         ] {
             assert_eq!(format_from_name(name), format, "{name}");
         }
         assert_eq!(format_from_name("unknown-future-format"), Format::Pdf);
         let db = from_json(r#"{"documents":[{"path":"legacy.pdf"}]}"#).unwrap();
         assert_eq!(db.docs[0].format, Format::Pdf);
+    }
+
+    #[test]
+    fn shelf_orders_and_filters_follow_the_ui() {
+        use kitab_ui::{ShelfKind, ShelfSort};
+        let mut db = Db::default();
+        db.docs = vec![
+            Entry {
+                path: PathBuf::from("zebra.pdf"),
+                title: "Zebra".into(),
+                progress: 0.0,
+                last_opened_ms: 300,
+                added_ms: 100,
+                modified_ms: 50,
+                ..Entry::default()
+            },
+            Entry {
+                path: PathBuf::from("alpha.pdf"),
+                title: "Alpha".into(),
+                progress: 0.5,
+                last_opened_ms: 100,
+                added_ms: 300,
+                modified_ms: 30,
+                ..Entry::default()
+            },
+            Entry {
+                path: PathBuf::from("beta.pdf"),
+                title: "beta".into(),
+                progress: 1.0,
+                last_opened_ms: 200,
+                added_ms: 200,
+                modified_ms: 10,
+                ..Entry::default()
+            },
+        ];
+        let names = |items: &[RecentItem]| -> Vec<String> {
+            items
+                .iter()
+                .map(|item| {
+                    item.path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        };
+        let all = ShelfKind::All;
+        assert_eq!(
+            names(&shelf_items(&db, all, ShelfSort::Opened)),
+            ["zebra.pdf", "beta.pdf", "alpha.pdf"]
+        );
+        assert_eq!(
+            names(&shelf_items(&db, all, ShelfSort::Title)),
+            ["alpha.pdf", "beta.pdf", "zebra.pdf"]
+        );
+        assert_eq!(
+            names(&shelf_items(&db, all, ShelfSort::FileName)),
+            ["alpha.pdf", "beta.pdf", "zebra.pdf"]
+        );
+        assert_eq!(
+            names(&shelf_items(&db, all, ShelfSort::Added)),
+            ["alpha.pdf", "beta.pdf", "zebra.pdf"]
+        );
+        assert_eq!(
+            names(&shelf_items(&db, all, ShelfSort::Modified)),
+            ["zebra.pdf", "alpha.pdf", "beta.pdf"]
+        );
+        assert_eq!(
+            names(&shelf_items(&db, ShelfKind::InProgress, ShelfSort::Opened)),
+            ["alpha.pdf"]
+        );
+        assert_eq!(
+            names(&shelf_items(&db, ShelfKind::Finished, ShelfSort::Opened)),
+            ["beta.pdf"]
+        );
+        assert!(shelf_items(&db, ShelfKind::Favourites, ShelfSort::Opened).is_empty());
+        assert!(shelf_items(&db, ShelfKind::Collection(1), ShelfSort::Opened).is_empty());
+    }
+
+    #[test]
+    fn favourites_and_collection_members_survive_restart_and_deletion() {
+        use kitab_ui::{ShelfKind, ShelfSort};
+        let path = temp_library();
+        let library = FileLibrary::open(path.clone());
+        let book = PathBuf::from("collection-book.pdf");
+        library.with_db(|db| {
+            db.docs.push(Entry {
+                path: book.clone(),
+                last_opened_ms: 10,
+                progress: 0.5,
+                ..Entry::default()
+            })
+        });
+        assert!(library.create_collection("  ").is_none());
+        let id = library.create_collection("  研究书架  ").unwrap();
+        assert_eq!(library.create_collection("研究书架"), Some(id));
+        let other = library.create_collection("Other").unwrap();
+        library.rename_collection(other, "研究书架");
+        assert!(
+            library
+                .collections()
+                .iter()
+                .any(|collection| collection.name == "Other")
+        );
+        library.set_favourite(&book, true);
+        library.set_in_collection(id, &book, true);
+        library.set_in_collection(id, &book, true);
+        library.set_in_collection(999, &book, true);
+        assert_eq!(library.doc_flags(&book), Some((true, vec![id])));
+        library.rename_collection(id, "书籍");
+        library.set_finished(&book, true);
+        let reopened = FileLibrary::open(path.clone());
+        assert_eq!(reopened.doc_flags(&book), Some((true, vec![id])));
+        assert_eq!(
+            reopened
+                .shelf(ShelfKind::Favourites, ShelfSort::Opened)
+                .len(),
+            1
+        );
+        assert!(reopened.recent(1)[0].favourite);
+        assert_eq!(
+            reopened
+                .shelf(ShelfKind::Collection(id), ShelfSort::Title)
+                .len(),
+            1
+        );
+        assert_eq!(
+            reopened.shelf(ShelfKind::Finished, ShelfSort::Opened).len(),
+            1
+        );
+        assert!(
+            reopened
+                .shelf(ShelfKind::InProgress, ShelfSort::Opened)
+                .is_empty()
+        );
+        reopened.set_finished(&book, false);
+        assert_eq!(
+            reopened
+                .shelf(ShelfKind::InProgress, ShelfSort::Opened)
+                .len(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .collections()
+                .iter()
+                .find(|collection| collection.id == id)
+                .unwrap()
+                .name,
+            "书籍"
+        );
+        assert_eq!(
+            reopened
+                .collections()
+                .iter()
+                .find(|collection| collection.id == id)
+                .unwrap()
+                .count,
+            1
+        );
+        reopened.delete_collection(id);
+        let reopened = FileLibrary::open(path.clone());
+        assert_eq!(reopened.doc_flags(&book), Some((true, vec![])));
+        assert!(reopened.create_collection("New").unwrap() > other);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn clearing_history_keeps_organised_books_bookmarks_and_session() {
+        let path = temp_library();
+        let library = FileLibrary::open(path.clone());
+        let book = PathBuf::from("history-book.pdf");
+        library.with_db(|db| {
+            db.docs.push(Entry {
+                path: book.clone(),
+                last_opened_ms: 10,
+                progress: 0.5,
+                state: Some(State {
+                    page: 4,
+                    x: 0.0,
+                    y: 0.5,
+                    zoom: ZoomMode::FitWidth,
+                    rotation: 0,
+                }),
+                ..Entry::default()
+            })
+        });
+        let collection = library.create_collection("Keep").unwrap();
+        library.set_favourite(&book, true);
+        library.set_in_collection(collection, &book, true);
+        library.add_bookmark(&book, 4, "Keep bookmark").unwrap();
+        library.save_session(vec![SessionTab {
+            path: book.clone(),
+            active: true,
+            pinned: true,
+        }]);
+        assert!(library.clear_history());
+        let reopened = FileLibrary::open(path.clone());
+        assert!(reopened.recent(10).is_empty());
+        assert_eq!(reopened.library_size(), 1);
+        assert_eq!(reopened.doc_flags(&book), Some((true, vec![collection])));
+        assert_eq!(reopened.bookmarks(&book).len(), 1);
+        assert_eq!(reopened.last_session().len(), 1);
+        assert!(reopened.db.lock().unwrap().docs[0].state.is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn relocating_and_forgetting_books_preserve_links_without_touching_files() {
+        let path = temp_library();
+        let library = FileLibrary::open(path.clone());
+        let old = PathBuf::from("old-book.pdf");
+        let new = PathBuf::from("new-book.pdf");
+        let taken = PathBuf::from("taken-book.pdf");
+        library.with_db(|db| {
+            for book in [&old, &taken] {
+                db.docs.push(Entry {
+                    path: book.clone(),
+                    ..Entry::default()
+                });
+            }
+        });
+        let collection = library.create_collection("Moving").unwrap();
+        library.set_in_collection(collection, &old, true);
+        library.set_favourite(&old, true);
+        library.add_bookmark(&old, 2, "Page 3").unwrap();
+        library.save_session(vec![SessionTab {
+            path: old.clone(),
+            active: true,
+            pinned: true,
+        }]);
+        assert!(
+            !library.relocate(&old, &taken),
+            "do not merge unrelated documents"
+        );
+        assert!(library.relocate(&old, &new));
+        assert_eq!(library.doc_flags(&old), None);
+        assert_eq!(library.doc_flags(&new), Some((true, vec![collection])));
+        assert_eq!(library.bookmarks(&new).len(), 1);
+        assert_eq!(library.last_session()[0].path, new);
+        assert!(library.forget(&new));
+        let reopened = FileLibrary::open(path.clone());
+        assert_eq!(reopened.doc_flags(&new), None);
+        assert!(reopened.bookmarks(&new).is_empty());
+        assert!(reopened.last_session().is_empty());
+        assert_eq!(reopened.collections()[0].count, 0);
+        assert_eq!(reopened.library_size(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn malformed_collection_members_are_filtered_and_legacy_flags_default() {
+        let db = from_json(
+            r#"{"collections":[{"id":2,"name":"A"},{"id":2,"name":"duplicate"},{"id":3,"name":"A"}],
+            "documents":[{"path":"book.pdf","collections":[2,2,99,-1]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(db.collections.len(), 1);
+        assert_eq!(db.docs[0].collections, [2]);
+        assert!(!db.docs[0].favourite);
+        assert_eq!(db.docs[0].finished, None);
+        assert_eq!(db.next_id, 3);
+    }
+
+    #[test]
+    fn covers_render_the_first_page_as_png() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../spike/kitab/tests/fixtures/pdf/01-text-outline.pdf");
+        if !fixture.is_file() {
+            return;
+        }
+        let library = FileLibrary {
+            path: temp_library(),
+            db: Mutex::new(Db::default()),
+            problem: None,
+            cover_engine: OnceLock::new(),
+        };
+        library.set_cover_engine(MupdfEngine::new(1));
+        let png = library.cover(&fixture, 128).expect("a cover");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG signature");
+        assert!(
+            png.len() > 500,
+            "a real first page, not a stub: {} bytes",
+            png.len()
+        );
+        // The cache under data_dir/covers returns the same bytes.
+        assert_eq!(library.cover(&fixture, 128).expect("cached cover"), png);
     }
 }
 
@@ -791,7 +1551,10 @@ fn main() {
         .and_then(|path| std::fs::read_to_string(path).ok())
     {
         Some(text) => Settings::from_json(&text).unwrap_or_else(|error| {
-            write_log(&log_path, &format!("settings.json is not valid ({error}), using defaults"));
+            write_log(
+                &log_path,
+                &format!("settings.json is not valid ({error}), using defaults"),
+            );
             Settings::default()
         }),
         None => Settings::default(),
@@ -818,6 +1581,8 @@ fn main() {
         // (decisions D20). Start it now, on its own thread, so the first document
         // opened after the shell appears is drawn by the GPU from its first page.
         routing.warm_gpu();
+        // Home's covers are the documents' first pages, drawn by MuPDF (D35).
+        library.set_cover_engine(MupdfEngine::new(2));
         let engine: Arc<dyn DocEngine> = Arc::new(routing);
         let library: Arc<dyn Library> = Arc::new(library);
         let theme = kitab_theme::builtin(&settings.theme)

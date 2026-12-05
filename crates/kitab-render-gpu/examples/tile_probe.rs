@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 
-use kitab_pdf_scene::{device::compile_page, hayro_syntax::Pdf};
+use kitab_pdf_scene::{device::compile_page_at, hayro_syntax::Pdf};
 use kitab_render_cpu::native::{SceneOptions, render_scene_region};
 use kitab_render_gpu::{GpuRenderer, scene};
 use vello::kurbo::Rect;
@@ -27,11 +27,11 @@ fn compare(gpu: &[u8], cpu: &[u8]) -> (f64, f64, u8) {
         if b + 2 >= cpu.len() {
             break;
         }
-        // The GPU texture is RGBA, the CPU pixmap is BGRA.
-        let diff = (i32::from(gpu[r]) - i32::from(cpu[b]))
+        // Both the GPU readback and native CPU Pixmap contain RGBA rows.
+        let diff = (i32::from(gpu[r]) - i32::from(cpu[r]))
             .abs()
             .max((i32::from(gpu[g]) - i32::from(cpu[g])).abs())
-            .max((i32::from(gpu[b]) - i32::from(cpu[r])).abs());
+            .max((i32::from(gpu[b]) - i32::from(cpu[b])).abs());
         sum += f64::from(diff);
         if diff > 2 {
             over2 += 1;
@@ -74,8 +74,8 @@ fn main() -> anyhow::Result<()> {
 
     let bytes = std::fs::read(&path)?;
     let pdf = Pdf::new(bytes).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let (scene, skipped) =
-        compile_page(&pdf, page_index).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let (scene, skipped, _info) = compile_page_at(&pdf, page_index, scale as f32)
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     println!(
         "{} page {page_index}: {} items, {skipped} skipped, scale {scale}",
         path.display(),

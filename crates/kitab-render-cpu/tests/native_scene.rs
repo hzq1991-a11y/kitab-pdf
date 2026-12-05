@@ -61,15 +61,18 @@ fn draws_a_checkerboard_image() {
     // Clip to the page so nothing spills.
     quad_items.insert(
         0,
-        Item::PushClip({
-            let mut clip = BezPath::new();
-            clip.move_to((0.0, 0.0));
-            clip.line_to((100.0, 0.0));
-            clip.line_to((100.0, 100.0));
-            clip.line_to((0.0, 100.0));
-            clip.close_path();
-            clip
-        }),
+        Item::PushClip {
+            path: {
+                let mut clip = BezPath::new();
+                clip.move_to((0.0, 0.0));
+                clip.line_to((100.0, 0.0));
+                clip.line_to((100.0, 100.0));
+                clip.line_to((0.0, 100.0));
+                clip.close_path();
+                clip
+            },
+            rule: FillRule::NonZero,
+        },
     );
     let scene = PageScene {
         width: 100.0,
@@ -181,6 +184,8 @@ fn a_soft_mask_modulates_what_follows() {
     });
     // Luminosity mask: black on the left half, white on the right half.
     let mask = MaskScene {
+        background: None,
+        transfer: None,
         kind: MaskKind::Luminosity,
         items: vec![
             Item::Fill {

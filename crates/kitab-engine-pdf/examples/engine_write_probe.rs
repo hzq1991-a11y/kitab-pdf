@@ -23,19 +23,34 @@ fn main() {
 
     let engine = RoutingEngine::new(PdfSceneEngine::new(), MupdfEngine::default_threads());
     let (doc, info) = engine.open(&pdf, None).expect("open the PDF");
-    println!("open: {}x{}, {} pages", info.page_sizes[0].w, info.page_sizes[0].h, info.page_count);
+    println!(
+        "open: {}x{}, {} pages",
+        info.page_sizes[0].w, info.page_sizes[0].h, info.page_count
+    );
 
     let mark = Mark {
         page: 0,
         shape: MarkShape::Highlight {
-            rects: vec![RectPt { x: 72.0, y: 72.0, w: 120.0, h: 18.0 }],
+            rects: vec![RectPt {
+                x: 72.0,
+                y: 72.0,
+                w: 120.0,
+                h: 18.0,
+            }],
         },
-        color: Rgb8 { r: 255, g: 220, b: 0 },
+        color: Rgb8 {
+            r: 255,
+            g: 220,
+            b: 0,
+        },
         width: 1.0,
         opacity: 0.4,
     };
     let before = engine.annotations(doc).len();
-    println!("write_marks: {:?}", engine.write_marks(&pdf, None, &[mark], &[], &pdf));
+    println!(
+        "write_marks: {:?}",
+        engine.write_marks(&pdf, None, &[mark], &[], &pdf)
+    );
     // The saved annotations are read back through a fresh handle, which is what a reopened
     // tab does.
     let (reopened, _) = engine.open(&pdf, None).expect("reopen the saved PDF");
@@ -65,5 +80,8 @@ fn main() {
         "export_document: {:?}",
         engine.export_document(&pdf, None, ExportKind::Markdown, &exported)
     );
-    println!("files: {:?}", std::fs::read_dir(&dir).map(|dir| dir.count()));
+    println!(
+        "files: {:?}",
+        std::fs::read_dir(&dir).map(|dir| dir.count())
+    );
 }

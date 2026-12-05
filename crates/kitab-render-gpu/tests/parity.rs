@@ -196,9 +196,13 @@ fn synthetic_page() -> PageScene {
             Item::Stroke {
                 path: star,
                 paint: Paint::Solid(Color::from_rgba8(0, 0, 0, 255)),
-                width: 3.5,
+                stroke: vello::kurbo::Stroke::new(3.5),
+                transform: vello::kurbo::Affine::IDENTITY,
             },
-            Item::PushClip(clip),
+            Item::PushClip {
+                path: clip,
+                rule: FillRule::NonZero,
+            },
             Item::Fill {
                 path: {
                     let mut band = BezPath::new();
@@ -209,7 +213,10 @@ fn synthetic_page() -> PageScene {
                 rule: FillRule::NonZero,
             },
             Item::PopClip,
-            Item::PushGroup { alpha: 0.5 },
+            Item::PushGroup {
+                alpha: 0.5,
+                blend_mode: kitab_pdf_scene::BlendMode::Normal,
+            },
             Item::Fill {
                 path: {
                     let mut first = BezPath::new();

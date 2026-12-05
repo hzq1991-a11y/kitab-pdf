@@ -277,7 +277,10 @@ fn run_page(
 
     let image = Arc::new(gpui::RenderImage::kitab_from_shared_texture(
         page.handle,
-        size(DevicePixels(page.width as i32), DevicePixels(page.height as i32)),
+        size(
+            DevicePixels(page.width as i32),
+            DevicePixels(page.height as i32),
+        ),
     ));
     let (width, height) = (page.width, page.height);
 
@@ -314,7 +317,12 @@ fn run_page(
             let resized = if (shot.width, shot.height) == (width, height) {
                 shot_image
             } else {
-                image::imageops::resize(&shot_image, width, height, image::imageops::FilterType::Triangle)
+                image::imageops::resize(
+                    &shot_image,
+                    width,
+                    height,
+                    image::imageops::FilterType::Triangle,
+                )
             };
 
             let mut sum = 0u64;
@@ -358,8 +366,9 @@ fn run_page(
                             let window_pixel = resized.get_pixel(sx, sy).0;
                             let texture_pixel = &expected[((y * width + x) * 4) as usize..][..4];
                             for channel in 0..3 {
-                                shifted_sum +=
-                                    u64::from(window_pixel[channel].abs_diff(texture_pixel[channel]));
+                                shifted_sum += u64::from(
+                                    window_pixel[channel].abs_diff(texture_pixel[channel]),
+                                );
                                 shifted_count += 1;
                             }
                         }

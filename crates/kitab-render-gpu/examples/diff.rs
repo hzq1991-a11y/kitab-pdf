@@ -108,7 +108,7 @@ fn main() -> anyhow::Result<()> {
         let mut text = String::new();
         for item in scene.items.iter().take(pattern) {
             text.push(match item {
-                kitab_pdf_scene::Item::PushClip(_) => 'P',
+                kitab_pdf_scene::Item::PushClip { .. } => 'P',
                 kitab_pdf_scene::Item::PopClip => 'O',
                 kitab_pdf_scene::Item::Fill { .. } => 'F',
                 kitab_pdf_scene::Item::Stroke { .. } => 'S',
@@ -131,11 +131,12 @@ fn main() -> anyhow::Result<()> {
         let mut distinct = std::collections::HashSet::new();
         for item in &scene.items {
             match item {
-                kitab_pdf_scene::Item::PushClip(path) => {
+                kitab_pdf_scene::Item::PushClip { path, rule } => {
                     depth += 1;
                     pushes += 1;
                     max_depth = max_depth.max(depth);
-                    let mut hash = 1469598103934665603u64;
+                    let mut hash = 1469598103934665603u64
+                        ^ u64::from(*rule == kitab_pdf_scene::FillRule::EvenOdd);
                     let mut mix = |value: f64, hash: &mut u64| {
                         *hash ^= value.to_bits();
                         *hash = hash.wrapping_mul(1099511628211);
@@ -181,7 +182,7 @@ fn main() -> anyhow::Result<()> {
         let mut cut = 0usize;
         for (index, item) in scene.items.iter().enumerate() {
             match item {
-                kitab_pdf_scene::Item::PushClip(_) => depth += 1,
+                kitab_pdf_scene::Item::PushClip { .. } => depth += 1,
                 kitab_pdf_scene::Item::PopClip => depth -= 1,
                 _ => {}
             }
@@ -200,7 +201,7 @@ fn main() -> anyhow::Result<()> {
         scene.items.retain(|item| {
             !matches!(
                 item,
-                kitab_pdf_scene::Item::PushClip(_) | kitab_pdf_scene::Item::PopClip
+                kitab_pdf_scene::Item::PushClip { .. } | kitab_pdf_scene::Item::PopClip
             )
         });
         println!("clips dropped: {} items left", scene.items.len());
@@ -214,7 +215,9 @@ fn main() -> anyhow::Result<()> {
                 kitab_pdf_scene::Item::Stroke { .. } => strokes += 1,
                 kitab_pdf_scene::Item::Glyph { .. } => glyphs += 1,
                 kitab_pdf_scene::Item::Image { .. } => images += 1,
-                kitab_pdf_scene::Item::PushClip(_) | kitab_pdf_scene::Item::PopClip => clips += 1,
+                kitab_pdf_scene::Item::PushClip { .. } | kitab_pdf_scene::Item::PopClip => {
+                    clips += 1
+                }
                 kitab_pdf_scene::Item::PushGroup { .. } | kitab_pdf_scene::Item::PopGroup => {
                     groups += 1
                 }

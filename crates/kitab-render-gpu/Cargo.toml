@@ -11,10 +11,14 @@ publish = false
 kitab-pdf-scene = { workspace = true }
 # Only for `MaskTint`/`SharedPage`: the types the engine hands to the window.
 kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
-# vello re-exports the wgpu it was built against, so there is exactly one wgpu.
-vello = "0.12.0"
+# The app shares D3D12 textures with GPUI; new() always requests DX12.
+# Avoid linking wgpu's unused Vulkan/GLES/Metal/WebGPU default backends.
+# vello re-exports this same wgpu version; enabling DX12 adds no second runtime.
+vello = { version = "0.12.0", default-features = false, features = ["wgpu"] }
+wgpu = { version = "30.0.0", default-features = false, features = ["std", "wgsl", "dx12"] }
 pollster = "0.4"
 anyhow = "1"
+rayon = "1"
 
 [dev-dependencies]
 kitab-render-cpu = { workspace = true }

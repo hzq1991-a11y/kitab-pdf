@@ -59,8 +59,14 @@ fn cpu_and_shared_requests_count_lock_waits_and_finish_independently() {
         let shared = shared.join();
         (both_queued, one_remaining, cpu, shared)
     });
-    assert!(both_queued, "CPU and shared requests should both be in flight");
-    assert!(one_remaining, "finishing one request must not hide the other");
+    assert!(
+        both_queued,
+        "CPU and shared requests should both be in flight"
+    );
+    assert!(
+        one_remaining,
+        "finishing one request must not hide the other"
+    );
     assert!(cpu.unwrap().unwrap().is_some());
     assert!(matches!(shared.unwrap().unwrap(), Some(Rendered::Bytes(_))));
     assert!(!engine.rendering());
@@ -77,7 +83,11 @@ fn stale_failed_and_closed_requests_do_not_leave_rendering_busy() {
     assert!(!engine.rendering());
     assert!(engine.render_shared(doc, request()).unwrap().is_none());
     assert!(!engine.rendering());
-    let invalid_page = RenderRequest { page: u32::MAX, generation: 1, ..request() };
+    let invalid_page = RenderRequest {
+        page: u32::MAX,
+        generation: 1,
+        ..request()
+    };
     assert!(engine.render(doc, invalid_page).is_err());
     assert!(!engine.rendering());
     assert!(engine.render_shared(doc, invalid_page).is_err());

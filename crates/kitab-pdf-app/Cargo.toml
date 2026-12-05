@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 gpui.workspace = true
+# Home's covers: MuPDF pages become PNGs for the card cache.
+image.workspace = true
 kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
 kitab-theme = { path = "../../../spike/kitab/crates/kitab-theme" }
 kitab-ui = { path = "../../../spike/kitab/crates/kitab-ui" }
@@ -16,6 +18,10 @@ kitab-engine-mupdf.workspace = true
 # `data_dir()`: settings.json and library.json live where kitab keeps its data.
 kitab-os = { path = "../../../spike/kitab/crates/kitab-os" }
 serde_json.workspace = true
+
+[build-dependencies]
+# Reuse Kitab's Windows application and document icon resources.
+embed-resource = "3.0.12"
 
 [target.'cfg(windows)'.dependencies]
 # `SetProcessDpiAwarenessContext` before the first window: gpui's Windows

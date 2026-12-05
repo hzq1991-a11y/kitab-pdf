@@ -8,8 +8,11 @@ license.workspace = true
 
 [dependencies]
 kitab-hep.workspace = true
-kitab-render-cpu.workspace = true
+kitab-render-cpu = { workspace = true, features = ["hep"] }
 kitab-pdf-scene.workspace = true
 gpui.workspace = true
 image.workspace = true
 vello_cpu.workspace = true
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+gpui = { workspace = true, features = ["wayland", "x11"] }

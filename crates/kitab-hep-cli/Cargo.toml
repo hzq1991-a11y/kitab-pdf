@@ -11,7 +11,7 @@ name = "hep"
 path = "src/main.rs"
 
 [dependencies]
-kitab-render-cpu.workspace = true
+kitab-render-cpu = { workspace = true, features = ["hep"] }
 kitab-pdf-scene.workspace = true
 kitab-hep.workspace = true
 hayro.workspace = true

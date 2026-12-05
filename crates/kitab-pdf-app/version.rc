@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Kitab PDF's version information. build.rs defines the version from Cargo.
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION KITAB_PDF_V1,KITAB_PDF_V2,KITAB_PDF_V3,0
+PRODUCTVERSION KITAB_PDF_V1,KITAB_PDF_V2,KITAB_PDF_V3,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Kitab PDF"
+            VALUE "FileVersion", KITAB_PDF_VERSION
+            VALUE "InternalName", "kitab-pdf-app"
+            VALUE "OriginalFilename", "kitab-pdf-app.exe"
+            VALUE "ProductName", "Kitab PDF"
+            VALUE "ProductVersion", KITAB_PDF_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

@@ -33,14 +33,16 @@ fn main() {
 #[cfg(windows)]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
 
     const BUDGET_BYTES: u64 = 1_048_576;
     const TEXTURE_BYTES: u64 = 512 * 512 * 4;
 
-    println!("atlas budget probe: starting (three 512x512 textures, external budget must be 1 MiB)");
+    println!(
+        "atlas budget probe: starting (three 512x512 textures, external budget must be 1 MiB)"
+    );
     // PrintWindow can block in the native API; a separate watchdog bounds the
     // entire probe even if the capture thread cannot make progress.
     std::thread::spawn(|| {
@@ -101,7 +103,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     if !phase_one && green == [true, true, true] {
                         if external_count < 3 || external_bytes < TEXTURE_BYTES * 3 {
-                            eprintln!("FAIL phase 0: {last}; all visible textures must remain pinned");
+                            eprintln!(
+                                "FAIL phase 0: {last}; all visible textures must remain pinned"
+                            );
                             std::process::exit(1);
                         }
                         println!("phase 0 PASS: {last}");

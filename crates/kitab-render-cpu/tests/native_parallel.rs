@@ -18,8 +18,14 @@ fn page(width: f32, height: f32) -> PageScene {
         width,
         height,
         items: vec![
-            Item::PushClip(Rect::new(3.25, 2.5, 600.0, 700.0).to_path(0.1)),
-            Item::PushGroup { alpha: 0.63 },
+            Item::PushClip {
+                path: Rect::new(3.25, 2.5, 600.0, 700.0).to_path(0.1),
+                rule: FillRule::NonZero,
+            },
+            Item::PushGroup {
+                alpha: 0.63,
+                blend_mode: kitab_pdf_scene::BlendMode::Normal,
+            },
             rect(0.75, 0.5, 300.0, 600.0, Color::from_rgba8(180, 30, 70, 187)),
             rect(
                 50.25,
@@ -39,6 +45,8 @@ fn page(width: f32, height: f32) -> PageScene {
             Item::PopGroup,
             Item::PopClip,
             Item::PushMask(Box::new(MaskScene {
+                background: None,
+                transfer: None,
                 kind: MaskKind::Luminosity,
                 items: vec![rect(
                     0.25,

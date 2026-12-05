@@ -24,7 +24,10 @@ pub mod scene;
 
 pub use chunk::ChunkRenderStats;
 
+use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // NT handles can be reused after a texture is released, even by a new renderer.
@@ -39,6 +42,55 @@ use vello::wgpu;
 
 pub use kitab_core::MaskTint;
 pub use scene::Unsupported;
+
+/// A fast, nonblocking check of whether this render is still useful.
+/// It can run on a scene worker while the caller owns the GPU renderer lock.
+/// Implementations must not re-enter the engine or acquire its locks.
+pub type RenderCheck<'a> = dyn Fn() -> bool + Sync + 'a;
+
+/// The view moved on. This is separate from an unsupported page or GPU failure:
+/// callers must discard it instead of attempting a CPU fallback.
+#[derive(Debug)]
+pub struct RenderCancelled;
+
+impl std::fmt::Display for RenderCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("render request is no longer wanted")
+    }
+}
+
+impl std::error::Error for RenderCancelled {}
+
+fn check_current(check: &RenderCheck<'_>) -> Result<()> {
+    if check() {
+        Ok(())
+    } else {
+        Err(RenderCancelled.into())
+    }
+}
+
+/// A single pool for CPU preparation across renderers, never for GPU submission.
+/// Configuration is read once; use a new process when comparing thread counts.
+fn vector_pool() -> Option<&'static ThreadPool> {
+    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        let workers = std::env::var("KITAB_PDF_VECTOR_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(1, available.min(24));
+        if workers == 1 {
+            return None;
+        }
+        ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|index| format!("kitab-pdf-vector-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
 
 /// A rendered page, alive for as long as its [`GpuRenderer`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,6 +184,14 @@ pub fn text_contrast_gain() -> f32 {
         .unwrap_or_else(|| kitab_core::text_contrast::text_contrast().1)
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderStage {
+    ChunkSubmitted,
+    PageComplete,
+    MaskComplete,
+}
+
 /// Owns the Direct3D 12 device vello draws on and every page texture it handed out.
 ///
 /// Field order is drop order: everything created *from* the device is declared
@@ -163,6 +223,8 @@ pub struct GpuRenderer {
     /// Per-request counters: scratch allocations must scale with unique chunk
     /// sizes rather than the number of chunks. Scratch itself is page-local.
     last_chunk_stats: ChunkRenderStats,
+    #[cfg(test)]
+    checkpoint: Option<Box<dyn Fn(RenderStage) + Send + Sync>>,
     renderer: vello::Renderer,
     info: wgpu::AdapterInfo,
     queue: wgpu::Queue,
@@ -191,50 +253,39 @@ fn build_chunk(
     scene::to_vello_tile_culled(page, root, chunk_area(scale, (x, y, w, h)), bounds)
 }
 
-/// Build every rectangle in `rects`, spreading the work over the machine's
-/// threads. Results come back in the same order as `rects`.
+/// Build independent rectangles on a reusable pool. Indexed collection preserves
+/// the rectangle/result pairing, including TooComplex results used by the BFS.
 fn build_chunks(
     page: &PageScene,
     scale: f64,
     rects: &[(u32, u32, u32, u32)],
     bounds: &[Option<Rect>],
     stats: &mut ChunkRenderStats,
-) -> Vec<Result<vello::Scene, Unsupported>> {
+    check: &RenderCheck<'_>,
+) -> Result<Vec<Result<vello::Scene, Unsupported>>> {
+    check_current(check)?;
     if rects.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let started = std::time::Instant::now();
-    let threads = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .min(rects.len());
-    let slice = rects.len().div_ceil(threads);
-    let mut results: Vec<(usize, Result<vello::Scene, Unsupported>)> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = rects
-                .chunks(slice)
-                .enumerate()
-                .map(|(chunk, tasks)| {
-                    let base = chunk * slice;
-                    scope.spawn(move || {
-                        tasks
-                            .iter()
-                            .enumerate()
-                            .map(|(index, &rect)| {
-                                (base + index, build_chunk(page, scale, rect, bounds))
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|handle| handle.join().expect("a chunk builder panicked"))
-                .collect()
-        });
-    results.sort_by_key(|(index, _)| *index);
+    let build = |&rect| -> Result<_> {
+        check_current(check)?;
+        let scene = build_chunk(page, scale, rect, bounds);
+        check_current(check)?;
+        Ok(scene)
+    };
+    // Pixel count is a poor proxy for vector preparation: every rectangle scans
+    // the source items, even when it covers an almost empty part of the page.
+    let pool = (rects.len() > 1 && rects.len().saturating_mul(page.items.len()) >= 100_000)
+        .then(vector_pool)
+        .flatten();
+    let results: Vec<_> = match pool {
+        Some(pool) => pool.install(|| rects.par_iter().with_max_len(1).map(build).collect()),
+        None => rects.iter().map(build).collect(),
+    };
     stats.scene_us += started.elapsed().as_micros() as u64;
-    results.into_iter().map(|(_, result)| result).collect()
+    check_current(check)?;
+    results.into_iter().collect()
 }
 
 impl Drop for GpuRenderer {
@@ -323,6 +374,8 @@ impl GpuRenderer {
             mask: None,
             mask_scratch: None,
             last_chunk_stats: ChunkRenderStats::default(),
+            #[cfg(test)]
+            checkpoint: None,
             renderer,
             info,
             queue,
@@ -364,15 +417,35 @@ impl GpuRenderer {
         scale: f64,
         bounds: Option<&[Option<Rect>]>,
     ) -> Result<PageImage> {
+        self.render_page_with_check(page, scale, bounds, &|| true)
+    }
+
+    /// Render while the request remains current. The callback can run on a
+    /// preparation worker and must only read nonblocking request state.
+    pub fn render_page_with_check(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        bounds: Option<&[Option<Rect>]>,
+        check: &RenderCheck<'_>,
+    ) -> Result<PageImage> {
+        check_current(check)?;
         self.last_chunk_stats = ChunkRenderStats::default();
         let width = ((f64::from(page.width) * scale).round().max(1.0)) as u32;
         let height = ((f64::from(page.height) * scale).round().max(1.0)) as u32;
-        match scene::to_vello_with(page, Affine::scale(scale)) {
-            Err(Unsupported::TooComplex) if bounds.is_some() => {
-                self.render_page_chunked(page, scale, width, height, bounds.expect("checked"))
-            }
+        let prepared = scene::to_vello_with(page, Affine::scale(scale));
+        check_current(check)?;
+        match prepared {
+            Err(Unsupported::TooComplex) if bounds.is_some() => self.render_page_chunked(
+                page,
+                scale,
+                width,
+                height,
+                bounds.expect("checked"),
+                check,
+            ),
             Err(error) => Err(error.into()),
-            Ok(vello_scene) => self.render_scene_into(&vello_scene, width, height),
+            Ok(vello_scene) => self.render_scene_into_checked(&vello_scene, width, height, check),
         }
     }
 
@@ -386,36 +459,50 @@ impl GpuRenderer {
         width: u32,
         height: u32,
         bounds: &[Option<Rect>],
+        check: &RenderCheck<'_>,
     ) -> Result<PageImage> {
+        check_current(check)?;
         let target = interop::create_shared_texture(&self.device, width, height)?;
         let mut scratch = chunk::ChunkTextures::default();
         let mut batch: Vec<ChunkBatchItem> = Vec::with_capacity(Self::CHUNK_BATCH);
         let timing = std::env::var_os("KITAB_CHUNK_TIMING").is_some();
         let started = std::time::Instant::now();
-        // Splitting is decided by the encoder, but the pieces of one level are
-        // built together over all threads: every build scans the page's item
-        // list, which is the dominant cost on a page of hundreds of thousands
-        // of drawings.
-        let leaves = self.collect_chunks(
-            page,
-            scale,
-            width,
-            height,
-            bounds,
-            &target.texture,
-            &mut scratch,
-            &mut batch,
-        )?;
-        self.flush_chunk_batch(&target.texture, &mut scratch, &mut batch)?;
+        // Independent rectangles are prepared dynamically; submission and the
+        // image atlas stay on this thread. Completed layers overlap GPU work.
+        let prepared = (|| {
+            let leaves = self.collect_chunks(
+                page,
+                scale,
+                width,
+                height,
+                bounds,
+                &target.texture,
+                &mut scratch,
+                &mut batch,
+                check,
+            )?;
+            check_current(check)?;
+            self.flush_chunk_batch(&target.texture, &mut scratch, &mut batch)?;
+            Ok::<_, anyhow::Error>(leaves)
+        })();
         let rendered = started.elapsed();
-        // The window's D3D11 device cannot wait on our queue. Publish only after
-        // every render/copy has completed; there is no CPU wait between leaves.
-        self.device
+        // Vello can submit before returning an atlas error. Drain on errors and
+        // cancellation too, while the target and outstanding scratch are alive.
+        let waited_for_gpu = self
+            .device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: None,
             })
-            .context("waiting for the chunked page")?;
+            .context("waiting for the chunked page");
+        self.last_chunk_stats = scratch.stats;
+        let leaves = prepared?;
+        waited_for_gpu?;
+        #[cfg(test)]
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint(RenderStage::PageComplete);
+        }
+        check_current(check)?;
         let waited = started.elapsed();
         if timing {
             let stats = scratch.stats;
@@ -462,6 +549,21 @@ impl GpuRenderer {
         size: (u32, u32),
         bounds: Option<&[Option<Rect>]>,
     ) -> Result<PageImage> {
+        self.render_tile_with_check(page, scale, origin, size, bounds, &|| true)
+    }
+
+    /// [`Self::render_tile`] with cooperative cancellation before preparation,
+    /// GPU submission and publication.
+    pub fn render_tile_with_check(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        origin: (u32, u32),
+        size: (u32, u32),
+        bounds: Option<&[Option<Rect>]>,
+        check: &RenderCheck<'_>,
+    ) -> Result<PageImage> {
+        check_current(check)?;
         let root = Affine::translate((-(f64::from(origin.0)), -(f64::from(origin.1))))
             * Affine::scale(scale);
         // The tile's rectangle in page units, a little wider than the pixels so
@@ -479,7 +581,8 @@ impl GpuRenderer {
             Some(bounds) => scene::to_vello_tile_culled(page, root, area, bounds)?,
             None => scene::to_vello_tile(page, root, area)?,
         };
-        self.render_scene_into(&vello_scene, size.0.max(1), size.1.max(1))
+        check_current(check)?;
+        self.render_scene_into_checked(&vello_scene, size.0.max(1), size.1.max(1), check)
     }
 
     /// Render `page` as a page of ink on paper: one channel of coverage plus the
@@ -514,32 +617,66 @@ impl GpuRenderer {
         gamma: f32,
         gain: f32,
     ) -> Result<PageImage> {
+        self.render_page_masked_with_contrast_check(page, scale, tint, gamma, gain, &|| true)
+    }
+
+    /// [`Self::render_page_masked_with_contrast`] with the same cancellation
+    /// contract as the RGBA and tile paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page_masked_with_contrast_check(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        tint: kitab_core::MaskTint,
+        gamma: f32,
+        gain: f32,
+        check: &RenderCheck<'_>,
+    ) -> Result<PageImage> {
+        check_current(check)?;
         let width = ((f64::from(page.width) * scale).round().max(1.0)) as u32;
         let height = ((f64::from(page.height) * scale).round().max(1.0)) as u32;
         let vello_scene = scene::to_vello_with(page, Affine::scale(scale))?;
-
-        // The colour page is scratch: it is turned into coverage right away, and
-        // the same texture is reused for the next page so the allocator does not
-        // accumulate a heap per page (M02632).
+        check_current(check)?;
         let scratch = match self.mask_scratch.take() {
             Some((w, h, texture)) if w == width && h == height => texture,
             _ => interop::create_shared_texture(&self.device, width, height)?,
         };
-        self.draw_into(&vello_scene, width, height, &scratch)?;
-        let mask = interop::create_shared_texture_with(
-            &self.device,
-            width,
-            height,
-            interop::SharedFormat::R8,
-        )?;
-        let handle = mask.handle;
-        self.mask_pass(&scratch, &mask, tint, gamma, gain)?;
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
+        let rendered = (|| {
+            self.draw_into(&vello_scene, width, height, &scratch)?;
+            check_current(check)?;
+            let mask = interop::create_shared_texture_with(
+                &self.device,
+                width,
+                height,
+                interop::SharedFormat::R8,
+            )?;
+            let converted = self.mask_pass(&scratch, &mask, tint, gamma, gain);
+            let waited = self
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .context("waiting for the coverage page");
+            converted?;
+            waited?;
+            #[cfg(test)]
+            if let Some(checkpoint) = &self.checkpoint {
+                checkpoint(RenderStage::MaskComplete);
+            }
+            check_current(check)?;
+            Ok::<_, anyhow::Error>(mask)
+        })();
+        if rendered.is_err() {
+            // Scratch may have been used by a submitted recording even on error.
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
         self.mask_scratch = Some((width, height, scratch));
-
+        let mask = rendered?;
+        let handle = mask.handle;
         self.register_page(handle, mask, width, height, 1);
         Ok(PageImage {
             handle,
@@ -704,28 +841,21 @@ impl GpuRenderer {
         Ok(())
     }
 
-    /// Draw `page` under `root` into a fresh shared texture of `width`×`height`.
-    fn render_with(
-        &mut self,
-        page: &PageScene,
-        root: Affine,
-        width: u32,
-        height: u32,
-    ) -> Result<PageImage> {
-        // Build the vello scene first: a page the GPU cannot express (a soft
-        // mask, D21) fails here, before a texture is committed to the cache.
-        let vello_scene = scene::to_vello_with(page, root)?;
-        self.render_scene_into(&vello_scene, width, height)
-    }
-
-    /// Draw an already-built vello scene into a fresh shared texture.
-    fn render_scene_into(
+    /// Draw an already-built scene, publishing only a complete, current texture.
+    fn render_scene_into_checked(
         &mut self,
         vello_scene: &vello::Scene,
         width: u32,
         height: u32,
+        check: &RenderCheck<'_>,
     ) -> Result<PageImage> {
+        check_current(check)?;
         let shared = self.draw_scene(vello_scene, width, height)?;
+        #[cfg(test)]
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint(RenderStage::PageComplete);
+        }
+        check_current(check)?;
         let handle = shared.handle;
         self.register_page(handle, shared, width, height, 4);
         Ok(PageImage {
@@ -759,27 +889,30 @@ impl GpuRenderer {
         let view = shared
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.renderer
+        let rendered = self
+            .renderer
             .render_to_texture(
                 &self.device,
                 &self.queue,
-                &vello_scene,
+                vello_scene,
                 &view,
                 &vello::RenderParams {
-                    // The CPU renderer fills white before drawing; here the
-                    // render target starts that way, which is the same picture
-                    // and one pass cheaper.
                     base_color: Color::WHITE,
                     width,
                     height,
                     antialiasing_method: vello::AaConfig::Area,
                 },
             )
-            .context("vello render")?;
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
+            .context("vello render");
+        let waited = self
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .context("waiting for the rendered page");
+        rendered?;
+        waited?;
         Ok(())
     }
 
@@ -801,11 +934,13 @@ impl GpuRenderer {
         target: &wgpu::Texture,
         scratch: &mut chunk::ChunkTextures,
         batch: &mut Vec<ChunkBatchItem>,
+        check: &RenderCheck<'_>,
     ) -> Result<usize> {
         let mut leaves = 0usize;
         let mut frontier = vec![(0u32, 0u32, width, height)];
         let mut depth = 0u32;
         while !frontier.is_empty() && depth < 6 {
+            check_current(check)?;
             let mut splits = Vec::new();
             let mut terminal = Vec::new();
             for rect in frontier.drain(..) {
@@ -828,10 +963,11 @@ impl GpuRenderer {
                 &splits,
                 bounds,
                 &mut scratch.stats,
-            )) {
+                check,
+            )?) {
                 match product {
                     Ok(scene) => {
-                        self.render_chunk(&scene, rect, target, scratch, batch)?;
+                        self.render_chunk(&scene, rect, target, scratch, batch, check)?;
                         leaves += 1;
                     }
                     Err(Unsupported::TooComplex) => frontier.push(rect),
@@ -844,10 +980,11 @@ impl GpuRenderer {
                 &terminal,
                 bounds,
                 &mut scratch.stats,
-            )) {
+                check,
+            )?) {
                 match product {
                     Ok(scene) => {
-                        self.render_chunk(&scene, rect, target, scratch, batch)?;
+                        self.render_chunk(&scene, rect, target, scratch, batch, check)?;
                         leaves += 1;
                     }
                     Err(error) => return Err(error.into()),
@@ -864,9 +1001,10 @@ impl GpuRenderer {
                 &frontier,
                 bounds,
                 &mut scratch.stats,
-            )) {
+                check,
+            )?) {
                 let scene = product?;
-                self.render_chunk(&scene, rect, target, scratch, batch)?;
+                self.render_chunk(&scene, rect, target, scratch, batch, check)?;
                 leaves += 1;
             }
         }
@@ -881,10 +1019,13 @@ impl GpuRenderer {
         target: &wgpu::Texture,
         scratch: &mut chunk::ChunkTextures,
         batch: &mut Vec<ChunkBatchItem>,
+        check: &RenderCheck<'_>,
     ) -> Result<()> {
+        check_current(check)?;
         let started = std::time::Instant::now();
         let lease = scratch.acquire(&self.device, w, h);
-        self.renderer
+        let rendered = self
+            .renderer
             .render_to_texture(
                 &self.device,
                 &self.queue,
@@ -899,7 +1040,7 @@ impl GpuRenderer {
                     antialiasing_method: vello::AaConfig::Area,
                 },
             )
-            .context("vello chunk render")?;
+            .context("vello chunk render");
         scratch.stats.render_us += started.elapsed().as_micros() as u64;
         scratch.stats.chunks += 1;
         batch.push(ChunkBatchItem {
@@ -909,6 +1050,12 @@ impl GpuRenderer {
             width: w,
             height: h,
         });
+        rendered?;
+        #[cfg(test)]
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint(RenderStage::ChunkSubmitted);
+        }
+        check_current(check)?;
         if batch.len() >= Self::CHUNK_BATCH {
             self.flush_chunk_batch(target, scratch, batch)?;
         }
@@ -1131,7 +1278,7 @@ impl GpuRenderer {
         width: u32,
         height: u32,
     ) -> Result<(u32, u32, Vec<u8>)> {
-        let image = self.render_scene_into(scene, width.max(1), height.max(1))?;
+        let image = self.render_scene_into_checked(scene, width.max(1), height.max(1), &|| true)?;
         let pixels = self.read_pixels(&image)?;
         Ok((image.width, image.height, pixels))
     }
@@ -1226,6 +1373,9 @@ impl GpuRenderer {
         self.texture_bytes = 0;
     }
 }
+
+#[cfg(test)]
+mod cancellation_tests;
 
 #[cfg(test)]
 mod texture_budget_tests {

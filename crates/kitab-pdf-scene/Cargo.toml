@@ -9,3 +9,17 @@ license.workspace = true
 [dependencies]
 hayro.workspace = true
 kurbo.workspace = true
+rayon = "1"
+fontdb = "0.23"
+ttf-parser = "0.25"
+
+# `jpeg.rs` decodes embedded JPEGs through WIC, which can hand back a DCT-scaled decode.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+] }
+
+[dev-dependencies]
+zune-jpeg = "0.5"

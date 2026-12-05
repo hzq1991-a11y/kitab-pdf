@@ -53,6 +53,16 @@ fn main() -> Result<()> {
         page.items.len(),
         skipped
     );
+    writeln!(
+        report,
+        "vector_threads={}",
+        std::env::var("KITAB_PDF_VECTOR_THREADS").unwrap_or_else(|_| "auto".to_string())
+    )?;
+    writeln!(
+        report,
+        "available_parallelism={}",
+        std::thread::available_parallelism().map_or(1, usize::from)
+    )?;
     let mut renderer = GpuRenderer::new()?;
     writeln!(report, "adapter={}", renderer.adapter().name)?;
     println!(
@@ -67,16 +77,20 @@ fn main() -> Result<()> {
         let mut image = renderer.render_page_with(&page, scale, Some(&bounds))?;
         let first_ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut timings = Vec::new();
+        let mut scene_timings = Vec::new();
         for _ in 0..7 {
             let started = Instant::now();
             image = renderer.render_page_with(&page, scale, Some(&bounds))?;
             timings.push(started.elapsed().as_secs_f64() * 1000.0);
+            scene_timings.push(renderer.chunk_stats().scene_us as f64 / 1000.0);
         }
         timings.sort_by(f64::total_cmp);
+        scene_timings.sort_by(f64::total_cmp);
+        let scene_median = scene_timings[scene_timings.len() / 2];
         let median = timings[timings.len() / 2];
         let stats = renderer.chunk_stats();
         println!(
-            "scale={scale}: {}x{}, first {first_ms:.2} ms, median {median:.2} ms, best {:.2} ms, chunks={} allocations={} reuses={} scratch_max={:.1} MB",
+            "scale={scale}: {}x{}, first {first_ms:.2} ms, median {median:.2} ms, scene {scene_median:.2} ms, best {:.2} ms, chunks={} allocations={} reuses={} scratch_max={:.1} MB",
             image.width,
             image.height,
             timings[0],
@@ -87,7 +101,7 @@ fn main() -> Result<()> {
         );
         writeln!(
             report,
-            "scale={scale} width={} height={} first_ms={first_ms:.3} median_ms={median:.3} best_ms={:.3} chunks={} allocations={} reuses={} scratch_peak_bytes={} samples_ms={timings:.3?}",
+            "scale={scale} width={} height={} first_ms={first_ms:.3} median_ms={median:.3} scene_median_ms={scene_median:.3} best_ms={:.3} chunks={} allocations={} reuses={} scratch_peak_bytes={} samples_ms={timings:.3?}",
             image.width,
             image.height,
             timings[0],

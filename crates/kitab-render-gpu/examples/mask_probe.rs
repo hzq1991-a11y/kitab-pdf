@@ -106,7 +106,7 @@ fn main() -> anyhow::Result<()> {
                 kitab_pdf_scene::Item::Stroke { .. } => "stroke",
                 kitab_pdf_scene::Item::Glyph { .. } => "glyph",
                 kitab_pdf_scene::Item::Image { .. } => "image",
-                kitab_pdf_scene::Item::PushClip(_) => "push-clip",
+                kitab_pdf_scene::Item::PushClip { .. } => "push-clip",
                 kitab_pdf_scene::Item::PopClip => "pop-clip",
                 kitab_pdf_scene::Item::PushGroup { .. } => "push-group",
                 kitab_pdf_scene::Item::PopGroup => "pop-group",

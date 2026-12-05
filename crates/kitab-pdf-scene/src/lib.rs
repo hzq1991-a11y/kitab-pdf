@@ -11,13 +11,20 @@
 
 use kurbo::{Affine, BezPath, Rect, Shape};
 
+mod bitmap;
+mod clips;
 pub mod device;
+pub mod diagnostics;
+mod fonts;
+mod jpeg;
 pub mod text;
 
 pub use hayro::hayro_syntax;
 pub use kurbo;
 
 pub use device::SceneDevice;
+/// The sixteen PDF blend functions. Renderers apply these with source-over composition.
+pub use hayro::hayro_interpret::BlendMode;
 
 /// Straight sRGB colour with alpha in `0..=1`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -134,6 +141,46 @@ pub struct MaskScene {
     pub kind: MaskKind,
     /// Items of the mask, in paint order, in page space.
     pub items: Vec<Item>,
+    /// Optional luminosity-mask backdrop, already converted to straight sRGB.
+    /// A missing backdrop is transparent black, whose luminance is zero.
+    pub background: Option<Color>,
+    /// Optional PDF transfer function, sampled at every 8-bit coverage value.
+    pub transfer: Option<Box<[u8; 256]>>,
+}
+
+impl MaskScene {
+    /// Whether PDF luminosity needs no color-space conversion after recording.
+    /// Colored luminosity must use the PDF fallback: SVG luminance weights do
+    /// not implement PDF's conversion from the mask blending space to gray.
+    /// This checks this mask only; nested masks have their own diagnostics and
+    /// renderer budgets. Alpha masks may contain arbitrary colors.
+    pub fn has_grayscale_luminosity(&self) -> bool {
+        if self.kind == MaskKind::Alpha {
+            return true;
+        }
+        fn gray(color: Color) -> bool {
+            let [r, g, b, _] = color.rgba;
+            r == g && g == b
+        }
+        fn gray_pixels(rgba: &[u8]) -> bool {
+            rgba.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2])
+        }
+        self.background.is_none_or(gray)
+            && self.items.iter().all(|item| {
+                let paint = match item {
+                    Item::Fill { paint, .. }
+                    | Item::Stroke { paint, .. }
+                    | Item::Glyph { paint, .. } => paint,
+                    Item::Image { rgba, .. } => return gray_pixels(rgba),
+                    _ => return true,
+                };
+                match paint {
+                    Paint::Solid(color) => gray(*color),
+                    Paint::Gradient(gradient) => gradient.stops.iter().all(|stop| gray(stop.color)),
+                    Paint::Image { rgba, .. } => gray_pixels(rgba),
+                }
+            })
+    }
 }
 
 /// One drawing operation, in paint order.
@@ -148,14 +195,16 @@ pub enum Item {
         /// Winding rule.
         rule: FillRule,
     },
-    /// Stroke a path.
+    /// Stroke a path in its original user space, then map it onto the page.
     Stroke {
-        /// Path in page space.
+        /// Untransformed path: nonuniform CTMs must also transform the stroke.
         path: BezPath,
-        /// Stroke paint.
+        /// Paint expressed in page space.
         paint: Paint,
-        /// Stroke width in page units.
-        width: f64,
+        /// Width, caps, joins, miter limit, dash pattern and phase in user units.
+        stroke: kurbo::Stroke,
+        /// User-space to page-space transform.
+        transform: Affine,
     },
     /// Fill a glyph outline; `transform` maps the outline's font units onto the page.
     Glyph {
@@ -177,14 +226,21 @@ pub enum Item {
         /// Matrix mapping the unit square onto the page.
         matrix: [f32; 6],
     },
-    /// Intersect the clip with `path`.
-    PushClip(BezPath),
+    /// Intersect the clip with a page-space path using its PDF winding rule.
+    PushClip {
+        /// Path already transformed into page coordinates.
+        path: BezPath,
+        /// Winding rule used by the clipping operation.
+        rule: FillRule,
+    },
     /// Undo the most recent [`Item::PushClip`].
     PopClip,
-    /// Begin a transparency group (only the constant alpha is honoured for now).
+    /// Begin an isolated source layer, composited once against its parent backdrop.
     PushGroup {
         /// Group opacity in `0..=1`.
         alpha: f32,
+        /// PDF blending function used when the completed source layer is composited.
+        blend_mode: BlendMode,
     },
     /// End the most recent [`Item::PushGroup`].
     PopGroup,
@@ -238,6 +294,10 @@ impl PageScene {
                     | Item::Stroke { paint, .. }
                     | Item::Glyph { paint, .. } => paint,
                     Item::Image { .. } => return false,
+                    Item::PushGroup { blend_mode, .. } if *blend_mode != BlendMode::Normal => {
+                        // Difference, Screen and nonseparable modes need the actual backdrop.
+                        return false;
+                    }
                     Item::PushMask(mask) => {
                         if !walk(&mask.items, darkest, any) {
                             return false;
@@ -312,13 +372,31 @@ impl PageScene {
 pub fn item_bounds(item: &Item) -> Option<Rect> {
     match item {
         Item::Fill { path, .. } => Some(path.bounding_box()),
-        Item::Stroke { path, width, .. } => {
-            Some(path.bounding_box().inflate(*width * 0.5, *width * 0.5))
+        Item::Stroke {
+            path,
+            stroke,
+            transform,
+            ..
+        } => {
+            // A miter or square cap can extend beyond half a width. Bound in
+            // user space, then apply the full CTM, including nonuniform scaling.
+            // Hairlines are device-sized; keep them conservatively on all tiles.
+            if stroke.width == 0.0 {
+                return None;
+            }
+            let radius =
+                stroke.width.abs() * 0.5 * stroke.miter_limit.max(std::f64::consts::SQRT_2);
+            Some(transform.transform_rect_bbox(path.bounding_box().inflate(radius, radius)))
         }
         Item::Glyph {
             outline, transform, ..
         } => Some(transform.transform_rect_bbox(outline.bounding_box())),
-        Item::Image { width, height, matrix, .. } => {
+        Item::Image {
+            width,
+            height,
+            matrix,
+            ..
+        } => {
             let (w, h) = (f64::from(*width), f64::from(*height));
             let map = |x: f64, y: f64| {
                 (
@@ -335,7 +413,7 @@ pub fn item_bounds(item: &Item) -> Option<Rect> {
             }
             Some(Rect::new(min.0, min.1, max.0, max.1))
         }
-        Item::PushClip(path) => Some(path.bounding_box()),
+        Item::PushClip { path, .. } => Some(path.bounding_box()),
         Item::PopClip
         | Item::PushGroup { .. }
         | Item::PopGroup

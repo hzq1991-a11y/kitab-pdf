@@ -7,7 +7,6 @@
 
 use std::ffi::c_void;
 
-use windows::core::{Interface, PCWSTR, Result};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D11::{
@@ -17,12 +16,13 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device1, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATE_COMMON,
     D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice, ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::core::{Interface, PCWSTR, Result};
 
 /// A green RGBA clear, the same bytes whichever channel order the texture has.
 pub const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
@@ -90,8 +90,7 @@ impl SharedTexture {
 
             // D17: the resource must be cast to ID3D12DeviceChild and Access
             // must be GENERIC_ALL, or CreateSharedHandle says E_INVALIDARG.
-            let child: windows::Win32::Graphics::Direct3D12::ID3D12DeviceChild =
-                resource.cast()?;
+            let child: windows::Win32::Graphics::Direct3D12::ID3D12DeviceChild = resource.cast()?;
             let handle: HANDLE =
                 device.CreateSharedHandle(&child, None, 0x1000_0000, PCWSTR::null())?;
 
@@ -185,7 +184,8 @@ impl SharedTexture {
             let staging: ID3D11Texture2D = staging.expect("a staging texture");
             self.context.CopyResource(&staging, &self.texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let row = (self.width * 4) as usize;
             let mut bytes = Vec::with_capacity(row * self.height as usize);
             for y in 0..self.height as usize {

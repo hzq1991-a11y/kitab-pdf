@@ -12,13 +12,15 @@
 
 use kitab_core::{
     Bitmap, BookLayout, DocInfo, FindHit, FindOptions, Format, Link, LinkTarget, OpenError,
-    Permissions, RenderRequest, Rendered, SharedPage, SignatureCheck, SizePt, TextChar,
+    OutlineItem, Permissions, RenderRequest, Rendered, SharedPage, SignatureCheck, SizePt,
+    TextChar,
 };
+use kitab_pdf_scene::device::{DEFAULT_DETAIL, SceneInfo, compile_page_at};
 use kitab_pdf_scene::hayro_syntax::Pdf;
 use kitab_pdf_scene::text::{GlyphChar, LinkRef, extract_text, page_links};
-use kitab_render_cpu::native::{SceneOptions, render_scene_region};
+use kitab_render_cpu::native::{SceneOptions, render_with_transform};
 use kitab_ui::engine::{
-    DocEngine, DocHandle, ExportKind, Exported, PageOp, SignRequest, TrustedCert,
+    DocEngine, DocHandle, ExportKind, Exported, PageOp, SignRequest, TrustedCert, Wanted,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -168,6 +170,12 @@ mod gpu_cache_tests;
 
 #[cfg(test)]
 mod rendering_tests;
+
+#[cfg(test)]
+mod deep_zoom_tests;
+
+#[cfg(test)]
+mod cancellation_tests;
 
 /// The GPU renderer, opened once per engine.
 ///
@@ -392,6 +400,10 @@ struct Doc {
     /// Where the file came from, so the router can open the same page in the fallback
     /// engine.
     path: PathBuf,
+    /// Reused only when a diagnosed page needs the independent renderer.
+    password: Option<String>,
+    /// Failures discovered while interpreting a page. Rejected scenes are never cached.
+    unsupported_pages: Mutex<HashMap<u32, &'static str>>,
     /// One flag per page: the page has annotations, whose appearances hayro does not draw.
     annotated_pages: Vec<bool>,
     /// Extracted characters per page, so selection and search do not re-run the interpreter.
@@ -402,6 +414,25 @@ struct Doc {
     /// that cannot reach it, and computing them for a 233k-item page costs one
     /// pass (M02632). Only filled for pages big enough to need it.
     tile_bounds: Mutex<HashMap<u32, Arc<Vec<Option<kitab_pdf_scene::kurbo::Rect>>>>>,
+}
+
+/// Cancellation is distinct from a GPU failure: cancelled work must not start a CPU draw.
+enum GpuAttempt {
+    Rendered(SharedPage),
+    Fallback,
+    Cancelled,
+}
+
+/// This predicate runs under the scene/GPU lock and on chunk workers. It must only read
+/// request state; callers must supply a fast `wanted` callback that never re-enters the engine.
+fn request_is_current(
+    doc: &Doc,
+    req: &RenderRequest,
+    wanted: &kitab_render_gpu::RenderCheck<'_>,
+) -> bool {
+    !doc.closed.load(Ordering::Acquire)
+        && req.generation >= doc.generation.load(Ordering::Relaxed)
+        && wanted()
 }
 
 /// A synchronous render may wait for a scene, the CPU pool or the GPU lock.
@@ -493,16 +524,20 @@ impl PdfSceneEngine {
 
     /// Why page `page` should be rendered by another engine, if it should.
     ///
-    /// Today that means the page carries annotations and hayro does not draw their
-    /// appearances; the router then hands the page to MuPDF (decisions D14).
+    /// Annotation appearances are known at open time. Glyph, decode and unsupported
+    /// paint failures are discovered on the first interpretation of a page.
     pub fn fallback_reason(&self, handle: DocHandle, page: u32) -> Option<&'static str> {
         let doc = self.doc(handle)?;
-        let annotated = doc
+        if doc
             .annotated_pages
             .get(page as usize)
             .copied()
-            .unwrap_or(false);
-        annotated.then_some("annotations")
+            .unwrap_or(false)
+        {
+            return Some("annotations");
+        }
+        let reason = doc.unsupported_pages.lock().ok()?.get(&page).copied();
+        reason
     }
 
     fn insert(&self, doc: Arc<Doc>) -> DocHandle {
@@ -515,75 +550,85 @@ impl PdfSceneEngine {
 
     /// CPU drawing shared by the byte entry point and the GPU fallback. The caller
     /// owns the in-flight guard, so one request is counted once across both paths.
-    fn render_bitmap(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String> {
-        let Some(doc) = self.doc(doc) else {
-            return Err("document is closed".to_string());
-        };
-        // A newer view change makes this request pointless.
-        if req.generation < doc.generation.load(Ordering::Relaxed) {
+    fn render_bitmap(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        check: &kitab_render_gpu::RenderCheck<'_>,
+    ) -> Result<Option<Bitmap>, String> {
+        if !check() {
             return Ok(None);
         }
-        let scene = compiled_scene(&doc, req.page)?;
+        let Some(doc) = self.doc(doc) else {
+            return if check() {
+                Err("document is closed".to_string())
+            } else {
+                Ok(None)
+            };
+        };
+        if !request_is_current(&doc, &req, check) {
+            return Ok(None);
+        }
+        let scene_check = || request_is_current(&doc, &req, check);
+        let Some(scene) =
+            compiled_scene_when(&doc, req.page, scene_detail(req.scale), &scene_check)?
+        else {
+            return Ok(None);
+        };
+        if !request_is_current(&doc, &req, check) {
+            return Ok(None);
+        }
         trace_gpu(&format!(
             "cpu: page={} scale={:.3} rotation={} tile={:?}",
             req.page, req.scale, req.rotation, req.tile
         ));
         let scale = f64::from(req.scale.max(0.01));
-        // A tile is asked for in device pixels of the rotated page and must come back with
-        // exactly those dimensions: the UI blits it at (x, y) without rescaling.
-        let bitmap = match (req.rotation % 360, req.tile) {
-            // A tile is given in device pixels, so the region shrinks by the scale.
-            (0, Some(tile)) => {
-                let region = (
-                    f64::from(tile.x) / scale,
-                    f64::from(tile.y) / scale,
-                    f64::from(tile.x + tile.w) / scale,
-                    f64::from(tile.y + tile.h) / scale,
-                );
-                let pixmap = render_scene_region(
-                    &scene,
-                    &SceneOptions {
-                        scale,
-                        white_background: true,
-                    },
-                    region,
-                );
-                // Rounding the region can land one pixel off; the UI blits tiles at fixed
-                // offsets and cannot rescale them.
-                into_bitmap(crop_to(pixmap, tile.w, tile.h))
-            }
-            _ => render_page_bitmap(&scene, scale),
+        // Tiles use device pixels of the rotated page. Render directly into that
+        // rectangle so a rotated tile never returns a whole-page stand-in.
+        let bitmap = match req.tile {
+            Some(tile) => render_tile_bitmap(&scene, scale, req.rotation, tile)?,
+            None => render_page_bitmap(&scene, scale, req.rotation),
         };
-        Ok(Some(bitmap))
+        if request_is_current(&doc, &req, check) {
+            Ok(Some(bitmap))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Draw `req` on the GPU into a shared texture (decisions D20).
     ///
-    /// `None` means "draw this on the CPU": no Direct3D 12 device, a soft mask
-    /// the GPU cannot express yet (G4), a rotation this path does not apply, or a
-    /// page over the pixel budget. The caller then calls [`Self::render`], which
-    /// is byte-for-byte the old path.
-    fn render_on_gpu(&self, doc: DocHandle, req: &RenderRequest) -> Option<SharedPage> {
+    /// Only `Fallback` requests a CPU draw. `Cancelled` ends the request without
+    /// decoding or rendering it again through another backend.
+    fn render_on_gpu(
+        &self,
+        doc: DocHandle,
+        req: &RenderRequest,
+        check: &kitab_render_gpu::RenderCheck<'_>,
+    ) -> GpuAttempt {
+        if !check() {
+            return GpuAttempt::Cancelled;
+        }
         // A switch for reproducing what a machine without a usable Direct3D 12
         // device sees (every page on the CPU, so a slow page stays slow): set
         // `KITAB_PDF_NO_GPU=1`. Never set in normal use.
         if std::env::var_os("KITAB_PDF_NO_GPU").is_some() {
             static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             SAID.get_or_init(|| trace_gpu("gpu: KITAB_PDF_NO_GPU is set, pages stay on the CPU"));
-            return self.note_fallback("KITAB_PDF_NO_GPU");
+            return self.note_fallback("KITAB_PDF_NO_GPU", check);
         }
-        // A rotated page keeps the old behaviour (the CPU path draws it as-is).
+        // Quarter-turn requests use the CPU's explicit page-to-tile transform.
         if req.rotation % 360 != 0 {
-            return self.note_fallback("rotation");
+            return self.note_fallback("rotation", check);
         }
         let doc_handle = doc;
         let Some(doc) = self.doc(doc_handle) else {
-            return None;
+            return GpuAttempt::Cancelled;
         };
-        if doc.closed.load(Ordering::Acquire) {
-            return None;
+        if !request_is_current(&doc, req, check) {
+            return GpuAttempt::Cancelled;
         }
-        self.render_on_gpu_document(doc_handle, &doc, req)
+        self.render_on_gpu_document(doc_handle, &doc, req, check)
     }
 
     fn render_on_gpu_document(
@@ -591,24 +636,18 @@ impl PdfSceneEngine {
         doc_handle: DocHandle,
         doc: &Doc,
         req: &RenderRequest,
-    ) -> Option<SharedPage> {
+        check: &kitab_render_gpu::RenderCheck<'_>,
+    ) -> GpuAttempt {
+        if !request_is_current(doc, req, check) {
+            return GpuAttempt::Cancelled;
+        }
         let scale = f64::from(req.scale.max(0.01));
-        let width = (f64::from(
-            doc.pdf
-                .pages()
-                .get(req.page as usize)?
-                .render_dimensions()
-                .0,
-        ) * scale)
-            .round();
-        let height = (f64::from(
-            doc.pdf
-                .pages()
-                .get(req.page as usize)?
-                .render_dimensions()
-                .1,
-        ) * scale)
-            .round();
+        let Some(page) = doc.pdf.pages().get(req.page as usize) else {
+            return GpuAttempt::Fallback;
+        };
+        let (page_width, page_height) = page.render_dimensions();
+        let width = (f64::from(page_width) * scale).round();
+        let height = (f64::from(page_height) * scale).round();
         // Only the pixels this request actually asks for count: a 512x512 tile
         // of a page zoomed to 10x is cheap, and refusing it sent every tile of a
         // deep zoom to the CPU, where each one costs as much as a whole page
@@ -617,8 +656,8 @@ impl PdfSceneEngine {
             Some(tile) => (f64::from(tile.w), f64::from(tile.h)),
             None => (width, height),
         };
-        if pixels_w * pixels_h > f64::from(MAX_PAGE_PIXELS) {
-            return self.note_fallback("pixel budget");
+        if !within_page_budget(pixels_w, pixels_h) {
+            return self.note_fallback("pixel or edge budget", check);
         }
         // Key the requested output mode before compiling the page. Ink/paper
         // are immutable properties of this open document, so a hit needs no
@@ -632,8 +671,15 @@ impl PdfSceneEngine {
         let key = GpuRenderKey::new(doc_handle, req, mask_key);
         let cache_allowed = std::env::var_os("KITAB_PDF_NO_GPU_CACHE").is_none();
         if let Ok(mut gpu) = self.gpu.lock() {
-            if doc.closed.load(Ordering::Acquire) {
-                return None;
+            if !request_is_current(doc, req, check) {
+                return GpuAttempt::Cancelled;
+            }
+            if doc
+                .unsupported_pages
+                .lock()
+                .map_or(true, |pages| pages.contains_key(&req.page))
+            {
+                return GpuAttempt::Fallback;
             }
             if cache_allowed
                 && !gpu.cache_disabled
@@ -643,7 +689,7 @@ impl PdfSceneEngine {
                     "gpu: cache hit page {} {:?} -> {}x{} handle=0x{:x}",
                     req.page, req.tile, image.width, image.height, image.handle
                 ));
-                return Some(SharedPage {
+                return GpuAttempt::Rendered(SharedPage {
                     handle: image.handle,
                     width: image.width,
                     height: image.height,
@@ -651,15 +697,18 @@ impl PdfSceneEngine {
                 });
             }
         }
-        if doc.closed.load(Ordering::Acquire) {
-            return None;
+        if !request_is_current(doc, req, check) {
+            return GpuAttempt::Cancelled;
         }
-        let scene = match compiled_scene(&doc, req.page) {
-            Ok(scene) => scene,
-            Err(_) => return self.note_fallback("scene"),
+        let scene_check = || request_is_current(doc, req, check);
+        let scene = match compiled_scene_when(doc, req.page, scene_detail(req.scale), &scene_check)
+        {
+            Ok(Some(scene)) => scene,
+            Ok(None) => return GpuAttempt::Cancelled,
+            Err(_) => return self.note_fallback("scene", check),
         };
-        if doc.closed.load(Ordering::Acquire) {
-            return None;
+        if !request_is_current(doc, req, check) {
+            return GpuAttempt::Cancelled;
         }
 
         // Opening the renderer costs ~0.7 s, so this thread never does it: ask
@@ -668,22 +717,25 @@ impl PdfSceneEngine {
         let ready = self
             .gpu
             .lock()
-            .map(|gpu| !doc.closed.load(Ordering::Acquire) && gpu.renderer.is_some())
+            .map(|gpu| request_is_current(doc, req, check) && gpu.renderer.is_some())
             .unwrap_or(false);
+        if !request_is_current(doc, req, check) {
+            return GpuAttempt::Cancelled;
+        }
         if !ready {
             trace_gpu(&format!(
                 "gpu: page {} while the renderer opens (drawn on the CPU)",
                 req.page
             ));
             warm_in_background(&self.gpu);
-            return None;
+            return GpuAttempt::Fallback;
         }
         let mut gpu = match self.gpu.lock() {
             Ok(gpu) => gpu,
-            Err(_) => return None,
+            Err(_) => return GpuAttempt::Fallback,
         };
-        if doc.closed.load(Ordering::Acquire) {
-            return None;
+        if !request_is_current(doc, req, check) {
+            return GpuAttempt::Cancelled;
         }
         // A tile is asked for in device pixels and must come back exactly that
         // size, at the offset it would have had in the whole page: the same
@@ -702,48 +754,67 @@ impl PdfSceneEngine {
         let cache_enabled = !gpu.cache_disabled && cache_allowed;
         // Another queued request may have completed while this one compiled.
 
+        if !request_is_current(doc, req, check) {
+            return GpuAttempt::Cancelled;
+        }
+        if doc
+            .unsupported_pages
+            .lock()
+            .map_or(true, |pages| pages.contains_key(&req.page))
+        {
+            return GpuAttempt::Fallback;
+        }
         if cache_enabled && let Some(image) = gpu.cached_page(&key) {
             trace_gpu(&format!(
                 "gpu: cache hit page {} {:?} -> {}x{} handle=0x{:x}",
                 req.page, req.tile, image.width, image.height, image.handle
             ));
-            return Some(SharedPage {
+            return GpuAttempt::Rendered(SharedPage {
                 handle: image.handle,
                 width: image.width,
                 height: image.height,
                 mask: image.mask,
             });
         }
+        let render_check = || request_is_current(doc, req, check);
         let rendered = {
             let Some(renderer) = gpu.renderer.as_mut() else {
-                return None;
+                return GpuAttempt::Fallback;
             };
             match (tint, req.tile) {
                 (Some(tint), _) => {
                     let contrast = mask_key.expect("mask tint has a contrast snapshot");
-                    renderer.render_page_masked_with_contrast(
+                    renderer.render_page_masked_with_contrast_check(
                         &scene,
                         scale,
                         tint,
                         f32::from_bits(contrast.gamma),
                         f32::from_bits(contrast.gain),
+                        &render_check,
                     )
                 }
                 (None, Some(tile)) => {
                     let bounds = tile_bounds(&doc, req.page, &scene);
-                    renderer.render_tile(
+                    if !render_check() {
+                        return GpuAttempt::Cancelled;
+                    }
+                    renderer.render_tile_with_check(
                         &scene,
                         scale,
                         (tile.x, tile.y),
                         (tile.w, tile.h),
                         Some(&bounds),
+                        &render_check,
                     )
                 }
                 (None, None) => {
                     // A page too big for one vello scene is drawn in chunks: that
                     // needs its per-item bounds as well (D26).
                     let bounds = tile_bounds(&doc, req.page, &scene);
-                    renderer.render_page_with(&scene, scale, Some(&bounds))
+                    if !render_check() {
+                        return GpuAttempt::Cancelled;
+                    }
+                    renderer.render_page_with_check(&scene, scale, Some(&bounds), &render_check)
                 }
             }
         };
@@ -756,8 +827,13 @@ impl PdfSceneEngine {
             .unwrap_or((0, 0));
         match rendered {
             Ok(image) => {
+                gpu.last_use = Some(std::time::Instant::now());
+                gpu.renders_since_release += 1;
+                if !request_is_current(doc, req, check) {
+                    return GpuAttempt::Cancelled;
+                }
                 if cache_enabled
-                    && !doc.closed.load(Ordering::Acquire)
+                    && request_is_current(doc, req, check)
                     && let Some(token) = gpu
                         .renderer
                         .as_ref()
@@ -766,8 +842,6 @@ impl PdfSceneEngine {
                     gpu.results.insert(key, CachedGpuPage { image, token });
                 }
                 gpu.pages += 1;
-                gpu.last_use = Some(std::time::Instant::now());
-                gpu.renders_since_release += 1;
                 trace_gpu(&format!(
                     "gpu: page {} {:?} -> {}x{}{} shared handle=0x{:x} [{} textures, {:.0} MB]",
                     req.page,
@@ -779,29 +853,40 @@ impl PdfSceneEngine {
                     textures,
                     bytes as f64 / (1024.0 * 1024.0)
                 ));
-                Some(SharedPage {
+                GpuAttempt::Rendered(SharedPage {
                     handle: image.handle,
                     width: image.width,
                     height: image.height,
                     mask: image.mask,
                 })
             }
+            Err(error)
+                if error.is::<kitab_render_gpu::RenderCancelled>()
+                    || !request_is_current(doc, req, check) =>
+            {
+                GpuAttempt::Cancelled
+            }
             Err(error) => {
                 // `Unsupported::SoftMask` lands here (and so would a lost
                 // device): the page is drawn on the CPU instead of failing.
                 trace_gpu(&format!("gpu: page {} fell back ({error:#})", req.page));
                 gpu.fallbacks += 1;
-                None
+                GpuAttempt::Fallback
             }
         }
     }
 
-    fn note_fallback(&self, reason: &str) -> Option<SharedPage> {
+    fn note_fallback(&self, reason: &str, check: &kitab_render_gpu::RenderCheck<'_>) -> GpuAttempt {
         trace_gpu(&format!("gpu: page fell back ({reason})"));
         if let Ok(mut gpu) = self.gpu.lock() {
+            // The request can expire while this waits for the lock. Counting it
+            // would report a fallback that render_bitmap then never draws.
+            if !check() {
+                return GpuAttempt::Cancelled;
+            }
             gpu.fallbacks += 1;
         }
-        None
+        GpuAttempt::Fallback
     }
 
     /// Pages the GPU drew, and pages it handed back to the CPU.
@@ -914,6 +999,8 @@ impl DocEngine for PdfSceneEngine {
             generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             path: path.to_path_buf(),
+            password: password.map(str::to_owned),
+            unsupported_pages: Mutex::new(HashMap::new()),
             annotated_pages,
             text: Mutex::new(HashMap::new()),
             scenes: Mutex::new(SceneCache::default()),
@@ -927,8 +1014,17 @@ impl DocEngine for PdfSceneEngine {
     }
 
     fn render(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String> {
+        self.render_when(doc, req, Arc::new(|| true))
+    }
+
+    fn render_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<Bitmap>, String> {
         let _render = RenderInFlight::new(&self.rendering);
-        self.render_bitmap(doc, req)
+        self.render_bitmap(doc, req, wanted.as_ref())
     }
 
     fn rendering(&self) -> bool {
@@ -937,7 +1033,8 @@ impl DocEngine for PdfSceneEngine {
 
     fn set_generation(&self, doc: DocHandle, generation: u64) {
         if let Some(doc) = self.doc(doc) {
-            doc.generation.store(generation, Ordering::Relaxed);
+            // UI updates are queued on background workers and may arrive out of order.
+            doc.generation.fetch_max(generation, Ordering::Relaxed);
         }
     }
 
@@ -947,18 +1044,33 @@ impl DocEngine for PdfSceneEngine {
         doc: DocHandle,
         req: RenderRequest,
     ) -> Result<Option<Rendered>, String> {
+        self.render_shared_when(doc, req, Arc::new(|| true))
+    }
+
+    fn render_shared_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<Rendered>, String> {
         let _render = RenderInFlight::new(&self.rendering);
+        if !wanted() {
+            return Ok(None);
+        }
         let Some(document) = self.doc(doc) else {
             return Err("document is closed".to_string());
         };
-        if req.generation < document.generation.load(Ordering::Relaxed) {
+        let check = || request_is_current(&document, &req, wanted.as_ref());
+        if !check() {
             return Ok(None);
         }
-        if let Some(shared) = self.render_on_gpu(doc, &req) {
-            return Ok(Some(Rendered::Shared(shared)));
+        match self.render_on_gpu(doc, &req, &check) {
+            GpuAttempt::Rendered(shared) if check() => Ok(Some(Rendered::Shared(shared))),
+            GpuAttempt::Rendered(_) | GpuAttempt::Cancelled => Ok(None),
+            GpuAttempt::Fallback => self
+                .render_bitmap(doc, req, &check)
+                .map(|rendered| rendered.map(Rendered::Bytes)),
         }
-        self.render_bitmap(doc, req)
-            .map(|rendered| rendered.map(Rendered::Bytes))
     }
 
     fn links(&self, doc: DocHandle, page: u32) -> Vec<Link> {
@@ -981,6 +1093,31 @@ impl DocEngine for PdfSceneEngine {
                 },
             })
             .collect()
+    }
+
+    fn note_text(&self, doc: DocHandle, from: u32, link: &Link, mark: &str, max: usize) -> String {
+        let LinkTarget::Page { page, y } = &link.target else {
+            return String::new();
+        };
+        let Some(doc) = self.doc(doc) else {
+            return String::new();
+        };
+        let excluded = page_links(&doc.pdf, from as usize)
+            .unwrap_or_default()
+            .iter()
+            .any(|candidate| {
+                !candidate.note_candidate
+                    && candidate.x == link.rect.x
+                    && candidate.y == link.rect.y
+                    && candidate.w == link.rect.w
+                    && candidate.h == link.rect.h
+                    && candidate.target == LinkRef::Page(*page, *y)
+            });
+        if excluded {
+            return String::new();
+        }
+        let chars = page_chars(&doc, *page);
+        kitab_core::notes::pdf_note_text(&chars, *y, Some(mark), max)
     }
 
     fn find(
@@ -1069,28 +1206,59 @@ impl DocEngine for PdfSceneEngine {
     }
 }
 
-/// Copy `pixmap` into a `width` x `height` pixmap, padding with white when it is smaller.
-///
-/// Region rendering rounds to whole device pixels, so a tile can come back one pixel narrow;
-/// the UI blits tiles at fixed offsets and cannot rescale them.
-fn crop_to(pixmap: vello_cpu::Pixmap, width: u32, height: u32) -> vello_cpu::Pixmap {
-    if u32::from(pixmap.width()) == width && u32::from(pixmap.height()) == height {
-        return pixmap;
+/// Page dimensions and the clockwise page-space rotation, before device scaling.
+fn rotated_page(
+    scene: &kitab_pdf_scene::PageScene,
+    rotation: u16,
+) -> (f64, f64, kitab_pdf_scene::kurbo::Affine) {
+    use kitab_pdf_scene::kurbo::Affine;
+    let (width, height) = (f64::from(scene.width), f64::from(scene.height));
+    match rotation % 360 {
+        90 => (
+            height,
+            width,
+            Affine::new([0.0, 1.0, -1.0, 0.0, height, 0.0]),
+        ),
+        180 => (
+            width,
+            height,
+            Affine::new([-1.0, 0.0, 0.0, -1.0, width, height]),
+        ),
+        270 => (
+            height,
+            width,
+            Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, width]),
+        ),
+        _ => (width, height, Affine::IDENTITY),
     }
-    let mut out = vello_cpu::Pixmap::new(width as u16, height as u16);
-    out.data_as_u8_slice_mut().fill(255);
-    let source_width = usize::from(pixmap.width()) * 4;
-    let target_width = width as usize * 4;
-    let rows = usize::from(pixmap.height()).min(height as usize);
-    let columns = source_width.min(target_width);
-    let source = pixmap.data_as_u8_slice();
-    let destination = out.data_as_u8_slice_mut();
-    for row in 0..rows {
-        let from = row * source_width;
-        let to = row * target_width;
-        destination[to..to + columns].copy_from_slice(&source[from..from + columns]);
-    }
-    out
+}
+
+/// Render exactly the requested device-pixel rectangle of a rotated page.
+fn render_tile_bitmap(
+    scene: &kitab_pdf_scene::PageScene,
+    scale: f64,
+    rotation: u16,
+    tile: kitab_core::TilePx,
+) -> Result<Bitmap, String> {
+    use kitab_pdf_scene::kurbo::Affine;
+    let width = u16::try_from(tile.w).ok().filter(|width| *width > 0);
+    let height = u16::try_from(tile.h).ok().filter(|height| *height > 0);
+    let (Some(width), Some(height)) = (width, height) else {
+        return Err("tile dimensions must be between 1 and 65535 pixels".to_string());
+    };
+    let (_, _, rotate) = rotated_page(scene, rotation);
+    let base =
+        Affine::translate((-f64::from(tile.x), -f64::from(tile.y))) * Affine::scale(scale) * rotate;
+    Ok(into_bitmap(render_with_transform(
+        scene,
+        &SceneOptions {
+            scale,
+            white_background: true,
+        },
+        width,
+        height,
+        base,
+    )))
 }
 
 /// Whether a page carries annotations whose appearance hayro does not draw.
@@ -1154,6 +1322,11 @@ enum Owner {
     Fallback,
 }
 
+struct FallbackDoc {
+    path: PathBuf,
+    handle: DocHandle,
+}
+
 /// Sends PDFs to [`PdfSceneEngine`] and everything else to `F`.
 ///
 /// This is the whole app-side change: `kitab` builds one `RoutingEngine` where it built its
@@ -1164,7 +1337,7 @@ pub struct RoutingEngine<F: DocEngine> {
     fallback: F,
     owners: Mutex<HashMap<DocHandle, Owner>>,
     /// Fallback handles, opened on demand the first time a PDF page needs them.
-    fallback_docs: Mutex<HashMap<PathBuf, DocHandle>>,
+    fallback_docs: Mutex<HashMap<DocHandle, FallbackDoc>>,
 }
 
 impl<F: DocEngine> RoutingEngine<F> {
@@ -1192,17 +1365,95 @@ impl<F: DocEngine> RoutingEngine<F> {
     /// rendered by the fallback engine instead, so the reader never shows a page without
     /// its form fields.
     fn fallback_for(&self, doc: DocHandle) -> Option<DocHandle> {
-        let path = self.pdf.path_of(doc)?;
-        if let Ok(docs) = self.fallback_docs.lock()
-            && let Some(handle) = docs.get(&path)
-        {
-            return Some(*handle);
+        let document = self.pdf.doc(doc)?;
+        let mut docs = self.fallback_docs.lock().ok()?;
+        if document.closed.load(Ordering::Acquire) {
+            return None;
         }
-        let (handle, _info) = self.fallback.open(&path, None).ok()?;
-        if let Ok(mut docs) = self.fallback_docs.lock() {
-            docs.insert(path, handle);
+        if let Some(entry) = docs.get(&doc) {
+            return Some(entry.handle);
         }
+        let (handle, _info) = self
+            .fallback
+            .open(&document.path, document.password.as_deref())
+            .ok()?;
+        if document.closed.load(Ordering::Acquire) {
+            drop(docs);
+            self.fallback.close(handle);
+            return None;
+        }
+        docs.insert(
+            doc,
+            FallbackDoc {
+                path: document.path.clone(),
+                handle,
+            },
+        );
         Some(handle)
+    }
+
+    fn render_fallback_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<Bitmap>, String> {
+        if !wanted() {
+            return Ok(None);
+        }
+        let Some(handle) = self.fallback_for(doc) else {
+            return if wanted() {
+                Err(format!(
+                    "cannot open fallback renderer for page {}",
+                    req.page + 1
+                ))
+            } else {
+                Ok(None)
+            };
+        };
+        if !wanted() {
+            return Ok(None);
+        }
+        trace_gpu(&format!(
+            "fallback page={} reason={:?}",
+            req.page,
+            self.pdf.fallback_reason(doc, req.page)
+        ));
+        let result = self.fallback.render_when(handle, req, Arc::clone(&wanted));
+        if wanted() { result } else { Ok(None) }
+    }
+
+    fn render_shared_fallback_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<Rendered>, String> {
+        if !wanted() {
+            return Ok(None);
+        }
+        let Some(handle) = self.fallback_for(doc) else {
+            return if wanted() {
+                Err(format!(
+                    "cannot open fallback renderer for page {}",
+                    req.page + 1
+                ))
+            } else {
+                Ok(None)
+            };
+        };
+        if !wanted() {
+            return Ok(None);
+        }
+        trace_gpu(&format!(
+            "fallback shared page={} reason={:?}",
+            req.page,
+            self.pdf.fallback_reason(doc, req.page)
+        ));
+        let result = self
+            .fallback
+            .render_shared_when(handle, req, Arc::clone(&wanted));
+        if wanted() { result } else { Ok(None) }
     }
 
     /// Close the fallback handle kept for `path`, if there is one.
@@ -1211,13 +1462,33 @@ impl<F: DocEngine> RoutingEngine<F> {
     /// handle has open, which Windows refuses (`ERROR_SHARING_VIOLATION`); the handle opens
     /// again on the next annotation read (D29).
     fn close_fallback(&self, path: &Path) {
-        let handle = self
+        let handles = self
             .fallback_docs
             .lock()
             .ok()
-            .and_then(|mut docs| docs.remove(path));
-        if let Some(handle) = handle {
+            .map(|mut docs| {
+                let keys = docs
+                    .iter()
+                    .filter_map(|(doc, entry)| (entry.path == path).then_some(*doc))
+                    .collect::<Vec<_>>();
+                keys.into_iter()
+                    .filter_map(|doc| docs.remove(&doc).map(|entry| entry.handle))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for handle in handles {
             self.fallback.close(handle);
+        }
+    }
+
+    fn close_fallback_doc(&self, doc: DocHandle) {
+        let entry = self
+            .fallback_docs
+            .lock()
+            .ok()
+            .and_then(|mut docs| docs.remove(&doc));
+        if let Some(entry) = entry {
+            self.fallback.close(entry.handle);
         }
     }
 
@@ -1253,10 +1524,36 @@ fn is_pdf_path(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
+/// Outline targets within a document this engine draws itself: page numbers
+/// beyond our page count (MuPDF repaired the file differently, say) become
+/// title-only entries, the same as the original reader drops out-of-range
+/// targets in `kitab-mupdf/src/doc.rs` (`load_outline`).
+///
+/// MuPDF's outline tree is at most `MAX_OUTLINE_DEPTH` (64) levels deep, so
+/// this recursion is bounded.
+fn clamp_outline(mut items: Vec<OutlineItem>, page_count: u32) -> Vec<OutlineItem> {
+    for item in &mut items {
+        if item.page.is_some_and(|page| page >= page_count) {
+            item.page = None;
+        }
+        let children = std::mem::take(&mut item.children);
+        item.children = clamp_outline(children, page_count);
+    }
+    items
+}
+
 impl<F: DocEngine> DocEngine for RoutingEngine<F> {
     fn open(&self, path: &Path, password: Option<&str>) -> Result<(DocHandle, DocInfo), OpenError> {
         if is_pdf_path(path) {
-            let (handle, info) = self.pdf.open(path, password)?;
+            let (handle, mut info) = self.pdf.open(path, password)?;
+            // hayro doesn't read the document's outline yet. The original reader takes it
+            // from MuPDF: open the file once with the fallback engine, keep its outline
+            // (targets clamped to our page count), and close the handle again — pages are
+            // still drawn by hayro/GPU. A metadata failure never blocks the PDF itself.
+            if let Ok((meta, meta_info)) = self.fallback.open(path, password) {
+                self.fallback.close(meta);
+                info.outline = clamp_outline(meta_info.outline, info.page_count);
+            }
             let handle = Self::pdf_handle(handle);
             self.remember(handle, Owner::Pdf);
             Ok((handle, info))
@@ -1268,30 +1565,48 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
     }
 
     fn render(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String> {
+        self.render_when(doc, req, Arc::new(|| true))
+    }
+
+    fn render_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<Bitmap>, String> {
+        let outer_wanted = wanted;
+        if !outer_wanted() {
+            return Ok(None);
+        }
         if !self.is_pdf(doc) {
-            return self.fallback.render(doc, req);
+            return self.fallback.render_when(doc, req, outer_wanted);
         }
         let pdf_handle = Self::strip_pdf_bit(doc);
-        // A page whose appearances hayro cannot draw is rendered by the fallback engine, so
-        // form widgets and annotations keep showing up (decisions D14).
-        if self.pdf.fallback_reason(pdf_handle, req.page).is_some()
-            && let Some(fallback_handle) = self.fallback_for(pdf_handle)
-        {
-            if let Some(path) = std::env::var_os("KITAB_PDF_TRACE") {
-                use std::io::Write as _;
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                {
-                    let _ = writeln!(file, "fallback page={} reason=appearances", req.page);
-                }
-            }
-            if let Ok(Some(bitmap)) = self.fallback.render(fallback_handle, req) {
-                return Ok(Some(bitmap));
-            }
+        let Some(document) = self.pdf.doc(pdf_handle) else {
+            return Ok(None);
+        };
+        let document_wanted: Wanted = {
+            let document = Arc::clone(&document);
+            let outer_wanted = Arc::clone(&outer_wanted);
+            Arc::new(move || request_is_current(&document, &req, outer_wanted.as_ref()))
+        };
+        if !document_wanted() {
+            return Ok(None);
         }
-        self.pdf.render(pdf_handle, req)
+        if self.pdf.fallback_reason(pdf_handle, req.page).is_some() {
+            return self.render_fallback_when(pdf_handle, req, document_wanted);
+        }
+        let result = self
+            .pdf
+            .render_when(pdf_handle, req, Arc::clone(&document_wanted));
+        if !document_wanted() {
+            return Ok(None);
+        }
+        if result.is_err() && self.pdf.fallback_reason(pdf_handle, req.page).is_some() {
+            self.render_fallback_when(pdf_handle, req, document_wanted)
+        } else {
+            result
+        }
     }
 
     fn set_generation(&self, doc: DocHandle, generation: u64) {
@@ -1310,20 +1625,48 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
         doc: DocHandle,
         req: RenderRequest,
     ) -> Result<Option<Rendered>, String> {
+        self.render_shared_when(doc, req, Arc::new(|| true))
+    }
+
+    fn render_shared_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<Rendered>, String> {
+        let outer_wanted = wanted;
+        if !outer_wanted() {
+            return Ok(None);
+        }
         if !self.is_pdf(doc) {
-            return self.fallback.render_shared(doc, req);
+            return self.fallback.render_shared_when(doc, req, outer_wanted);
         }
         let pdf_handle = Self::strip_pdf_bit(doc);
-        if self.pdf.fallback_reason(pdf_handle, req.page).is_some()
-            && let Some(fallback_handle) = self.fallback_for(pdf_handle)
-        {
-            // The fallback engine draws widget appearances on the CPU; its pages
-            // arrive as bytes, which the reader uploads as before.
-            if let Ok(rendered) = self.fallback.render_shared(fallback_handle, req) {
-                return Ok(rendered);
-            }
+        let Some(document) = self.pdf.doc(pdf_handle) else {
+            return Ok(None);
+        };
+        let document_wanted: Wanted = {
+            let document = Arc::clone(&document);
+            let outer_wanted = Arc::clone(&outer_wanted);
+            Arc::new(move || request_is_current(&document, &req, outer_wanted.as_ref()))
+        };
+        if !document_wanted() {
+            return Ok(None);
         }
-        self.pdf.render_shared(pdf_handle, req)
+        if self.pdf.fallback_reason(pdf_handle, req.page).is_some() {
+            return self.render_shared_fallback_when(pdf_handle, req, document_wanted);
+        }
+        let result = self
+            .pdf
+            .render_shared_when(pdf_handle, req, Arc::clone(&document_wanted));
+        if !document_wanted() {
+            return Ok(None);
+        }
+        if result.is_err() && self.pdf.fallback_reason(pdf_handle, req.page).is_some() {
+            self.render_shared_fallback_when(pdf_handle, req, document_wanted)
+        } else {
+            result
+        }
     }
 
     fn links(&self, doc: DocHandle, page: u32) -> Vec<Link> {
@@ -1331,6 +1674,15 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
             self.pdf.links(Self::strip_pdf_bit(doc), page)
         } else {
             self.fallback.links(doc, page)
+        }
+    }
+
+    fn note_text(&self, doc: DocHandle, from: u32, link: &Link, mark: &str, max: usize) -> String {
+        if self.is_pdf(doc) {
+            self.pdf
+                .note_text(Self::strip_pdf_bit(doc), from, link, mark, max)
+        } else {
+            self.fallback.note_text(doc, from, link, mark, max)
         }
     }
 
@@ -1563,14 +1915,14 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
         }
         let pdf_handle = Self::strip_pdf_bit(doc);
         self.pdf.release_extra(pdf_handle);
-        if let Some(path) = self.pdf.path_of(pdf_handle) {
-            self.close_fallback(&path);
-        }
+        self.close_fallback_doc(pdf_handle);
     }
 
     fn close(&self, doc: DocHandle) {
         if self.is_pdf(doc) {
-            self.pdf.close(Self::strip_pdf_bit(doc));
+            let pdf_handle = Self::strip_pdf_bit(doc);
+            self.pdf.close(pdf_handle);
+            self.close_fallback_doc(pdf_handle);
         } else {
             self.fallback.close(doc);
         }
@@ -1790,14 +2142,53 @@ fn strip_diacritics(text: &str) -> String {
 /// A few compiled pages kept around, oldest evicted first.
 ///
 /// A scene for a text page is a few thousand paths, so this is bounded by count rather than
-/// bytes; four pages covers the visible row plus the neighbours a scroll touches.
+/// bytes; four pages covers the visible row plus the neighbours a scroll touches. Image-heavy
+/// pages are bounded by their pixels too, because a full-resolution scan is 108 MB of RGBA
+/// (D38), so one deep-zoom page can take the whole budget.
+struct CachedScene {
+    scene: Arc<kitab_pdf_scene::PageScene>,
+    info: SceneInfo,
+}
+
 #[derive(Default)]
 struct SceneCache {
-    pages: HashMap<u32, Arc<kitab_pdf_scene::PageScene>>,
+    pages: HashMap<u32, CachedScene>,
     order: Vec<u32>,
+    image_bytes: usize,
 }
 
 const SCENE_CACHE_PAGES: usize = 4;
+/// Image pixels kept across the scene cache. A full-resolution scan is ~108 MB and a
+/// two-page spread keeps two of them alive; with the old 160 MB budget the two pages
+/// evicted each other on every tile request and each recompiled the 4k scan (~80 ms).
+/// Two full-resolution pages plus one preview fit in 256 MB, while four preview scans
+/// still do (D38, D40).
+const SCENE_CACHE_IMAGE_BYTES: usize = 256 << 20;
+
+impl SceneCache {
+    fn touch(&mut self, page: u32) {
+        self.order.retain(|entry| *entry != page);
+        self.order.push(page);
+    }
+
+    fn insert(&mut self, page: u32, scene: Arc<kitab_pdf_scene::PageScene>, info: SceneInfo) {
+        if let Some(old) = self.pages.remove(&page) {
+            self.image_bytes = self.image_bytes.saturating_sub(old.info.image_bytes);
+            self.order.retain(|entry| *entry != page);
+        }
+        self.image_bytes = self.image_bytes.saturating_add(info.image_bytes);
+        self.pages.insert(page, CachedScene { scene, info });
+        self.order.push(page);
+        while self.order.len() > SCENE_CACHE_PAGES
+            || (self.image_bytes > SCENE_CACHE_IMAGE_BYTES && self.order.len() > 1)
+        {
+            let oldest = self.order.remove(0);
+            if let Some(old) = self.pages.remove(&oldest) {
+                self.image_bytes = self.image_bytes.saturating_sub(old.info.image_bytes);
+            }
+        }
+    }
+}
 
 /// Per-item bounds of one page, computed on the first tile request.
 ///
@@ -1833,15 +2224,80 @@ fn tile_bounds(
     bounds
 }
 
-fn compiled_scene(doc: &Doc, page: u32) -> Result<Arc<kitab_pdf_scene::PageScene>, String> {
-    if let Ok(cache) = doc.scenes.lock()
-        && let Some(scene) = cache.pages.get(&page)
+/// Round image detail up to the next power-of-two tier.
+///
+/// Nearby zoom steps share a compiled scene, while small stand-ins and deep zooms can
+/// request their own resolution instead of being clamped to a fixed 2x..8x range.
+fn scene_detail(scale: f32) -> f32 {
+    DEFAULT_DETAIL * 2.0_f32.powf((scale.max(0.01) / DEFAULT_DETAIL).log2().ceil())
+}
+
+#[cfg(test)]
+fn compiled_scene(
+    doc: &Doc,
+    page: u32,
+    detail: f32,
+) -> Result<Arc<kitab_pdf_scene::PageScene>, String> {
+    compiled_scene_when(doc, page, detail, &|| true)?
+        .ok_or_else(|| "an unconditional scene compilation was cancelled".to_string())
+}
+
+fn compiled_scene_when(
+    doc: &Doc,
+    page: u32,
+    detail: f32,
+    check: &kitab_render_gpu::RenderCheck<'_>,
+) -> Result<Option<Arc<kitab_pdf_scene::PageScene>>, String> {
+    if !check() {
+        return Ok(None);
+    }
+    // Keep the lock through compilation: simultaneous tiles must share one decode,
+    // and a late low-detail request must never overwrite an upgraded scene.
+    let mut cache = doc
+        .scenes
+        .lock()
+        .map_err(|_| "scene cache lock is poisoned".to_string())?;
+    if !check() {
+        return Ok(None);
+    }
+    if let Some(reason) = doc
+        .unsupported_pages
+        .lock()
+        .map_err(|_| "page diagnostics lock is poisoned".to_string())?
+        .get(&page)
+        .copied()
     {
-        return Ok(scene.clone());
+        return Err(format!("native PDF page requires fallback: {reason}"));
+    }
+    if let Some(cached) = cache.pages.get(&page)
+        && (cached.info.scaled_images == 0 || cached.info.detail >= detail)
+    {
+        let scene = cached.scene.clone();
+        cache.touch(page);
+        return Ok(Some(scene));
     }
     let started = std::time::Instant::now();
-    let (scene, _skipped) = kitab_pdf_scene::device::compile_page(&doc.pdf, page as usize)
-        .map_err(|error| error.to_string())?;
+    let (scene, skipped, info) =
+        compile_page_at(&doc.pdf, page as usize, detail).map_err(|error| error.to_string())?;
+    if let Some(reason) = info
+        .diagnostics
+        .fallback_reason()
+        .or_else(|| (skipped != 0).then_some("unsupported drawing operation"))
+    {
+        doc.unsupported_pages
+            .lock()
+            .map_err(|_| "page diagnostics lock is poisoned".to_string())?
+            .insert(page, reason);
+        trace_gpu(&format!(
+            "compile page={page} rejected reason={reason} skipped={skipped} diagnostics={:?}",
+            info.diagnostics
+        ));
+        return if check() {
+            Err(format!("native PDF page requires fallback: {reason}"))
+        } else {
+            Ok(None)
+        };
+    }
     let elapsed = started.elapsed();
     if elapsed.as_millis() > 30
         && let Some(path) = std::env::var_os("KITAB_PDF_TRACE")
@@ -1852,26 +2308,51 @@ fn compiled_scene(doc: &Doc, page: u32) -> Result<Arc<kitab_pdf_scene::PageScene
             .append(true)
             .open(&path)
         {
-            let _ = writeln!(file, "compile page={page} in {elapsed:?}");
+            let _ = writeln!(
+                file,
+                "compile page={page} detail={detail:.2} images={} in {elapsed:?}",
+                info.scaled_images
+            );
         }
     }
     let scene = Arc::new(scene);
-    if let Ok(mut cache) = doc.scenes.lock() {
-        cache.pages.insert(page, scene.clone());
-        cache.order.push(page);
-        while cache.order.len() > SCENE_CACHE_PAGES {
-            let oldest = cache.order.remove(0);
-            cache.pages.remove(&oldest);
-        }
-    }
-    Ok(scene)
+    // A completed scene remains reusable even if its requesting view changed during
+    // interpretation. Only complete scenes enter the cache; no pixels are published here.
+    cache.insert(page, scene.clone(), info);
+    Ok(check().then_some(scene))
 }
-/// Whole-page renders above this many pixels are drawn smaller and scaled up.
-///
-/// A 40 MPix page at 4 bytes per pixel is a 160 MB buffer and tens of milliseconds, which the
-/// reader shows as a blank page while it renders. The UI switches to sharp 512 px tiles past
-/// 40 MPix anyway, so capping only trades a little softness for a frame that arrives.
+/// Whole-page stand-ins stay within both the pixel budget and the renderer's edge limit.
+/// Sharp tiles keep their requested scale and only their own dimensions count.
 const MAX_PAGE_PIXELS: f64 = 24_000_000.0;
+const MAX_PAGE_EDGE: u32 = 8192;
+
+fn within_page_budget(width: f64, height: f64) -> bool {
+    width <= f64::from(MAX_PAGE_EDGE)
+        && height <= f64::from(MAX_PAGE_EDGE)
+        && width * height <= MAX_PAGE_PIXELS
+}
+
+/// Scale and exact output dimensions for a whole-page stand-in.
+fn page_render_size(width: f64, height: f64, scale: f64) -> (f64, u16, u16) {
+    let mut scale = scale
+        .min(f64::from(MAX_PAGE_EDGE) / width)
+        .min(f64::from(MAX_PAGE_EDGE) / height)
+        .min((MAX_PAGE_PIXELS / (width * height)).sqrt());
+    loop {
+        let pixels_w = (width * scale).round().max(1.0) as u16;
+        let pixels_h = (height * scale).round().max(1.0) as u16;
+        if within_page_budget(f64::from(pixels_w), f64::from(pixels_h)) {
+            return (scale, pixels_w, pixels_h);
+        }
+        // Rounding each edge can add a few pixels beyond the area limit. Reduce
+        // the longer edge by one and derive a uniform scale before allocating.
+        scale = if pixels_w >= pixels_h {
+            f64::from(pixels_w - 1) / width
+        } else {
+            f64::from(pixels_h - 1) / height
+        };
+    }
+}
 /// See the mask shader in `kitab-render-gpu`: the power curve that darkens partial
 /// coverage of ink. `1.0` changes nothing; smaller values thicken thin strokes, the way
 /// Adobe's stem darkening does for unhinted text. `KITAB_PDF_TEXT_GAMMA` overrides it.
@@ -1899,40 +2380,35 @@ fn text_contrast(bgra: &mut [u8], ink: f32) {
     kitab_render_cpu::pixels::text_contrast(bgra, ink, text_contrast_gamma(), text_contrast_gain());
 }
 
-fn render_page_bitmap(scene: &kitab_pdf_scene::PageScene, scale: f64) -> Bitmap {
-    let width = f64::from(scene.width) * scale;
-    let height = f64::from(scene.height) * scale;
-    // The UI stretches whatever it gets to the page rectangle, so shrinking here is enough:
-    // scaling the picture back up would cost the memory this cap exists to avoid.
-    let scale = if width * height <= MAX_PAGE_PIXELS {
-        scale
-    } else {
-        scale * (MAX_PAGE_PIXELS / (width * height)).sqrt()
+fn render_page_bitmap(scene: &kitab_pdf_scene::PageScene, scale: f64, rotation: u16) -> Bitmap {
+    let (page_width, page_height, rotate) = rotated_page(scene, rotation);
+    let (scale, width, height) = page_render_size(page_width, page_height, scale);
+    let options = SceneOptions {
+        scale,
+        white_background: true,
     };
-    let width = ((f64::from(scene.width) * scale).round() as u32).max(1);
-    let height = ((f64::from(scene.height) * scale).round() as u32).max(1);
-    // The renderer writes straight into the buffer kitab receives, so no page-sized copy is
-    // made anywhere between the rasterizer and the texture upload.
-    let mut bgra = vec![0u8; width as usize * height as usize * 4];
-    kitab_render_cpu::native::render_into(
-        scene,
-        &SceneOptions {
-            scale,
-            white_background: true,
-        },
-        &mut bgra,
-    );
-    swap_red_blue(&mut bgra);
-    // A page of ink on paper gets the same coverage curve the GPU mask pass applies
-    // (D31): vello has no hinting, so unhinted stems land between pixels and a
-    // two-pixel stroke comes out as two 60 % grey ones. Without this the CPU fallback
-    // (and `KITAB_PDF_NO_GPU`) would look lighter than the GPU path for the same page.
+    let mut bitmap = if rotation % 360 == 0 {
+        // The usual path still writes straight into the buffer kitab receives.
+        let mut bgra = vec![0u8; usize::from(width) * usize::from(height) * 4];
+        kitab_render_cpu::native::render_into(scene, &options, &mut bgra);
+        swap_red_blue(&mut bgra);
+        Bitmap {
+            width: u32::from(width),
+            height: u32::from(height),
+            bgra,
+        }
+    } else {
+        into_bitmap(render_with_transform(
+            scene,
+            &options,
+            width,
+            height,
+            kitab_pdf_scene::kurbo::Affine::scale(scale) * rotate,
+        ))
+    };
+    // Match the GPU coverage curve for monochrome whole-page stand-ins.
     if let Some(ink) = scene.monochrome_ink() {
-        text_contrast(&mut bgra, ink);
+        text_contrast(&mut bitmap.bgra, ink);
     }
-    Bitmap {
-        width,
-        height,
-        bgra,
-    }
+    bitmap
 }

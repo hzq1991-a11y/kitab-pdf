@@ -6,11 +6,20 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Research archive renderer; the product uses native PageScene rendering only.
+hep = ["dep:kitab-hep", "dep:rayon"]
+
 [dependencies]
-kitab-hep.workspace = true
+kitab-hep = { workspace = true, optional = true }
 kitab-pdf-scene.workspace = true
 vello_cpu = { workspace = true, features = ["png", "multithreading"] }
-rayon = "1"
+rayon = { version = "1", optional = true }
 
 [dev-dependencies]
 hayro.workspace = true
+
+[[test]]
+name = "render_samples"
+required-features = ["hep"]
