@@ -30,8 +30,8 @@ from `../../../spike/kitab/crates/`. Nothing else in the tree expects `spike/` t
 exist.
 
 ```powershell
-git clone https://github.com/<owner>/kitab-pdf
-git clone https://github.com/<owner>/kitab  spike/kitab
+git clone https://github.com/hzq1991-a11y/kitab-pdf
+git clone https://github.com/hzq1991-a11y/kitab  spike/kitab
 git -C spike/kitab switch upgrade/kitab-1.10.0
 ```
 
