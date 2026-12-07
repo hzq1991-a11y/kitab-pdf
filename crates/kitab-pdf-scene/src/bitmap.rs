@@ -385,6 +385,135 @@ pub(crate) fn shrink_mask(
     )
 }
 
+/// One axis of a centre-aligned bilinear sample. Precompute horizontal maps once
+/// rather than doing divisions and bounds checks for every channel of every pixel.
+#[derive(Clone, Copy)]
+struct AxisSample {
+    low: usize,
+    high: usize,
+    weight: f64,
+}
+
+fn axis_samples(source: u32, output: u32) -> Vec<AxisSample> {
+    (0..output)
+        .map(|position| {
+            let at = ((f64::from(position) + 0.5) * f64::from(source) / f64::from(output) - 0.5)
+                .clamp(0.0, f64::from(source - 1));
+            let low = at.floor() as usize;
+            AxisSample {
+                low,
+                high: (low + 1).min(source as usize - 1),
+                weight: at - low as f64,
+            }
+        })
+        .collect()
+}
+
+fn sample_channel<const CHANNELS: usize>(
+    data: &[u8],
+    width: usize,
+    x: AxisSample,
+    y: AxisSample,
+    channel: usize,
+) -> u8 {
+    let at = |xx, yy| f64::from(data[(yy * width + xx) * CHANNELS + channel]);
+    let top = at(x.low, y.low) * (1.0 - x.weight) + at(x.high, y.low) * x.weight;
+    let bottom = at(x.low, y.high) * (1.0 - x.weight) + at(x.high, y.high) * x.weight;
+    (top * (1.0 - y.weight) + bottom * y.weight).round() as u8
+}
+
+/// MRC scans store low-frequency colour separately from fine text coverage. Never
+/// reduce that coverage to the colour grid: preserve the larger grid on *each*
+/// axis and interpolate the other plane onto it. The caller compensates the image
+/// matrix for the new dimensions, retaining a single quad and its edge coverage.
+fn higher_resolution_alpha<const CHANNELS: usize>(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    alpha: &[u8],
+    alpha_width: u32,
+    alpha_height: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if width == 0
+        || height == 0
+        || alpha_width == 0
+        || alpha_height == 0
+        || (alpha_width <= width && alpha_height <= height)
+    {
+        return None;
+    }
+    let source_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(CHANNELS)?;
+    let alpha_len = (alpha_width as usize).checked_mul(alpha_height as usize)?;
+    if source.len() != source_len || alpha.len() != alpha_len {
+        return None;
+    }
+    let out_width = width.max(alpha_width);
+    let out_height = height.max(alpha_height);
+    let row_bytes = (out_width as usize).checked_mul(4)?;
+    let output_len = row_bytes.checked_mul(out_height as usize)?;
+    // The CPU image resource has u16 dimensions; the scene cache's 256 MiB
+    // budget is checked only *after* compilation. Bound this new Cartesian grid
+    // before allocation (e.g. 65535x1 colour plus 1x65535 alpha is 16 GiB).
+    const MAX_FUSED_BYTES: usize = 256 * 1024 * 1024;
+    if out_width > u32::from(u16::MAX)
+        || out_height > u32::from(u16::MAX)
+        || output_len > MAX_FUSED_BYTES
+    {
+        return None;
+    }
+    let mut output: Vec<MaybeUninit<u8>> = Vec::new();
+    output.try_reserve_exact(output_len).ok()?;
+    // SAFETY: MaybeUninit permits uninitialized bytes; each row writes all slots.
+    unsafe { output.set_len(output_len) };
+    let color_x = axis_samples(width, out_width);
+    let color_y = axis_samples(height, out_height);
+    // The common case keeps the mask's exact grid, with no alpha resampling at all.
+    let exact_alpha = alpha_width == out_width && alpha_height == out_height;
+    let alpha_x = (!exact_alpha).then(|| axis_samples(alpha_width, out_width));
+    let alpha_y = (!exact_alpha).then(|| axis_samples(alpha_height, out_height));
+    let row = |y: usize, out: &mut [MaybeUninit<u8>]| {
+        for (x, pixel) in out.chunks_exact_mut(4).enumerate() {
+            let red = sample_channel::<CHANNELS>(source, width as usize, color_x[x], color_y[y], 0);
+            let (green, blue) = if CHANNELS == 1 {
+                (red, red)
+            } else {
+                (
+                    sample_channel::<CHANNELS>(source, width as usize, color_x[x], color_y[y], 1),
+                    sample_channel::<CHANNELS>(source, width as usize, color_x[x], color_y[y], 2),
+                )
+            };
+            let a = if exact_alpha {
+                alpha[y * out_width as usize + x]
+            } else {
+                sample_channel::<1>(
+                    alpha,
+                    alpha_width as usize,
+                    alpha_x.as_ref().unwrap()[x],
+                    alpha_y.as_ref().unwrap()[y],
+                    0,
+                )
+            };
+            write_packed(pixel, [red, green, blue, a]);
+        }
+    };
+    if let Some(pool) = pool_for_bitmap(out_width, out_height) {
+        pool.install(|| {
+            output
+                .par_chunks_mut(row_bytes)
+                .enumerate()
+                .for_each(|(y, out)| row(y, out))
+        });
+    } else {
+        output
+            .chunks_mut(row_bytes)
+            .enumerate()
+            .for_each(|(y, out)| row(y, out));
+    }
+    Some((assume_init_bytes(output), out_width, out_height))
+}
+
 /// Sample an alpha plane at the centre of an output pixel.  Hayro may decode an
 /// image mask at a different size from the colour plane; the PDF renderer maps
 /// both planes over the same image rectangle, so resample the mask in that
@@ -428,17 +557,25 @@ pub(crate) fn rgba_from_rgb_with_alpha(
     alpha: &[u8],
     alpha_width: u32,
     alpha_height: u32,
-) -> Vec<u8> {
+) -> Option<(Vec<u8>, u32, u32)> {
+    if alpha_width > width || alpha_height > height {
+        return higher_resolution_alpha::<3>(
+            source,
+            width,
+            height,
+            alpha,
+            alpha_width,
+            alpha_height,
+        );
+    }
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(3));
     let alpha_expected = (alpha_width as usize).checked_mul(alpha_height as usize);
-    let Some(expected) = expected else {
-        return rgba_from_rgb(source, width, height);
-    };
+    let expected = expected?;
     if source.len() != expected || alpha_expected != Some(alpha.len()) || width == 0 || height == 0
     {
-        return rgba_from_rgb(source, width, height);
+        return None;
     }
     let row_bytes = width as usize * 4;
     let mut output = uninit_bytes(row_bytes * height as usize);
@@ -468,7 +605,7 @@ pub(crate) fn rgba_from_rgb_with_alpha(
             rows(out, src, y as u32);
         }
     }
-    assume_init_bytes(output)
+    Some((assume_init_bytes(output), width, height))
 }
 
 /// Expand Luma8 into straight RGBA8 while applying an image alpha plane.
@@ -479,15 +616,23 @@ pub(crate) fn rgba_from_luma_with_alpha(
     alpha: &[u8],
     alpha_width: u32,
     alpha_height: u32,
-) -> Vec<u8> {
+) -> Option<(Vec<u8>, u32, u32)> {
+    if alpha_width > width || alpha_height > height {
+        return higher_resolution_alpha::<1>(
+            source,
+            width,
+            height,
+            alpha,
+            alpha_width,
+            alpha_height,
+        );
+    }
     let expected = (width as usize).checked_mul(height as usize);
     let alpha_expected = (alpha_width as usize).checked_mul(alpha_height as usize);
-    let Some(expected) = expected else {
-        return rgba_from_luma(source, width, height);
-    };
+    let expected = expected?;
     if source.len() != expected || alpha_expected != Some(alpha.len()) || width == 0 || height == 0
     {
-        return rgba_from_luma(source, width, height);
+        return None;
     }
     let row_bytes = width as usize * 4;
     let mut output = uninit_bytes(row_bytes * height as usize);
@@ -515,7 +660,7 @@ pub(crate) fn rgba_from_luma_with_alpha(
             rows(out, src, y as u32);
         }
     }
-    assume_init_bytes(output)
+    Some((assume_init_bytes(output), width, height))
 }
 
 #[cfg(test)]
@@ -525,19 +670,68 @@ mod tests {
     #[test]
     fn rgb_alpha_is_preserved_and_resampled_over_image_rect() {
         let rgb = [255, 0, 0, 0, 255, 0];
-        let exact = rgba_from_rgb_with_alpha(&rgb, 2, 1, &[0, 255], 2, 1);
+        let (exact, width, height) = rgba_from_rgb_with_alpha(&rgb, 2, 1, &[0, 255], 2, 1).unwrap();
+        assert_eq!((width, height), (2, 1));
         assert_eq!(exact, [255, 0, 0, 0, 0, 255, 0, 255]);
 
         // A one-pixel mask covers the whole image rectangle; both output pixels
         // must receive that alpha rather than silently becoming opaque.
-        let resized = rgba_from_rgb_with_alpha(&rgb, 2, 1, &[128], 1, 1);
+        let (resized, width, height) = rgba_from_rgb_with_alpha(&rgb, 2, 1, &[128], 1, 1).unwrap();
+        assert_eq!((width, height), (2, 1));
         assert_eq!(resized, [255, 0, 0, 128, 0, 255, 0, 128]);
     }
 
     #[test]
     fn luma_alpha_keeps_luma_and_handles_mismatched_dimensions() {
-        let rgba = rgba_from_luma_with_alpha(&[10, 240], 2, 1, &[0, 255], 2, 1);
+        let (rgba, width, height) =
+            rgba_from_luma_with_alpha(&[10, 240], 2, 1, &[0, 255], 2, 1).unwrap();
+        assert_eq!((width, height), (2, 1));
         assert_eq!(rgba, [10, 10, 10, 0, 240, 240, 240, 255]);
+    }
+
+    #[test]
+    fn fine_alpha_is_exact_while_rgb_uses_pixel_centres() {
+        let alpha = [0, 255, 64, 128, 192, 255, 0, 255];
+        let (rgba, width, height) =
+            rgba_from_rgb_with_alpha(&[255, 0, 0, 0, 0, 255], 2, 1, &alpha, 8, 1).unwrap();
+        assert_eq!((width, height), (8, 1));
+        let red = [255, 255, 223, 159, 96, 32, 0, 0];
+        let blue = [0, 0, 32, 96, 159, 223, 255, 255];
+        for (x, pixel) in rgba.chunks_exact(4).enumerate() {
+            assert_eq!(pixel, [red[x], 0, blue[x], alpha[x]]);
+        }
+    }
+
+    #[test]
+    fn crossing_grids_preserve_the_finer_axis_of_each_plane() {
+        let (rgba, width, height) =
+            rgba_from_luma_with_alpha(&[10, 20, 30, 40], 4, 1, &[0, 64, 128, 255], 1, 4).unwrap();
+        assert_eq!((width, height), (4, 4));
+        for (y, row) in rgba.chunks_exact(16).enumerate() {
+            for (x, pixel) in row.chunks_exact(4).enumerate() {
+                let color = [10, 20, 30, 40][x];
+                assert_eq!(pixel, [color, color, color, [0, 64, 128, 255][y]]);
+            }
+        }
+    }
+
+    #[test]
+    fn fine_alpha_parallel_rows_are_fully_initialized() {
+        let alpha: Vec<u8> = (0..1024 * 512).map(|i| (i % 251) as u8).collect();
+        let (rgba, width, height) =
+            rgba_from_luma_with_alpha(&[73], 1, 1, &alpha, 1024, 512).unwrap();
+        assert_eq!((width, height), (1024, 512));
+        assert_eq!(rgba.len(), alpha.len() * 4);
+        for (pixel, alpha) in rgba.chunks_exact(4).zip(alpha) {
+            assert_eq!(pixel, [73, 73, 73, alpha]);
+        }
+    }
+
+    #[test]
+    fn crossing_grids_are_bounded_before_rgba_allocation() {
+        let color = vec![17; 65535];
+        let alpha = vec![255; 65535];
+        assert!(rgba_from_luma_with_alpha(&color, 65535, 1, &alpha, 1, 65535).is_none());
     }
 
     #[test]

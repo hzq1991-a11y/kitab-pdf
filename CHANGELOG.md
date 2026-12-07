@@ -1,5 +1,39 @@
 # Changelog
 
+## v0.1.0-d54 — 2026-12-07
+
+Fine MRC mask detail survives scene compilation, and the fused image is
+measured against independent MuPDF.
+
+### Scanned covers keep their text strokes
+
+- A page whose colour plane is a small JPEG 2000 image and whose `/SMask` is a
+  much finer 1-bit JBIG2 mask — 3468×4937 against 289×412 on the reported
+  cover — used to be fused on the colour grid. The mask was sampled at up to
+  2×2 points per output pixel, turning 17,121,516 mask samples into 119,068.
+  Thin strokes were gone before any renderer saw them; a higher decode
+  resolution or the area prefilter could not bring them back.
+- Fusion now takes the larger grid on each axis, resamples the colour plane
+  onto it, and copies mask samples point for point when the grids coincide.
+  The image matrix is compensated by the size ratio, so the page rectangle,
+  rotation and shear are unchanged, and rows still come from the existing
+  bitmap pool.
+- Against independent MuPDF on that cover the page-mean error falls from 1.783
+  to 0.705 (0–255 levels), and the publisher imprint crop from 20.384 to
+  5.688. GPU whole-page and tile payloads agree within 1 level; the CPU and GPU
+  agree within 0.302 mean.
+- The fused RGBA must fit 256 MiB and each side must fit `u16`; the allocation
+  is refused before it happens. A missing callback or a failed fusion marks the
+  page failed, so the router refuses the cache and renders that request with
+  MuPDF rather than caching a degraded page.
+- Cost: one such page carries about 70 MB instead of 0.4 MB, so fewer pages fit
+  the byte-budgeted scene cache; pages over the budget fall back whole-page.
+- Tests: `mrc_image_masks.rs` covers gray and RGB fine masks on one or both
+  axes, inverted masks, an all-opaque mask that stays byte-identical to the
+  no-mask control, Area and bilinear tiles, the oversized-page rejection, and
+  the GPU payload. Product suite 292 passed; examples check and release build
+  both status 0.
+
 ## v0.1.0-d51 — 2026-12-07
 
 Two display settings surfaced through `kitab-ui`, an area prefilter for reduced

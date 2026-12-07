@@ -839,39 +839,54 @@ impl SceneDevice {
                     });
                     return;
                 }
+                let mut recorded = false;
                 raster.with_rgba(
                     |data, alpha| {
-                        let (width, height) = (data.width(), data.height());
+                        let (color_width, color_height) = (data.width(), data.height());
                         let (scale_x, scale_y) = data.scale_factors();
-                        let rgba = match data {
+                        let Some((rgba, width, height)) = (match data {
                             hayro::hayro_interpret::ImageData::Rgb(rgb) => match alpha.as_ref() {
                                 Some(mask) => rgba_from_rgb_with_alpha(
                                     &rgb.data,
-                                    width,
-                                    height,
+                                    color_width,
+                                    color_height,
                                     &mask.data,
                                     mask.width,
                                     mask.height,
                                 ),
-                                None => rgba_from_rgb(&rgb.data, width, height),
+                                None => Some((
+                                    rgba_from_rgb(&rgb.data, color_width, color_height),
+                                    color_width,
+                                    color_height,
+                                )),
                             },
                             hayro::hayro_interpret::ImageData::Luma(luma) => match alpha.as_ref() {
                                 Some(mask) => rgba_from_luma_with_alpha(
                                     &luma.data,
-                                    width,
-                                    height,
+                                    color_width,
+                                    color_height,
                                     &mask.data,
                                     mask.width,
                                     mask.height,
                                 ),
-                                None => rgba_from_luma(&luma.data, width, height),
+                                None => Some((
+                                    rgba_from_luma(&luma.data, color_width, color_height),
+                                    color_width,
+                                    color_height,
+                                )),
                             },
+                        }) else {
+                            return;
                         };
-                        // Hayro's renderer applies these factors after decoding: they account
-                        // for incorrect PDF image metadata and for a lower-resolution decode.
-                        // Keep the same page rectangle when storing the fused RGBA image.
+                        // Preserve both the decoder's metadata correction and the
+                        // image rectangle when fine MRC coverage enlarges the RGBA grid.
+                        // This scales the affine columns, retaining rotation/shear and
+                        // translation. No mask samples are thrown away at compile time.
                         let m = (props.transform
-                            * Affine::scale_non_uniform(f64::from(scale_x), f64::from(scale_y)))
+                            * Affine::scale_non_uniform(
+                                f64::from(scale_x) * f64::from(color_width) / f64::from(width),
+                                f64::from(scale_y) * f64::from(color_height) / f64::from(height),
+                            ))
                         .as_coeffs();
                         self.push(Item::Image {
                             width,
@@ -886,9 +901,14 @@ impl SceneDevice {
                                 m[5] as f32,
                             ],
                         });
+                        recorded = true;
                     },
                     None,
                 );
+                if !recorded {
+                    self.diagnostics.failed_images += 1;
+                    self.skipped += 1;
+                }
             }
             // Stencil (image mask) paints: the mask is 1-bit coverage and the paint is a
             // solid colour, so the page draws it as a solid image with the coverage as alpha.
