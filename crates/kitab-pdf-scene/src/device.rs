@@ -630,6 +630,14 @@ impl<'a> Device<'a> for SceneDevice {
         draw_mode: &DrawMode,
     ) {
         if matches!(draw_mode, DrawMode::Invisible) {
+            // Tr 3 paints nothing, but Tr 7 builds the page clip from these same
+            // outlines before the interpreter reports the run as invisible. A
+            // wrong glyph would silently clip every later operation.
+            for glyph in glyph_run.glyphs() {
+                if let Glyph::Outline(outline) = &**glyph {
+                    self.diagnostics.observe_invisible_outline(outline);
+                }
+            }
             return;
         }
         // Record what this run paints for the text-knockout gate in

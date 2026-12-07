@@ -571,7 +571,11 @@ fn set_image_paint(
         image: vello_cpu::ImageSource::Pixmap(std::sync::Arc::new(pixmap)),
         sampler: vello_cpu::peniko::ImageSampler::default()
             .with_extend(vello_cpu::peniko::Extend::Pad)
-            .with_quality(vello_cpu::peniko::ImageQuality::Medium),
+            .with_quality(if kitab_pdf_scene::sampling::nearest() {
+                vello_cpu::peniko::ImageQuality::Low
+            } else {
+                vello_cpu::peniko::ImageQuality::Medium
+            }),
     };
     // The scene matrix maps image pixels onto the page, which is exactly the paint
     // transform the sampler wants; vello composes it with the current CTM itself.

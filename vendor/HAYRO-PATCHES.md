@@ -6,6 +6,37 @@ upgrading the upstream crates. The bridge and downstream regression fixtures are
 part of the contract; replacing the vendor directories alone can restore missing
 text or incorrect compositing while still compiling.
 
+## Ambiguous embedded TrueType cmap ordering (D49)
+
+- `hayro-font/src/program/cmap.rs` checks format-4 start/end ordering for each
+  actual encoding record. Duplicate, overlapping, unsorted or reversed segments
+  are unsafe for binary lookup, as are truncated segment arrays. Scans are lazy
+  and cached per subtable offset: only a record a lookup actually consults spends
+  the shared 65,536-segment budget, so a huge unselected record cannot force a
+  valid page to fall back. Budget exhaustion is itself reported unsafe.
+- A DMAP delta is the first mapping read-fonts consults for a matching cmap
+  record, so an ambiguous delta marks that record unsafe even when the cmap
+  subtable is well ordered. Unrelated or well-ordered deltas change nothing.
+- Simple embedded TrueType code lookup retains whether it actually consulted an
+  unsafe record, including unsuccessful lookups. `OutlineGlyph::has_ambiguous_cmap`
+  passes that fact to `SceneDiagnostics::ambiguous_cmap_glyphs`. The existing scene
+  cache gate rejects the page with `ambiguous embedded font cmap`; RoutingEngine
+  uses independent MuPDF on the same request, including the first shared request.
+- Clipping-only text (Tr 7) paints nothing but builds the page clip from the same
+  outlines before the interpreter reports `DrawMode::Invisible`. Invisible runs
+  therefore contribute the cmap signal (and nothing else) so a wrong clip cannot
+  be cached; invisible text is not treated as missing ink.
+- Font bytes, glyph IDs and Unicode mappings are unchanged. Safe records skipped
+  after an earlier successful lookup do not trigger refusal; embedded CID fonts
+  using direct CID-to-GID mapping do not consult this cmap. Do not replace this
+  signal with load failure: that can silently select a standard substitute font.
+- Do not normalize all malformed tables to first-segment-wins without a new
+  independent oracle: the complete HEPR duplicate fixture agrees with that rule,
+  but the complete unsorted/overlapping fixture does not under product MuPDF.
+- Complete downstream regressions are engine `font_format4_oracle` and scene
+  `text_semantics` (Type1/Type3 ToUnicode placeholder CIDSystemInfo). The latter
+  needs no parser change: invalid optional metadata was already ignored.
+
 ## Character source lengths and substitution
 
 - `hayro-cmap/src/lib.rs` and `parse.rs` retain source byte lengths in BF mappings,

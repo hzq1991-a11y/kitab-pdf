@@ -145,6 +145,13 @@ impl TrueTypeFont {
         }
     }
 
+    pub(crate) fn has_ambiguous_cmap(&self, code: u8) -> bool {
+        match &self.kind {
+            Kind::Embedded(e) => e.code_to_glyph[code as usize].1,
+            Kind::Standard(_) => false,
+        }
+    }
+
     pub(crate) fn glyph_width(&self, code: u8) -> f32 {
         match &self.kind {
             Kind::Embedded(e) => e.glyph_width(code),
@@ -187,7 +194,9 @@ struct EmbeddedKind {
     font_flags: Option<FontFlags>,
     encoding: Encoding,
     differences: FxHashMap<u8, String>,
-    code_to_glyph: Box<[GlyphId; 256]>,
+    // Preserve the selected ID and whether its lookup consulted unsafe cmap
+    // ordering. Even a nonzero valid glyph can be the wrong visible character.
+    code_to_glyph: Box<[(GlyphId, bool); 256]>,
     /// PostScript name from the PDF.
     postscript_name: Option<String>,
     is_zapf_dingbats: bool,
@@ -221,7 +230,7 @@ impl EmbeddedKind {
             missing_width,
             font_flags,
             encoding,
-            code_to_glyph: Box::new([GlyphId::NOTDEF; 256]),
+            code_to_glyph: Box::new([(GlyphId::NOTDEF, false); 256]),
             postscript_name,
             is_zapf_dingbats,
         };
@@ -252,23 +261,32 @@ impl EmbeddedKind {
     }
 
     fn map_code(&self, code: u8) -> GlyphId {
-        self.code_to_glyph[code as usize]
+        self.code_to_glyph[code as usize].0
     }
 
-    fn lookup_glyph(&self, code: u8, subtables: &[CmapSubtable<'_>]) -> GlyphId {
+    fn lookup_glyph(&self, code: u8, subtables: &[CmapSubtable<'_>]) -> (GlyphId, bool) {
         // Some PDFs mistakenly embed an OpenType font with CFF outlines.
         if self.base_font.has_cff_outlines() {
-            return self
-                .code_to_name(code)
-                .and_then(|name| self.base_font.glyph_by_name(name))
-                .unwrap_or(GlyphId::NOTDEF);
+            return (
+                self.code_to_name(code)
+                    .and_then(|name| self.base_font.glyph_by_name(name))
+                    .unwrap_or(GlyphId::NOTDEF),
+                false,
+            );
         }
 
         let mut glyph = None;
+        let mut ambiguous_cmap = false;
+        let mut map = |subtable: &CmapSubtable<'_>, code| {
+            // Record attempted lookups, including failures: an incorrect None
+            // can silently select a later subtable or a glyph-name substitute.
+            ambiguous_cmap |= subtable.has_ambiguous_cmap();
+            subtable.map(code)
+        };
 
         if self.is_non_symbolic() {
             let Some(lookup) = self.code_to_name(code) else {
-                return GlyphId::NOTDEF;
+                return (GlyphId::NOTDEF, false);
             };
 
             for subtable in subtables {
@@ -278,7 +296,7 @@ impl EmbeddedKind {
                             .map(|n| n.to_string())
                             .or_else(|| unicode_from_name(lookup).map(|n| n.to_string()))
                             .and_then(|n| n.chars().next())
-                            .and_then(|c| subtable.map(u32::from(c)))
+                            .and_then(|c| map(subtable, u32::from(c)))
                             .filter(|g| *g != GlyphId::NOTDEF)
                     });
                 }
@@ -289,7 +307,7 @@ impl EmbeddedKind {
                     glyph = glyph.or_else(|| {
                         mac_os_roman::get_inverse(lookup)
                             .or_else(|| mac_roman::get_inverse(lookup))
-                            .and_then(|c| subtable.map(u32::from(c)))
+                            .and_then(|c| map(subtable, u32::from(c)))
                             .filter(|g| *g != GlyphId::NOTDEF)
                     });
                 }
@@ -309,7 +327,7 @@ impl EmbeddedKind {
                 {
                     for offset in [0x0000_u32, 0xF000, 0xF100, 0xF200] {
                         glyph = glyph
-                            .or_else(|| subtable.map(u32::from(code) + offset))
+                            .or_else(|| map(subtable, u32::from(code) + offset))
                             .filter(|g| *g != GlyphId::NOTDEF);
                     }
                 } else if matches!(
@@ -318,13 +336,13 @@ impl EmbeddedKind {
                 ) && subtable.encoding_id() == 0
                 {
                     glyph = glyph
-                        .or_else(|| subtable.map(u32::from(code)))
+                        .or_else(|| map(subtable, u32::from(code)))
                         .filter(|g| *g != GlyphId::NOTDEF);
                 }
             }
         }
 
-        glyph.unwrap_or(GlyphId::NOTDEF)
+        (glyph.unwrap_or(GlyphId::NOTDEF), ambiguous_cmap)
     }
 
     fn glyph_width(&self, code: u8) -> f32 {

@@ -41,6 +41,11 @@ pub(crate) fn decode_scaled(
     matrix: &[f32; 6],
     detail: f32,
 ) -> Option<ScaledJpeg> {
+    // Infinite detail is the explicit source-resolution mode. It takes precedence
+    // over the diagnostic environment override as well as automatic DCT scaling.
+    if detail == f32::INFINITY {
+        return None;
+    }
     let setting = std::env::var("KITAB_PDF_JPEG_SCALE").ok();
     if setting.as_deref() == Some("0") || width == 0 || height == 0 || !plain_jpeg(stream) {
         return None;

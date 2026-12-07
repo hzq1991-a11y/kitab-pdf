@@ -1,5 +1,61 @@
 # Changelog
 
+## v0.1.0-d51 — 2026-12-07
+
+Two display settings surfaced through `kitab-ui`, an area prefilter for reduced
+images, and a guard for ambiguous embedded cmaps.
+
+### Tab width and PDF image settings
+
+- Settings › Appearance › Tabs gains **Maximum tab width**: 80, 120, 160, 220
+  (default), 280 or 360 logical pixels. At 80 px a tab drops its file icon and
+  marks the open document by colouring its name instead.
+- Settings › Reading › PDF image rendering gains **Decode resolution**
+  (automatic / high / original) and **Image scaling** (nearest neighbour /
+  smooth / antialiased). Smooth and nearest are the existing bilinear and
+  sampling paths; *original* decodes the source pixels instead of the preview
+  resolution the JPEG path normally picks, and *antialiased* averages the source
+  pixels each page pixel covers before sampling.
+- The antialiased path is a scene rewrite, not a different sampler, so it
+  applies to the CPU and GPU renderers alike, tiles included. It accepts images
+  stored rotated by 90° — the common case for scanned books — and falls back to
+  bilinear for sheared or non-uniformly scaled images, and when enlarging.
+- Measured on a real 4412×6126 scan reduced to 386×278, against an ideal
+  equal-area reduction: mean difference 7.10 (smooth) versus 0.69 (antialiased);
+  gradient energy 35.9 versus 25.9 against 26.9 for the ideal. Cost per page:
+  12.4 → 14.7 ms with automatic decoding, 40.8 → 47.6 ms at original resolution.
+- Changing either setting bumps a revision on
+  `PdfSceneEngine::set_image_render_settings`, which invalidates compiled
+  scenes, tiles and completed GPU pages and cancels superseded requests. Pages
+  routed to the MuPDF fallback keep that engine's defaults.
+
+### Ambiguous embedded format 4 cmaps (D50)
+
+- Embedded TrueType fonts whose format 4 cmap has duplicate or out-of-order
+  overlapping segments previously produced valid-looking but wrong glyph ids.
+  The cmap reader now detects the records that actually take part in a lookup —
+  including read-fonts' DMAP fast path — and the page reports
+  `ambiguous embedded font cmap` and routes to MuPDF instead of caching wrong
+  glyphs. CID fonts and CFF faces do not use that cmap and are unaffected.
+
+### Gates
+
+- `kitab-engine-pdf` product suite 281 passed (254 at d48), `kitab-ui` /
+  `kitab-core` 217 (208), plus the examples check and the release build.
+- New regression `crates/kitab-engine-pdf/tests/image_settings.rs` opens the
+  shared D3D12 texture on an independent device and checks pixels, cache hits
+  and tiles for every setting combination; `crates/kitab-engine-pdf/tests/font_format4_oracle.rs`
+  builds eleven self-contained PDFs for the cmap cases.
+
+### Release binaries
+
+- `kitab-pdf-app.exe`: 51,062,240 bytes, SHA-256
+  `EC91033201E8B8D39F45D7202DAD48F8DB48694C8457900950271B73A244E5C7`
+- `kitab_shell.dll`: 336,864 bytes, SHA-256
+  `8E6DED1FF8C8C216D623054C016688EDB2DA1413CD5C1BB90D6E0E7C0877F727`
+- `kitab-pdf-app.zip`: 21,830,576 bytes, SHA-256
+  `FA767C607B1215E45190D197FDB527A6C478C66A9C6FF29E18A8C795E28A9D68`
+
 ## v0.1.0-d48 — 2026-12-05
 
 First public snapshot of the native PDF engine and the Kitab fork it plugs into.

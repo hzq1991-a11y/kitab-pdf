@@ -11,12 +11,14 @@
 
 use kurbo::{Affine, BezPath, Rect, Shape};
 
+mod area;
 mod bitmap;
 mod clips;
 pub mod device;
 pub mod diagnostics;
 mod fonts;
 mod jpeg;
+pub mod sampling;
 pub mod text;
 
 pub use hayro::hayro_syntax;
@@ -223,7 +225,7 @@ pub enum Item {
         height: u32,
         /// Straight RGBA8 rows.
         rgba: Vec<u8>,
-        /// Matrix mapping the unit square onto the page.
+        /// Matrix mapping image pixel coordinates onto the page.
         matrix: [f32; 6],
     },
     /// Intersect the clip with a page-space path using its PDF winding rule.

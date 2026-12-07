@@ -899,7 +899,11 @@ fn image_brush_from_pixels(width: u32, height: u32, pixels: Vec<u8>) -> ImageBru
         image,
         sampler: ImageSampler::default()
             .with_extend(Extend::Pad)
-            .with_quality(ImageQuality::Medium),
+            .with_quality(if kitab_pdf_scene::sampling::nearest() {
+                ImageQuality::Low
+            } else {
+                ImageQuality::Medium
+            }),
     }
 }
 

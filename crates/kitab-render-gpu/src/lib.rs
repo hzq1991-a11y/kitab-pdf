@@ -268,9 +268,12 @@ fn build_chunks(
         return Ok(Vec::new());
     }
     let started = std::time::Instant::now();
+    let nearest = kitab_pdf_scene::sampling::nearest();
     let build = |&rect| -> Result<_> {
         check_current(check)?;
-        let scene = build_chunk(page, scale, rect, bounds);
+        let scene = kitab_pdf_scene::sampling::with_nearest(nearest, || {
+            build_chunk(page, scale, rect, bounds)
+        });
         check_current(check)?;
         Ok(scene)
     };

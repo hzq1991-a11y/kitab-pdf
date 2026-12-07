@@ -18,6 +18,8 @@ pub struct SceneDiagnostics {
     pub missing_glyphs: usize,
     /// A visible Unicode character produced no outline geometry.
     pub empty_visible_outlines: usize,
+    /// Glyph selection consulted ambiguous embedded TrueType cmap ordering.
+    pub ambiguous_cmap_glyphs: usize,
     /// No Unicode mapping is available; this does not imply a rendering failure.
     pub unmapped_glyphs: usize,
     /// A Type3 CharProc was missing or could not be decoded.
@@ -43,6 +45,7 @@ impl SceneDiagnostics {
 
     pub fn observe_outline(&mut self, glyph: &OutlineGlyph, outline: &BezPath) {
         self.outline_glyphs += 1;
+        self.ambiguous_cmap_glyphs += usize::from(glyph.has_ambiguous_cmap());
         let visible = match glyph.as_unicode() {
             Some(BfString::Char(ch)) => Some(is_visible_character(ch)),
             Some(BfString::String(text)) => Some(text.chars().any(is_visible_character)),
@@ -59,11 +62,19 @@ impl SceneDiagnostics {
         }
     }
 
+    /// A clipping-only show (Tr 7) paints nothing but still clips later
+    /// operations with these outlines. Only the cmap-ordering signal applies:
+    /// invisible text is not missing ink, so it must not fail that check.
+    pub fn observe_invisible_outline(&mut self, glyph: &OutlineGlyph) {
+        self.ambiguous_cmap_glyphs += usize::from(glyph.has_ambiguous_cmap());
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.outline_glyphs += other.outline_glyphs;
         self.type3_glyphs += other.type3_glyphs;
         self.missing_glyphs += other.missing_glyphs;
         self.empty_visible_outlines += other.empty_visible_outlines;
+        self.ambiguous_cmap_glyphs += other.ambiguous_cmap_glyphs;
         self.unmapped_glyphs += other.unmapped_glyphs;
         self.failed_type3_glyphs += other.failed_type3_glyphs;
         self.unavailable_fonts += other.unavailable_fonts;
@@ -76,6 +87,8 @@ impl SceneDiagnostics {
     pub fn fallback_reason(&self) -> Option<&'static str> {
         if self.unavailable_fonts != 0 {
             Some("unavailable font")
+        } else if self.ambiguous_cmap_glyphs != 0 {
+            Some("ambiguous embedded font cmap")
         } else if self.missing_glyphs != 0 || self.empty_visible_outlines != 0 {
             Some("missing glyph outline")
         } else if self.failed_type3_glyphs != 0 {
@@ -133,6 +146,22 @@ mod tests {
         assert_eq!(
             counts.fallback_reason(),
             Some("invalid Type3 glyph program")
+        );
+    }
+
+    #[test]
+    fn ambiguous_cmap_in_a_child_scene_requires_independent_rendering() {
+        let mut counts = SceneDiagnostics::default();
+        counts.merge(SceneDiagnostics {
+            outline_glyphs: 3,
+            ambiguous_cmap_glyphs: 2,
+            ..Default::default()
+        });
+        assert_eq!(counts.ambiguous_cmap_glyphs, 2);
+        assert_eq!(counts.missing_glyphs, 0);
+        assert_eq!(
+            counts.fallback_reason(),
+            Some("ambiguous embedded font cmap")
         );
     }
 }

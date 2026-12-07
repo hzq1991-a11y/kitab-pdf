@@ -444,6 +444,18 @@ impl OutlineGlyph {
         self.id
     }
 
+    /// Whether selecting this glyph consulted an ambiguous embedded format 4 cmap.
+    ///
+    /// The glyph can have a valid nonzero ID and still be the wrong character.
+    /// Consumers must use an independent renderer instead of caching its artwork.
+    /// Embedded CID fonts that select IDs directly do not consult this cmap.
+    pub fn has_ambiguous_cmap(&self) -> bool {
+        match &self.font {
+            OutlineFont::TrueType(font) => font.has_ambiguous_cmap(self.char_code as u8),
+            _ => false,
+        }
+    }
+
     /// Get the original character code that selected this glyph.
     pub fn char_code(&self) -> u32 {
         self.char_code

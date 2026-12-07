@@ -1,5 +1,170 @@
 //! Deep-zoom CPU geometry, detail upgrades, and shared scene compilation.
 
+#[test]
+fn image_settings_revision_invalidates_even_source_resolution_scenes() {
+    let doc = fixture_doc();
+    let first = compiled_scene_with_settings_when(&doc, 0, 1.0, 0, &|| true)
+        .unwrap()
+        .unwrap();
+    let second = compiled_scene_with_settings_when(&doc, 0, 1.0, 9, &|| true)
+        .unwrap()
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    let cache = doc.scenes.lock().unwrap();
+    assert_eq!(cache.image_settings, 9);
+    assert_eq!(cache.pages[&0].info.detail, 2.0);
+}
+
+#[test]
+fn settings_updates_do_not_wait_for_scene_or_gpu_locks_and_avoid_aba() {
+    let engine = PdfSceneEngine::new();
+    let doc = fixture_doc();
+    let _scenes = doc.scenes.lock().unwrap();
+    let _gpu = engine.gpu.lock().unwrap();
+    let initial = engine.image_settings.load(Ordering::Acquire);
+    engine.set_image_render_settings(ImageRenderSettings {
+        decode: ImageDecodeQuality::High,
+        scaling: ImageScaling::Nearest,
+    });
+    let high = engine.image_settings.load(Ordering::Acquire);
+    assert_ne!(initial, high);
+    assert_eq!(image_detail(4.0, high), 8.0);
+    assert_ne!(high & 4, 0);
+    engine.set_image_render_settings(ImageRenderSettings::default());
+    let restored = engine.image_settings.load(Ordering::Acquire);
+    assert_ne!(
+        initial, restored,
+        "returning to defaults must not revive old requests"
+    );
+    engine.set_image_render_settings(ImageRenderSettings::default());
+    assert_eq!(engine.image_settings.load(Ordering::Acquire), restored);
+    assert_eq!(image_detail(4.0, 2), f32::INFINITY);
+}
+
+#[test]
+fn cancelled_old_settings_cannot_replace_the_new_scene_cache() {
+    let doc = fixture_doc();
+    let latest = compiled_scene_with_settings_when(&doc, 0, 1.0, 9, &|| true)
+        .unwrap()
+        .unwrap();
+    assert!(
+        compiled_scene_with_settings_when(&doc, 0, 1.0, 0, &|| false)
+            .unwrap()
+            .is_none()
+    );
+    let cache = doc.scenes.lock().unwrap();
+    assert_eq!(cache.image_settings, 9);
+    assert!(Arc::ptr_eq(&cache.pages[&0].scene, &latest));
+}
+
+#[test]
+fn nearest_and_bilinear_produce_distinct_image_pixels() {
+    let page = PageScene {
+        width: 16.0,
+        height: 8.0,
+        items: vec![Item::Image {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+            matrix: [8.0, 0.0, 0.0, 8.0, 0.0, 0.0],
+        }],
+    };
+    let nearest =
+        kitab_pdf_scene::sampling::with_nearest(true, || render_page_bitmap(&page, 1.0, 0));
+    let linear =
+        kitab_pdf_scene::sampling::with_nearest(false, || render_page_bitmap(&page, 1.0, 0));
+    let n = pixel(&nearest, 7, 4);
+    let b = pixel(&linear, 7, 4);
+    assert!(
+        n[0] == 0 || n[2] == 0,
+        "nearest preserves a source colour: {n:?}"
+    );
+    assert!(
+        b[0] > 0 && b[2] > 0,
+        "bilinear blends adjacent colours: {b:?}"
+    );
+    assert_ne!(nearest.bgra, linear.bgra);
+}
+
+#[test]
+fn area_scan_tiles_match_whole_page_and_preserve_the_mean() {
+    let mut rgba = Vec::new();
+    for y in 0..64 {
+        for x in 0..128 {
+            let c = if (x + y) % 2 == 0 { 0 } else { 255 };
+            rgba.extend_from_slice(&[c, c, c, 255]);
+        }
+    }
+    let page = PageScene {
+        width: 128.0,
+        height: 64.0,
+        items: vec![Item::Image {
+            width: 128,
+            height: 64,
+            rgba,
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        }],
+    };
+    let filtered = kitab_pdf_scene::sampling::area_scene(&page, 0.25);
+    let whole = render_page_bitmap(&filtered, 0.25, 0);
+    for (x, y, w, h) in [
+        (0, 0, 7, 16),
+        (7, 0, 11, 16),
+        (18, 0, 14, 16),
+        (3, 5, 19, 7),
+    ] {
+        let tile = render_tile_bitmap(&filtered, 0.25, 0, TilePx { x, y, w, h }).unwrap();
+        for row in 0..h {
+            for col in 0..w {
+                assert_eq!(pixel(&tile, col, row), pixel(&whole, x + col, y + row));
+                let colour = pixel(&tile, col, row);
+                assert!((127..=129).contains(&colour[0]), "{colour:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_change_cancels_a_request_waiting_on_scene_compilation() {
+    let engine = PdfSceneEngine::new();
+    let doc = fixture_doc();
+    let old = engine.image_settings.load(Ordering::Acquire);
+    let scenes = doc.scenes.lock().unwrap();
+    let (send, entered) = std::sync::mpsc::channel();
+    let send = Mutex::new(Some(send));
+    let result = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            compiled_scene_with_settings_when(&doc, 0, 1.0, old, &|| {
+                if let Some(send) = send.lock().unwrap().take() {
+                    send.send(()).unwrap();
+                }
+                engine.image_settings.load(Ordering::Acquire) == old
+            })
+        });
+        let notified = entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        engine.set_image_render_settings(ImageRenderSettings {
+            decode: ImageDecodeQuality::Full,
+            scaling: ImageScaling::Area,
+        });
+        drop(scenes);
+        let result = pending.join().unwrap();
+        assert!(notified);
+        result
+    });
+    assert!(result.unwrap().is_none());
+    assert!(doc.scenes.lock().unwrap().pages.is_empty());
+    let current = engine.image_settings.load(Ordering::Acquire);
+    compiled_scene_with_settings_when(&doc, 0, 1.0, current, &|| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        doc.scenes.lock().unwrap().pages[&0].info.detail,
+        f32::INFINITY
+    );
+}
+
 use super::*;
 use kitab_core::TilePx;
 use kitab_pdf_scene::kurbo::{Rect, Shape};

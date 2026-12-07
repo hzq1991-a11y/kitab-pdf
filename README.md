@@ -30,8 +30,8 @@ Validated by the repository's own test suites (release profile):
 
 | Suite | Tests | What it covers |
 |---|---|---|
-| `kitab-engine-pdf` (product) | 254 | engine trait, routing, tiles, GPU path, caches, compositing |
-| `kitab-ui` / `kitab-core` | 208 | the shell the engine plugs into |
+| `kitab-engine-pdf` (product) | 281 | engine trait, routing, tiles, GPU path, caches, compositing, image settings |
+| `kitab-ui` / `kitab-core` | 217 | the shell the engine plugs into |
 | `kitab-hep` | 7 | legacy HEP container path |
 | targeted rendering oracles | 32 | per-feature comparison against MuPDF |
 

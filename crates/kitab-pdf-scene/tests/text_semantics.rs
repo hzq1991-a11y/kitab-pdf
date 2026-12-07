@@ -278,3 +278,72 @@ fn colored_type3_without_declared_bounds_uses_charproc_geometry() {
     assert!((actual.x1 - expected.x1).abs() < 0.001);
     assert!((actual.y1 - expected.y1).abs() < 0.001);
 }
+
+#[test]
+fn malformed_tounicode_system_info_keeps_text_and_identical_artwork() {
+    // HEPR 0.2.5 compatibility case: ToUnicode maps character codes to text;
+    // its placeholder CIDSystemInfo must not suppress text or font artwork.
+    // Exercise both the CMap program and its PDF stream dictionary, including
+    // Type3 fonts used by the original DGN exporter report.
+    let metadata = [
+        "<< /Registry (Adobe) /Ordering (UCS) /Supplement 0 >>",
+        "3 dict dup begin /Registry null def /Ordering null def /Supplement null def end",
+        "<< /Registry 3 /Ordering false /Supplement /bad >>",
+    ];
+    for type3 in [false, true] {
+        let font = if type3 {
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 600 700] \
+             /FontMatrix [.001 0 0 .001 0 0] /CharProcs << /A 5 0 R >> \
+             /Encoding << /Type /Encoding /Differences [65 /A] >> \
+             /FirstChar 65 /LastChar 65 /Widths [600] /Resources << >> \
+             /ToUnicode 4 0 R >>"
+        } else {
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+             /Encoding /WinAnsiEncoding /ToUnicode 4 0 R >>"
+        };
+        let mut reference = None;
+        for info in metadata {
+            for stream_metadata in [
+                "",
+                "/CIDSystemInfo << /Registry null /Ordering null /Supplement null >>",
+            ] {
+                let data = format!(
+                    "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+                     /CIDSystemInfo {info} def /CMapName /MetadataProbe def /CMapType 2 def \
+                     1 begincodespacerange <00> <FF> endcodespacerange \
+                     1 beginbfchar <41> <0035> endbfchar \
+                     endcmap CMapName currentdict /CMap defineresource pop end end"
+                );
+                let mut extra = vec![
+                    format!(
+                        "<< /Length {} {stream_metadata} >>\nstream\n{data}\nendstream",
+                        data.len(),
+                    )
+                    .into_bytes(),
+                ];
+                if type3 {
+                    extra.push(stream("600 0 0 0 600 700 d1 0 0 400 700 re f"));
+                }
+                let pdf = document(
+                    &["0.1 0.3 0.7 rg BT /F1 40 Tf 50 100 Td (A) Tj ET".into()],
+                    font,
+                    &extra,
+                );
+                assert_eq!(text(&chars(&pdf, 0)), "5", "type3={type3}, metadata={info}");
+                let (scene, skipped, info) =
+                    kitab_pdf_scene::device::compile_page_at(&pdf, 0, 1.0).unwrap();
+                assert_eq!(skipped, 0);
+                assert_eq!(info.diagnostics.fallback_reason(), None);
+                assert!(!scene.items.is_empty());
+                if let Some(reference) = &reference {
+                    assert_eq!(
+                        &scene, reference,
+                        "metadata must not change glyph selection"
+                    );
+                } else {
+                    reference = Some(scene);
+                }
+            }
+        }
+    }
+}

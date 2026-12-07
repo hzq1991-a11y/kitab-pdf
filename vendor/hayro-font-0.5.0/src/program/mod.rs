@@ -12,11 +12,14 @@ use skrifa::{
     DrawMemory, Font, GlyphSource, GlyphSourceOrder, HintOptions, OutlineSource, RasterTarget,
     ScalerFont, Tag,
 };
+use std::cell::RefCell;
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
+mod cmap;
 mod pen;
 
 use pen::OutlinePath;
@@ -132,6 +135,17 @@ impl FontProgram {
 
     pub(crate) fn cmap_subtables(&self) -> Vec<CmapSubtable<'_>> {
         let charmap = self.font().charmap();
+        // Scanned lazily: only a record that a lookup actually consults spends
+        // the budget, so huge unused records cannot force a valid page to fall
+        // back to an independent renderer.
+        let safety = Rc::new(RefCell::new(cmap::CmapSafety::new(
+            self.font().tables().cmap().ok(),
+            self.font()
+                .tables()
+                .dmap()
+                .ok()
+                .map(|table| table.as_cmap()),
+        )));
         charmap
             .encodings()
             .filter_map(|encoding| {
@@ -146,6 +160,7 @@ impl FontProgram {
                     },
                     encoding_id,
                     encoding,
+                    safety: Rc::clone(&safety),
                 })
             })
             .collect()
@@ -273,6 +288,7 @@ pub(crate) struct CmapSubtable<'a> {
     platform: CmapPlatform,
     encoding_id: u16,
     encoding: Encoding,
+    safety: Rc<RefCell<cmap::CmapSafety<'a>>>,
 }
 
 impl CmapSubtable<'_> {
@@ -282,6 +298,10 @@ impl CmapSubtable<'_> {
 
     pub(crate) fn encoding_id(&self) -> u16 {
         self.encoding_id
+    }
+
+    pub(crate) fn has_ambiguous_cmap(&self) -> bool {
+        self.safety.borrow_mut().is_ambiguous(self.encoding)
     }
 
     pub(crate) fn map(&self, code: u32) -> Option<GlyphId> {
