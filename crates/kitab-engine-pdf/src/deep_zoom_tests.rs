@@ -1,6 +1,174 @@
 //! Deep-zoom CPU geometry, detail upgrades, and shared scene compilation.
 
 #[test]
+fn area_cache_reuses_concurrent_requests_and_invalidates_on_source_replacement() {
+    let doc = fixture_doc();
+    let source = Arc::new(PageScene {
+        width: 64.,
+        height: 64.,
+        items: vec![Item::Image {
+            width: 64,
+            height: 64,
+            rgba: vec![127; 64 * 64 * 4],
+            matrix: [1., 0., 0., 1., 0., 0.],
+        }],
+    });
+    let info = SceneInfo {
+        image_bytes: 64 * 64 * 4,
+        ..SceneInfo::default()
+    };
+    {
+        let mut cache = doc.scenes.lock().unwrap();
+        cache.image_settings = 8;
+        cache.insert(0, source.clone(), info);
+    }
+    let results = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    area_scene_when(&doc, 0, source.clone(), 0.25, 8, &|| true)
+                        .unwrap()
+                        .unwrap()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(results.iter().all(|scene| Arc::ptr_eq(scene, &results[0])));
+    let fresh = kitab_pdf_scene::sampling::area_scene(&source, 0.25);
+    assert_eq!(
+        render_page_bitmap(&fresh, 0.25, 0).bgra,
+        render_page_bitmap(&results[0], 0.25, 0).bgra
+    );
+    assert!(
+        area_scene_when(&doc, 0, source.clone(), 0.25, 8, &|| false)
+            .unwrap()
+            .is_none()
+    );
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    assert!(
+        area_scene_when(&doc, 0, source.clone(), 0.5, 8, &|| {
+            calls.fetch_add(1, Ordering::Relaxed) < 6
+        })
+        .unwrap()
+        .is_none()
+    );
+    {
+        let mut cache = doc.scenes.lock().unwrap();
+        assert_eq!(cache.area.len(), 1);
+        assert!(cache.area.get(&source, 0.5).is_none());
+        cache.insert(0, source.clone(), info);
+    }
+    // Discover the successful cold path's checkpoint count rather than tying this
+    // regression to the number of items, rows or implementation checkpoints.
+    let successful_checks = std::sync::atomic::AtomicUsize::new(0);
+    area_scene_when(&doc, 0, source.clone(), 0.5, 8, &|| {
+        successful_checks.fetch_add(1, Ordering::Relaxed);
+        true
+    })
+    .unwrap()
+    .unwrap();
+    let successful_checks = successful_checks.load(Ordering::Relaxed);
+    doc.scenes.lock().unwrap().insert(0, source.clone(), info);
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    assert!(
+        area_scene_when(&doc, 0, source.clone(), 0.5, 8, &|| {
+            checks.fetch_add(1, Ordering::Relaxed) + 1 < successful_checks
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(checks.load(Ordering::Relaxed), successful_checks);
+    {
+        let mut cache = doc.scenes.lock().unwrap();
+        assert_eq!(
+            cache.area.len(),
+            0,
+            "final cancellation must roll back publication"
+        );
+        assert!(cache.area.get(&source, 0.5).is_none());
+    }
+    let completed = area_scene_when(&doc, 0, source.clone(), 0.5, 8, &|| true)
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &completed,
+        &area_scene_when(&doc, 0, source.clone(), 0.5, 8, &|| true)
+            .unwrap()
+            .unwrap()
+    ));
+    let mut replacement = source.as_ref().clone();
+    let Item::Image { rgba, .. } = &mut replacement.items[0] else {
+        unreachable!();
+    };
+    rgba.fill(255);
+    let replacement = Arc::new(replacement);
+    doc.scenes
+        .lock()
+        .unwrap()
+        .insert(0, replacement.clone(), info);
+    {
+        let mut cache = doc.scenes.lock().unwrap();
+        assert_eq!(cache.area.len(), 0);
+        assert!(cache.area.get(&source, 0.25).is_none());
+    }
+    let replaced = area_scene_when(&doc, 0, replacement.clone(), 0.25, 8, &|| true)
+        .unwrap()
+        .unwrap();
+    assert!(!Arc::ptr_eq(&replaced, &results[0]));
+    let replacement_fresh = kitab_pdf_scene::sampling::area_scene(&replacement, 0.25);
+    assert_eq!(replaced.as_ref(), &replacement_fresh);
+    assert_ne!(replaced.as_ref(), results[0].as_ref());
+    // An in-flight old source may finish, but must not publish over the replacement.
+    let old = area_scene_when(&doc, 0, source.clone(), 0.25, 8, &|| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.as_ref(), &fresh);
+    {
+        let mut cache = doc.scenes.lock().unwrap();
+        assert_eq!(cache.area.len(), 1);
+        assert!(cache.area.get(&source, 0.25).is_none());
+        assert!(Arc::ptr_eq(
+            &cache.area.get(&replacement, 0.25).unwrap(),
+            &replaced
+        ));
+    }
+    // Revision reset clears every derived level together with its source.
+    compiled_scene_with_settings_when(&doc, 0, 1., 24, &|| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.scenes.lock().unwrap().area.len(), 0);
+    // The PDF fixture can be vector-only; install an image source under the new
+    // revision so reuse must go through the derived cache, not the no-image fast path.
+    let revised = Arc::new(replacement.as_ref().clone());
+    doc.scenes.lock().unwrap().insert(0, revised.clone(), info);
+    let revised_area = area_scene_when(&doc, 0, revised.clone(), 0.25, 24, &|| true)
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &revised_area,
+        &area_scene_when(&doc, 0, revised.clone(), 0.25, 24, &|| true)
+            .unwrap()
+            .unwrap()
+    ));
+    let revised_levels = doc.scenes.lock().unwrap().area.len();
+    assert_eq!(revised_levels, 1);
+    assert!(
+        area_scene_when(&doc, 0, replacement, 0.25, 8, &|| false)
+            .unwrap()
+            .is_none()
+    );
+    let mut cache = doc.scenes.lock().unwrap();
+    assert_eq!(cache.image_settings, 24);
+    assert_eq!(cache.area.len(), revised_levels);
+    assert!(cache.area.get(&source, 0.25).is_none());
+    assert!(Arc::ptr_eq(&cache.pages[&0].scene, &revised));
+}
+
+#[test]
 fn image_settings_revision_invalidates_even_source_resolution_scenes() {
     let doc = fixture_doc();
     let first = compiled_scene_with_settings_when(&doc, 0, 1.0, 0, &|| true)

@@ -3621,6 +3621,7 @@ dependencies = [
  "kitab-core",
  "kitab-mupdf",
  "kitab-os",
+ "kitab-print",
  "kitab-sign",
  "kitab-ui",
 ]
@@ -3634,9 +3635,11 @@ dependencies = [
  "kitab-core",
  "kitab-engine-mupdf",
  "kitab-pdf-scene",
+ "kitab-print",
  "kitab-render-cpu",
  "kitab-render-gpu",
  "kitab-ui",
+ "serde_json",
  "vello_cpu",
  "windows 0.61.3",
 ]
@@ -3685,18 +3688,22 @@ dependencies = [
 name = "kitab-mupdf"
 version = "1.10.0"
 dependencies = [
+ "cc",
  "compcol",
  "djvu-rs",
  "flate2",
  "image",
  "image-webp",
  "kitab-core",
+ "kitab-print",
  "mupdf",
  "mupdf-sys",
  "roxmltree 0.21.2",
  "rustybuzz 0.20.1",
+ "same-file",
  "sevenz-rust2",
  "subsetter",
+ "tempfile",
  "unicode-normalization",
 ]
 

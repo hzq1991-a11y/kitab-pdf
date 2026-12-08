@@ -120,6 +120,41 @@ impl DocEngine for MupdfEngine {
         self.inner.render_when(id, req, move || wanted())
     }
 
+    fn render_print_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<Bitmap>, String> {
+        let Some(id) = self.id(doc) else {
+            return Ok(None);
+        };
+        self.inner.render_print_when(id, req, move || wanted())
+    }
+
+    fn export_print_pdf_when(
+        &self,
+        doc: DocHandle,
+        plan: &kitab_print::layout::PrintPlan,
+        grayscale: bool,
+        out: &Path,
+        wanted: Wanted,
+    ) -> Result<bool, String> {
+        if !wanted() {
+            return Ok(false);
+        }
+        let Some(id) = self.id(doc) else {
+            return Ok(false);
+        };
+        self.inner.export_print_pdf_when(
+            id,
+            plan.clone(),
+            grayscale,
+            out.to_path_buf(),
+            move || wanted(),
+        )
+    }
+
     fn rendering(&self) -> bool {
         self.inner.rendering()
     }

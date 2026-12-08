@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
 kitab-ui = { path = "../../../spike/kitab/crates/kitab-ui" }
+kitab-print = { path = "../../../spike/kitab/crates/kitab-print" }
 kitab-pdf-scene.workspace = true
 kitab-render-cpu.workspace = true
 # The GPU path: pages drawn by vello into a texture the window samples (D20).
@@ -17,6 +18,7 @@ hayro.workspace = true
 vello_cpu.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 # The probes under examples/ write PNGs so a page can be looked at.
 image.workspace = true
 # `engine_write_probe` builds the router the app builds: PDF engine plus the fallback.

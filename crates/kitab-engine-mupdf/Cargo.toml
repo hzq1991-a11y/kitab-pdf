@@ -10,6 +10,7 @@ license.workspace = true
 kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
 kitab-ui = { path = "../../../spike/kitab/crates/kitab-ui" }
 kitab-mupdf = { path = "../../../spike/kitab/crates/kitab-mupdf" }
+kitab-print = { path = "../../../spike/kitab/crates/kitab-print" }
 # Saving marks, page tools, signing, export: the writing half of the engine, ported from
 # kitab's own adapter so the router's delegations reach real code (D29).
 kitab-os = { path = "../../../spike/kitab/crates/kitab-os" }

@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.1.0-d60 — 2026-12-08
+
+First pages stop flickering once a document is idle.
+
+### A visible page and its prefetch stay resident
+
+- The reader sized its page-cache budget from `width * scale * height * scale *
+  4` truncated to `usize`, but the engine returns images whose two axes are
+  rounded independently. On a scanned book at a large window the visible page
+  (2108×3082) and the prefetched next page (2108×3189) needed a few KiB more
+  than that estimate reserved, so inserting the second evicted the first. The
+  completion notify then requested the evicted page again, and the same two
+  pages were re-rendered about every 7 ms until a scroll changed the row
+  window — the "first page keeps flickering, stops after scrolling" report.
+- The budget now ceils each axis before multiplying (`page_image_bytes` in
+  `crates/kitab-ui/src/reader.rs`), which matches what the renderers allocate.
+  Row windowing, LRU order and the 32 MiB floor are unchanged; pixel quality,
+  decode resolution and the area cache are untouched.
+- Measured on the two reported books across four window sizes, 12 independent
+  cold opens: no whole-page request in a 2.4 s idle window, pixel-identical
+  idle screenshots, zero image misses; scroll-and-return screenshots still
+  differ by 504k–1.30M pixels. The full product regression passes 301 tests.
+- Cost: none measurable. The budget only grew by the rounding difference of the
+  pages in the row window.
+
+### Also in this snapshot
+
+- D55–D58: print settings, paper/layout preview, n-up, booklet and poster
+  imposition, crop marks and labels, vector PDF export, and the Explorer print
+  entry with its task lifetime.
+- D59: the area-filtered scene is reused per page and exact scale inside the
+  per-document scene cache, with cancellation checks inside the filtering loop.
+
 ## v0.1.0-d54 — 2026-12-07
 
 Fine MRC mask detail survives scene compilation, and the fused image is

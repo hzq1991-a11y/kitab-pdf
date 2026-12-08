@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod area_cache;
+use area_cache::{AreaCache, area_scene_when};
+
 /// One line into `$KITAB_PDF_TRACE`, when it is set.
 ///
 /// The release app has no console (`windows_subsystem = "windows"`), so the GPU
@@ -575,11 +578,12 @@ impl PdfSceneEngine {
             return Ok(None);
         }
         let scene_check = || request_is_current(&doc, &req, check);
+        let image_settings = self.image_settings.load(Ordering::Acquire);
         let Some(scene) = compiled_scene_with_settings_when(
             &doc,
             req.page,
             scene_detail(req.scale),
-            self.image_settings.load(Ordering::Acquire),
+            image_settings,
             &scene_check,
         )?
         else {
@@ -599,10 +603,15 @@ impl PdfSceneEngine {
         } else {
             scale
         };
-        let scene = if self.image_settings.load(Ordering::Acquire) & 12 == 8 {
-            Arc::new(kitab_pdf_scene::sampling::area_scene(&scene, actual_scale))
-        } else {
-            scene
+        let Some(scene) = area_scene_when(
+            &doc,
+            req.page,
+            scene,
+            actual_scale,
+            image_settings,
+            &scene_check,
+        )? else {
+            return Ok(None);
         };
         if !scene_check() {
             return Ok(None);
@@ -730,7 +739,7 @@ impl PdfSceneEngine {
             doc,
             req.page,
             scene_detail(req.scale),
-            self.image_settings.load(Ordering::Acquire),
+            key.image_settings,
             &scene_check,
         ) {
             Ok(Some(scene)) => scene,
@@ -760,10 +769,17 @@ impl PdfSceneEngine {
             warm_in_background(&self.gpu);
             return GpuAttempt::Fallback;
         }
-        let scene = if key.image_settings & 12 == 8 {
-            Arc::new(kitab_pdf_scene::sampling::area_scene(&scene, scale))
-        } else {
-            scene
+        let scene = match area_scene_when(
+            doc,
+            req.page,
+            scene,
+            scale,
+            key.image_settings,
+            &scene_check,
+        ) {
+            Ok(Some(scene)) => scene,
+            Ok(None) => return GpuAttempt::Cancelled,
+            Err(_) => return self.note_fallback("area scene", check),
         };
         if !scene_check() {
             return GpuAttempt::Cancelled;
@@ -1690,6 +1706,74 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
         }
     }
 
+    fn render_print_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<Bitmap>, String> {
+        if !wanted() {
+            return Ok(None);
+        }
+        if !self.is_pdf(doc) {
+            return self.fallback.render_print_when(doc, req, wanted);
+        }
+
+        let pdf_handle = Self::strip_pdf_bit(doc);
+        let Some(document) = self.pdf.doc(pdf_handle) else {
+            return Ok(None);
+        };
+        let document_wanted: Wanted =
+            Arc::new(move || !document.closed.load(Ordering::Acquire) && wanted());
+        if !document_wanted() {
+            return Ok(None);
+        }
+        let handle = self.fallback_for(pdf_handle);
+        if !document_wanted() {
+            return Ok(None);
+        }
+        let handle = handle.ok_or("cannot open fallback renderer for printing")?;
+        let result = self
+            .fallback
+            .render_print_when(handle, req, Arc::clone(&document_wanted));
+        if document_wanted() { result } else { Ok(None) }
+    }
+
+    fn export_print_pdf_when(
+        &self,
+        doc: DocHandle,
+        plan: &kitab_print::layout::PrintPlan,
+        grayscale: bool,
+        out: &Path,
+        wanted: Wanted,
+    ) -> Result<bool, String> {
+        if !wanted() {
+            return Ok(false);
+        }
+        if !self.is_pdf(doc) {
+            return self
+                .fallback
+                .export_print_pdf_when(doc, plan, grayscale, out, wanted);
+        }
+        let pdf_handle = Self::strip_pdf_bit(doc);
+        let Some(document) = self.pdf.doc(pdf_handle) else {
+            return Ok(false);
+        };
+        let document_wanted: Wanted =
+            Arc::new(move || !document.closed.load(Ordering::Acquire) && wanted());
+        if !document_wanted() {
+            return Ok(false);
+        }
+        let handle = self.fallback_for(pdf_handle);
+        if !document_wanted() {
+            return Ok(false);
+        }
+        let handle = handle.ok_or("cannot open fallback engine for vector PDF export")?;
+        // The fallback handle owns live form edits. Never close/reopen it here.
+        self.fallback
+            .export_print_pdf_when(handle, plan, grayscale, out, document_wanted)
+    }
+
     fn set_generation(&self, doc: DocHandle, generation: u64) {
         if self.is_pdf(doc) {
             self.pdf
@@ -2237,6 +2321,7 @@ struct SceneCache {
     order: Vec<u32>,
     image_bytes: usize,
     image_settings: u64,
+    area: AreaCache,
 }
 
 const SCENE_CACHE_PAGES: usize = 4;
@@ -2254,6 +2339,7 @@ impl SceneCache {
     }
 
     fn insert(&mut self, page: u32, scene: Arc<kitab_pdf_scene::PageScene>, info: SceneInfo) {
+        self.area.remove_page(page);
         if let Some(old) = self.pages.remove(&page) {
             self.image_bytes = self.image_bytes.saturating_sub(old.info.image_bytes);
             self.order.retain(|entry| *entry != page);
@@ -2265,6 +2351,7 @@ impl SceneCache {
             || (self.image_bytes > SCENE_CACHE_IMAGE_BYTES && self.order.len() > 1)
         {
             let oldest = self.order.remove(0);
+            self.area.remove_page(oldest);
             if let Some(old) = self.pages.remove(&oldest) {
                 self.image_bytes = self.image_bytes.saturating_sub(old.info.image_bytes);
             }

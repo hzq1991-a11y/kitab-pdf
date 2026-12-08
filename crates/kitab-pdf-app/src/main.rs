@@ -1537,11 +1537,24 @@ fn main() {
     write_log(&log_path, "start");
 
     // No arguments is a normal start: the shell shows its home screen (or the last session)
-    // and the user opens a file from there. Extra arguments are ignored beyond the first,
-    // because this build opens one document at a time.
-    let mut files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // and the user opens a file from there. `--print-ui file` is Explorer's Print
+    // verb: open the file and its print sheet. Extra files are ignored because
+    // this build opens one document at a time.
+    let mut print_ui = false;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        let text = arg.to_string_lossy();
+        if text == "--print-ui" {
+            print_ui = true;
+        } else if !text.starts_with("--") {
+            files.push(PathBuf::from(arg));
+        }
+    }
     files.truncate(1);
-    write_log(&log_path, &format!("files: {files:?}"));
+    write_log(
+        &log_path,
+        &format!("files: {files:?}, print_ui: {print_ui}"),
+    );
 
     let data_dir = kitab_os::data_dir();
     write_log(&log_path, &format!("data dir: {data_dir:?}"));
@@ -1607,6 +1620,11 @@ fn main() {
         if !opened {
             eprintln!("could not open the window");
             std::process::exit(1);
+        }
+        // Explorer's Print: the file is opening; show its sheet once the
+        // reader has the page sizes (or immediately when it is already open).
+        if print_ui {
+            kitab_ui::print_active(cx);
         }
     });
 }
