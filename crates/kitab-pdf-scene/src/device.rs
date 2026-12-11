@@ -14,6 +14,35 @@ use hayro::hayro_interpret::{
 use kurbo::{Affine, BezPath, Rect, Shape};
 use std::{cell::Cell, rc::Rc, time::Instant};
 
+/// Names the source stream's filter chain for the image census (E1).
+///
+/// The label is diagnosis only: it never changes how an image is decoded. It exists so a
+/// probe can attribute decode time to DCT, JPX, JBIG2, CCITT or Flate instead of treating
+/// every hayro image as one bucket.
+fn filter_label(stream: &crate::hayro_syntax::object::stream::Stream<'_>) -> String {
+    use crate::hayro_syntax::Filter;
+
+    let mut label = String::new();
+    for filter in stream.filters() {
+        if !label.is_empty() {
+            label.push('+');
+        }
+        label.push_str(match filter {
+            Filter::AsciiHexDecode => "ASCIIHex",
+            Filter::Ascii85Decode => "ASCII85",
+            Filter::LzwDecode => "LZW",
+            Filter::FlateDecode => "Flate",
+            Filter::RunLengthDecode => "RunLength",
+            Filter::CcittFaxDecode => "CCITTFax",
+            Filter::Jbig2Decode => "JBIG2",
+            Filter::DctDecode => "DCT",
+            Filter::JpxDecode => "JPX",
+            Filter::Crypt => "Crypt",
+        });
+    }
+    label
+}
+
 /// One latch and sampling budget shared by every recorder in this compilation.
 /// Keep expensive caller predicates (including single-flight bookkeeping) out
 /// of the per-operator fast path. False is permanent, even if demand returns.
@@ -948,6 +977,12 @@ impl SceneDevice<'_> {
                 let mut recorded = false;
                 let mut census_details: Option<(u32, u32, &'static str, std::time::Duration)> =
                     None;
+                // Only read the stream dictionary when the census is on: the label is
+                // diagnosis, not part of the decode decision.
+                let census_filters = decode_timer
+                    .as_ref()
+                    .map(|_| filter_label(raster.stream()))
+                    .unwrap_or_default();
                 // The decoder samples this between coarse decode batches. It owns
                 // the latch rather than borrowing `self`, because the recording
                 // callback below needs `&mut self` at the same time.
@@ -1037,7 +1072,14 @@ impl SceneDevice<'_> {
                     &mut decode_may_continue,
                 );
                 if let Some((width, height, format, convert)) = census_details {
-                    crate::census::finish(decode_timer, width, height, format, convert);
+                    crate::census::finish(
+                        decode_timer,
+                        width,
+                        height,
+                        format,
+                        census_filters,
+                        convert,
+                    );
                 }
                 if !wanted(self) {
                     return;
@@ -1056,6 +1098,10 @@ impl SceneDevice<'_> {
                 let budget =
                     stencil_budget(source_width, source_height, props.transform, self.detail);
                 let hint = stencil_hint(source_width, source_height, budget);
+                let census_filters = decode_timer
+                    .as_ref()
+                    .map(|_| filter_label(stencil.stream()))
+                    .unwrap_or_default();
                 let keep = self.check.clone();
                 let mut decode_may_continue =
                     move || keep.as_ref().is_none_or(|check| check.force());
@@ -1117,7 +1163,14 @@ impl SceneDevice<'_> {
                     &mut decode_may_continue,
                 );
                 if let Some((width, height, convert)) = census_details {
-                    crate::census::finish(decode_timer, width, height, "stencil", convert);
+                    crate::census::finish(
+                        decode_timer,
+                        width,
+                        height,
+                        "stencil",
+                        census_filters,
+                        convert,
+                    );
                 }
             }
         }

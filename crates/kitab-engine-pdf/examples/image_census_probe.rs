@@ -67,6 +67,7 @@ fn main() {
     let mut rows = Vec::new();
     let mut streams: HashMap<DecodeKey, StreamUse> = HashMap::new();
     let mut decoded_sizes: HashMap<(u32, u32), u64> = HashMap::new();
+    let mut by_filter: HashMap<String, FilterTotals> = HashMap::new();
     let mut totals = Totals::default();
     let mut within_page = Totals::default();
     let mut across_page = Totals::default();
@@ -140,22 +141,45 @@ fn main() {
             totals.bytes += bytes;
             totals.decode_ms += ms(elapsed);
         }
-        let mut format_totals: HashMap<&str, (u64, f64)> = HashMap::new();
+        let mut format_totals: HashMap<String, FilterTotals> = HashMap::new();
+        // Fall back to the decoded pixel format when a stream declares no filter, so every
+        // decode still lands in a bucket a reader can interpret.
         for decode in &decodes {
-            let total = format_totals.entry(decode.format).or_default();
-            total.0 += 1;
-            total.1 += ms(decode.convert);
+            let label = if !decode.filters.is_empty() {
+                decode.filters.clone()
+            } else if !decode.format.is_empty() {
+                decode.format.to_owned()
+            } else {
+                "none".to_owned()
+            };
+            for bucket in [
+                by_filter.entry(label.clone()).or_default(),
+                format_totals.entry(label).or_default(),
+            ] {
+                bucket.count += 1;
+                bucket.decode_ms += ms(decode.duration.saturating_sub(decode.convert));
+                bucket.convert_ms += ms(decode.convert);
+                bucket.bytes += decode.bytes() as u64;
+            }
         }
-        let formats: Vec<_> = format_totals
+        let mut formats: Vec<_> = format_totals
             .into_iter()
-            .map(|(format, (count, convert_ms))| {
+            .map(|(filters, totals)| {
                 serde_json::json!({
-                    "format": format,
-                    "count": count,
-                    "convert_ms": round(convert_ms),
+                    "filters": filters,
+                    "count": totals.count,
+                    "decode_ms": round(totals.decode_ms),
+                    "convert_ms": round(totals.convert_ms),
+                    "bytes": totals.bytes,
                 })
             })
             .collect();
+        formats.sort_by(|a, b| {
+            b["decode_ms"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .total_cmp(&a["decode_ms"].as_f64().unwrap_or(0.0))
+        });
         rows.push(serde_json::json!({
             "page": page,
             "jpeg_decode_ms": round(decodes.iter().map(|d| ms(d.jpeg_decode)).sum()),
@@ -253,6 +277,25 @@ fn main() {
         })
         .collect();
 
+    let mut by_filter_rows: Vec<_> = by_filter
+        .iter()
+        .map(|(filters, totals)| {
+            serde_json::json!({
+                "filters": filters,
+                "count": totals.count,
+                "decode_ms": round(totals.decode_ms),
+                "convert_ms": round(totals.convert_ms),
+                "bytes": totals.bytes,
+            })
+        })
+        .collect();
+    by_filter_rows.sort_by(|a, b| {
+        b["decode_ms"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .total_cmp(&a["decode_ms"].as_f64().unwrap_or(0.0))
+    });
+
     let summary = serde_json::json!({
         "file": path,
         "page_count": info.page_count,
@@ -264,6 +307,7 @@ fn main() {
             "decode_ms": round(totals.decode_ms),
             "streams": streams.len(),
         },
+        "by_filter": by_filter_rows,
         "within_page": repeat_row(&within_page),
         "across_page": repeat_row(&across_page),
         "decoded_sizes": decoded_size_rows,
@@ -274,6 +318,15 @@ fn main() {
         "pages": rows,
     });
     std::fs::write(out, serde_json::to_vec_pretty(&summary).unwrap()).unwrap();
+    for row in &by_filter_rows {
+        println!(
+            "filter {:<24} count {:<4} decode {:>9.1} ms  convert {:>9.1} ms",
+            row["filters"].as_str().unwrap_or("?"),
+            row["count"],
+            row["decode_ms"].as_f64().unwrap_or(0.0),
+            row["convert_ms"].as_f64().unwrap_or(0.0),
+        );
+    }
     println!(
         "decodes {} ({} streams, {} bytes, {:.1} ms) | within-page {} | across-page {} | repeated streams {}",
         totals.decodes,
@@ -363,4 +416,13 @@ struct StreamUse {
     count: u64,
     decode_ms: f64,
     pages: Vec<u32>,
+}
+
+/// Decode and conversion time attributed to one source filter chain (E1).
+#[derive(Default)]
+struct FilterTotals {
+    count: u64,
+    decode_ms: f64,
+    convert_ms: f64,
+    bytes: u64,
 }

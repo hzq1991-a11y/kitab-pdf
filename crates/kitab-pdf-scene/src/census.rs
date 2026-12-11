@@ -10,6 +10,10 @@
 //! Records are attributed to whatever the caller was compiling, so a probe must leave the
 //! list empty when it starts a page and drain it before starting the next one — the census
 //! is a diagnostic, not a per-page ledger the library maintains.
+//!
+//! The record also carries the source stream's filter chain (E1), so a probe can attribute
+//! decode and conversion time to a codec (DCT, JPX, JBIG2, CCITT, Flate…) instead of
+//! lumping every image filter together.
 
 use std::{
     env,
@@ -21,7 +25,7 @@ use std::{
 };
 
 /// One raster-image decode: which object, at what size, taking how long.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ImageDecode {
     /// Identity of the source stream (`CacheKey` of the image XObject's stream).
     pub key: u128,
@@ -37,6 +41,12 @@ pub struct ImageDecode {
     pub jpeg_convert: Duration,
     /// Decoded source pixel format for the general hayro path.
     pub format: &'static str,
+    /// Source stream filter chain, e.g. `[FlateDecode]`, `[DctDecode]` or `[FlateDecode+DctDecode]`.
+    ///
+    /// Empty when the stream declares no filter. Covers the decoded image object, not a
+    /// soft mask or stencil that was decoded alongside it. The scaled-JPEG fast path labels
+    /// itself `DCT(WIC)` so it can be told apart from a DCT stream hayro had to decode.
+    pub filters: String,
     /// Time spent expanding the decoded source into the scene RGBA payload.
     pub convert: Duration,
 }
@@ -115,13 +125,21 @@ impl DecodeTimer {
                 jpeg_decode: decoded,
                 jpeg_convert: converted.saturating_sub(decoded),
                 format: "jpeg-bgra",
+                filters: "DCT(WIC)".to_owned(),
                 convert: converted.saturating_sub(decoded),
             });
         }
     }
 
-    /// Records the decode with its dimensions and conversion segment.
-    pub(crate) fn finish(self, width: u32, height: u32, format: &'static str, convert: Duration) {
+    /// Records the decode with its dimensions, filter chain and conversion segment.
+    pub(crate) fn finish(
+        self,
+        width: u32,
+        height: u32,
+        format: &'static str,
+        filters: String,
+        convert: Duration,
+    ) {
         if let Ok(mut rows) = DECODES.lock() {
             rows.push(ImageDecode {
                 key: self.key,
@@ -131,6 +149,7 @@ impl DecodeTimer {
                 jpeg_decode: Duration::ZERO,
                 jpeg_convert: Duration::ZERO,
                 format,
+                filters,
                 convert,
             });
         }
@@ -143,10 +162,11 @@ pub(crate) fn finish(
     width: u32,
     height: u32,
     format: &'static str,
+    filters: String,
     convert: Duration,
 ) {
     if let Some(timer) = timer {
-        timer.finish(width, height, format, convert);
+        timer.finish(width, height, format, filters, convert);
     }
 }
 
@@ -161,21 +181,36 @@ mod tests {
         let previous = ENABLED.load(Ordering::Relaxed);
         if !enabled() {
             assert!(start(17).is_none());
-            finish(None, 3, 5, "rgb", Duration::ZERO);
+            finish(
+                None,
+                3,
+                5,
+                "rgb",
+                "[FlateDecode]".to_owned(),
+                Duration::ZERO,
+            );
             assert!(take().is_empty());
         }
         enable();
         assert!(enabled());
         reset();
-        finish(start(17), 3, 5, "rgb", Duration::ZERO);
+        finish(
+            start(17),
+            3,
+            5,
+            "rgb",
+            "[FlateDecode]".to_owned(),
+            Duration::ZERO,
+        );
         let rows = take();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].key, rows[0].width, rows[0].height), (17, 3, 5));
         assert_eq!(rows[0].bytes(), 60);
         assert_eq!(rows[0].format, "rgb");
+        assert_eq!(rows[0].filters, "[FlateDecode]");
         assert_eq!(rows[0].convert, Duration::ZERO);
         assert!(take().is_empty());
-        finish(start(23), 7, 11, "luma", Duration::ZERO);
+        finish(start(23), 7, 11, "luma", String::new(), Duration::ZERO);
         reset();
         assert!(take().is_empty());
         ENABLED.store(previous, Ordering::Relaxed);
