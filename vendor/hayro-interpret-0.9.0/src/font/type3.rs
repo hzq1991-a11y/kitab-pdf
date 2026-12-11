@@ -19,6 +19,9 @@ pub(crate) fn render_glyph<'a>(
     paint: &Paint<'a>,
     device: &mut impl Device<'a>,
 ) -> Option<()> {
+    if !device.should_continue() {
+        return Some(());
+    }
     let mut state = glyph.state.clone();
     let root_transform = transform
         * glyph_transform
@@ -38,7 +41,10 @@ pub(crate) fn render_glyph<'a>(
         let mut iter = iter.clone();
         let mut is_shape_glyph = true;
 
-        while let Some(op) = iter.next() {
+        while device.should_continue() {
+            let Some(op) = iter.next() else {
+                break;
+            };
             match op {
                 TypedInstruction::ShapeGlyph(_) => {
                     break;
@@ -97,6 +103,10 @@ impl<'a, 'b, T: Device<'a>> Type3ShapeGlyphDevice<'a, 'b, T> {
 
 // Only filling, stroking of paths and stencil masks are allowed.
 impl<'a, T: Device<'a>> Device<'a> for Type3ShapeGlyphDevice<'a, '_, T> {
+    fn should_continue(&mut self) -> bool {
+        self.inner.should_continue()
+    }
+
     fn begin_text_show(&mut self, mask: Option<SoftMask<'a>>) {
         self.inner.begin_text_show(mask);
     }

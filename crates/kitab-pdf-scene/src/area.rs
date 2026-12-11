@@ -1,8 +1,9 @@
 //! Area prefiltering shared by CPU and GPU render requests.
 use crate::{Item, PageScene, Paint};
+use rayon::prelude::*;
 
 /// Build one selected image level before tile clipping, keeping a common source
-/// grid and halo for all tiles. Rotated/sheared images retain bilinear sampling.
+/// grid and halo for all tiles. Sheared/non-uniform images retain bilinear sampling.
 /// Filtering reads source pixels directly, retaining only the selected output level.
 pub fn area_scene(page: &PageScene, scale: f64) -> PageScene {
     area_scene_with_check(page, scale, &|| true)
@@ -10,12 +11,12 @@ pub fn area_scene(page: &PageScene, scale: f64) -> PageScene {
 }
 
 /// Prepare one common source grid for every tile, stopping without publishing a
-/// partial scene when the request expires. The predicate must be fast and must
-/// not re-enter the caller's cache locks.
+/// partial scene when the request expires. The predicate may run concurrently on
+/// bitmap workers, must be fast, and must not re-enter the caller's cache locks.
 pub fn area_scene_with_check(
     page: &PageScene,
     scale: f64,
-    check: &dyn Fn() -> bool,
+    check: &(dyn Fn() -> bool + Sync),
 ) -> Option<PageScene> {
     if !check() {
         return None;
@@ -38,7 +39,7 @@ fn image(
     rgba: &[u8],
     matrix: [f32; 6],
     scale: f64,
-    check: &dyn Fn() -> bool,
+    check: &(dyn Fn() -> bool + Sync),
 ) -> Option<(u32, u32, Vec<u8>, [f32; 6])> {
     Some(
         filtered_image_with_check(width, height, rgba, matrix, scale, check)
@@ -47,7 +48,7 @@ fn image(
     )
 }
 
-fn paint(paint: &Paint, scale: f64, check: &dyn Fn() -> bool) -> Option<Paint> {
+fn paint(paint: &Paint, scale: f64, check: &(dyn Fn() -> bool + Sync)) -> Option<Paint> {
     if let Paint::Image {
         width,
         height,
@@ -67,7 +68,7 @@ fn paint(paint: &Paint, scale: f64, check: &dyn Fn() -> bool) -> Option<Paint> {
     }
 }
 
-fn filter_item(item: &Item, scale: f64, check: &dyn Fn() -> bool) -> Option<Item> {
+fn filter_item(item: &Item, scale: f64, check: &(dyn Fn() -> bool + Sync)) -> Option<Item> {
     if !check() {
         return None;
     }
@@ -78,7 +79,8 @@ fn filter_item(item: &Item, scale: f64, check: &dyn Fn() -> bool) -> Option<Item
             rgba,
             matrix,
         } => {
-            let (width, height, rgba, matrix) = image(*width, *height, rgba, *matrix, scale, check)?;
+            let (width, height, rgba, matrix) =
+                image(*width, *height, rgba, *matrix, scale, check)?;
             Item::Image {
                 width,
                 height,
@@ -164,7 +166,7 @@ fn filtered_image_with_check(
     rgba: &[u8],
     mut matrix: [f32; 6],
     scale: f64,
-    check: &dyn Fn() -> bool,
+    check: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(u32, u32, Vec<u8>, [f32; 6])>, ()> {
     if !check() {
         return Err(());
@@ -216,6 +218,40 @@ fn filtered_image_with_check(
     }
     let rx = f64::from(source_w) / f64::from(target_w);
     let ry = f64::from(source_h) / f64::from(target_h);
+    // Read at each image so a diagnostic can alternate paths in one process.
+    let pixels = if std::env::var("KITAB_PDF_AREA_LEGACY").is_ok_and(|value| value == "1") {
+        legacy_pixels(rgba, source_w, source_h, target_w, target_h, check)?
+    } else {
+        filtered_pixels(
+            rgba,
+            source_w,
+            source_h,
+            target_w,
+            target_h,
+            crate::bitmap::pool_for_bitmap(source_w, source_h),
+            check,
+        )?
+    };
+    // Keep the source rectangle, including rotated images, exactly as before.
+    matrix[0] = (f64::from(matrix[0]) * rx) as f32;
+    matrix[1] = (f64::from(matrix[1]) * rx) as f32;
+    matrix[2] = (f64::from(matrix[2]) * ry) as f32;
+    matrix[3] = (f64::from(matrix[3]) * ry) as f32;
+    Ok(Some((target_w, target_h, pixels, matrix)))
+}
+
+/// Original scalar algorithm, deliberately independent of the optimized weights
+/// and row kernel. Also retained in release builds for same-binary A/B probes.
+fn legacy_pixels(
+    rgba: &[u8],
+    source_w: u32,
+    source_h: u32,
+    target_w: u32,
+    target_h: u32,
+    check: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u8>, ()> {
+    let rx = f64::from(source_w) / f64::from(target_w);
+    let ry = f64::from(source_h) / f64::from(target_h);
     let mut pixels = vec![0; target_w as usize * target_h as usize * 4];
     for y in 0..target_h {
         if !check() {
@@ -249,19 +285,103 @@ fn filtered_image_with_check(
             pixels[offset + 3] = (sum[3] / (rx * ry)).round() as u8;
         }
     }
-    // The image keeps its page rectangle: the first source axis (image x) grows by
-    // `rx`, the second (image y) by `ry`. The translation stays put.
-    matrix[0] = (f64::from(matrix[0]) * rx) as f32;
-    matrix[1] = (f64::from(matrix[1]) * rx) as f32;
-    matrix[2] = (f64::from(matrix[2]) * ry) as f32;
-    matrix[3] = (f64::from(matrix[3]) * ry) as f32;
-    Ok(Some((target_w, target_h, pixels, matrix)))
+    if !check() {
+        return Err(());
+    }
+    Ok(pixels)
+}
+
+struct HorizontalSpan {
+    source_start: u32,
+    weights_start: usize,
+    weights_end: usize,
+}
+
+fn filtered_pixels(
+    rgba: &[u8],
+    source_w: u32,
+    source_h: u32,
+    target_w: u32,
+    target_h: u32,
+    pool: Option<&rayon::ThreadPool>,
+    check: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u8>, ()> {
+    let rx = f64::from(source_w) / f64::from(target_w);
+    let ry = f64::from(source_h) / f64::from(target_h);
+    let mut spans = Vec::with_capacity(target_w as usize);
+    let mut weights = Vec::new();
+    for x in 0..target_w {
+        if !check() {
+            return Err(());
+        }
+        let (left, right) = (f64::from(x) * rx, f64::from(x + 1) * rx);
+        let source_start = left.floor() as u32;
+        let weights_start = weights.len();
+        for ix in source_start..(right.ceil() as u32).min(source_w) {
+            weights.push((right.min(f64::from(ix + 1)) - left.max(f64::from(ix))).max(0.0));
+        }
+        spans.push(HorizontalSpan {
+            source_start,
+            weights_start,
+            weights_end: weights.len(),
+        });
+    }
+    let stride = target_w as usize * 4;
+    let mut pixels = vec![0; stride * target_h as usize];
+    let row = |(y, output): (usize, &mut [u8])| -> Result<(), ()> {
+        if !check() {
+            return Err(());
+        }
+        let y = y as u32;
+        let (top, bottom) = (f64::from(y) * ry, f64::from(y + 1) * ry);
+        for (pixel, span) in output.chunks_exact_mut(4).zip(&spans) {
+            let mut sum = [0.0; 4];
+            // Preserve iy -> ix -> channel traversal and each f64 operation.
+            // In particular do not reassociate alpha * weight or use mul_add.
+            for iy in top.floor() as u32..(bottom.ceil() as u32).min(source_h) {
+                let wy = (bottom.min(f64::from(iy + 1)) - top.max(f64::from(iy))).max(0.0);
+                for (dx, wx) in weights[span.weights_start..span.weights_end]
+                    .iter()
+                    .enumerate()
+                {
+                    let ix = span.source_start as usize + dx;
+                    let weight = wy * *wx;
+                    let offset = (iy as usize * source_w as usize + ix) * 4;
+                    let alpha = f64::from(rgba[offset + 3]);
+                    sum[3] += alpha * weight;
+                    for c in 0..3 {
+                        sum[c] += f64::from(rgba[offset + c]) * alpha * weight;
+                    }
+                }
+            }
+            for c in 0..3 {
+                pixel[c] = if sum[3] > 0.0 {
+                    (sum[c] / sum[3]).round() as u8
+                } else {
+                    0
+                };
+            }
+            pixel[3] = (sum[3] / (rx * ry)).round() as u8;
+        }
+        Ok(())
+    };
+    if let Some(pool) = pool {
+        pool.install(|| pixels.par_chunks_mut(stride).enumerate().try_for_each(row))?;
+    } else {
+        pixels.chunks_mut(stride).enumerate().try_for_each(row)?;
+    }
+    // try_for_each joins workers before returning. Never expose a partly filled
+    // allocation, including cancellation arriving during the final output row.
+    if !check() {
+        return Err(());
+    }
+    Ok(pixels)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn checked_scene_preserves_unconditional_pixels_and_rejects_cancelled_entry() {
@@ -284,24 +404,16 @@ mod tests {
 
     #[test]
     fn cancellation_interrupts_one_image_between_output_rows() {
-        let calls = Cell::new(0);
-        let result = filtered_image_with_check(
-            8,
-            8,
-            &[255; 8 * 8 * 4],
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            0.5,
-            &|| {
-                calls.set(calls.get() + 1);
-                // Entry and the first row pass; the second output row cancels.
-                calls.get() < 3
-            },
-        );
+        let calls = AtomicUsize::new(0);
+        let result = filtered_pixels(&[255; 8 * 8 * 4], 8, 8, 4, 4, None, &|| {
+            // Four horizontal spans and the first row pass; the second cancels.
+            calls.fetch_add(1, Ordering::Relaxed) + 1 < 6
+        });
         assert!(
             result.is_err(),
             "cancellation must not fall back to the original image"
         );
-        assert_eq!(calls.get(), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
     }
 
     #[test]
@@ -319,14 +431,13 @@ mod tests {
                 })),
             ],
         };
-        let calls = Cell::new(0);
+        let calls = AtomicUsize::new(0);
         let result = area_scene_with_check(&page, 0.5, &|| {
-            calls.set(calls.get() + 1);
             // Scene, outer item, mask, first nested item pass; second cancels.
-            calls.get() < 5
+            calls.fetch_add(1, Ordering::Relaxed) + 1 < 5
         });
         assert!(result.is_none());
-        assert_eq!(calls.get(), 5);
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
     }
 
     #[test]
@@ -413,6 +524,131 @@ mod tests {
             filter_image(&mut w, &mut h, &mut pixels, &mut probe, 0.25);
             assert_eq!((w, h), (8, 8));
         }
+    }
+
+    fn random_pixels(width: u32, height: u32, state: &mut u64) -> Vec<u8> {
+        (0..width as usize * height as usize * 4)
+            .map(|_| {
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                *state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn optimized_rows_match_independent_legacy_at_every_worker_count() {
+        let pools: Vec<_> = [1, 2, 4]
+            .into_iter()
+            .map(|threads| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let mut state = 0x6a09_e667_f3bc_c909;
+        let mut cases = vec![(1, 1), (1, 257), (257, 1), (3, 7), (513, 515)];
+        for i in 0..32 {
+            cases.push((3 + i * 2, 1 + (i * 17) % 83));
+        }
+        for (width, height) in cases {
+            let mut source = random_pixels(width, height, &mut state);
+            // Include fully transparent, opaque, and minimally nonzero-alpha edges.
+            for (index, pixel) in source.chunks_exact_mut(4).enumerate() {
+                match index % 7 {
+                    0 => pixel[3] = 0,
+                    1 => pixel[3] = 255,
+                    2 => pixel[3] = 1,
+                    _ => {}
+                }
+            }
+            for scale in [0.013_f64, 0.35, 0.73, 0.999] {
+                let target_w = (f64::from(width) * scale).ceil().max(1.0) as u32;
+                let target_h = (f64::from(height) * scale).ceil().max(1.0) as u32;
+                let reference =
+                    legacy_pixels(&source, width, height, target_w, target_h, &|| true).unwrap();
+                for pool in std::iter::once(None).chain(pools.iter().map(Some)) {
+                    let actual =
+                        filtered_pixels(&source, width, height, target_w, target_h, pool, &|| true)
+                            .unwrap();
+                    assert_eq!(
+                        actual, reference,
+                        "{width}x{height} -> {target_w}x{target_h}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_hidden_colours_do_not_leak_in_parallel_rows() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut state = 0xbb67_ae85_84ca_a73b;
+        let mut source = random_pixels(129, 131, &mut state);
+        for pixel in source.chunks_exact_mut(4) {
+            pixel[3] = 0;
+        }
+        let pixels = filtered_pixels(&source, 129, 131, 47, 49, Some(&pool), &|| true).unwrap();
+        assert!(pixels.iter().all(|byte| *byte == 0));
+        assert_eq!(
+            pixels,
+            legacy_pixels(&source, 129, 131, 47, 49, &|| true).unwrap()
+        );
+    }
+
+    #[test]
+    fn parallel_cancellation_discards_partial_rows_and_joins_workers() {
+        for workers in [1, 2, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            let calls = AtomicUsize::new(0);
+            let result = filtered_pixels(
+                &[127; 257 * 259 * 4],
+                257,
+                259,
+                129,
+                131,
+                Some(&pool),
+                &|| calls.fetch_add(1, Ordering::Relaxed) < 129 + 3,
+            );
+            assert!(
+                result.is_err(),
+                "cancelled rows must never return a pixel buffer"
+            );
+            let stopped_at = calls.load(Ordering::Relaxed);
+            assert!(stopped_at >= 133);
+            assert!(stopped_at <= 129 + 131);
+            // The install/try_for_each has joined all workers when it returns.
+            pool.install(|| {});
+            assert_eq!(calls.load(Ordering::Relaxed), stopped_at);
+        }
+    }
+
+    #[test]
+    fn cancellation_during_weights_or_final_publication_returns_no_buffer() {
+        for limit in [0, 2, 4 + 4] {
+            let calls = AtomicUsize::new(0);
+            assert!(
+                filtered_pixels(&[255; 8 * 8 * 4], 8, 8, 4, 4, None, &|| calls
+                    .fetch_add(1, Ordering::Relaxed)
+                    < limit,)
+                .is_err()
+            );
+        }
+        let calls = AtomicUsize::new(0);
+        assert!(
+            legacy_pixels(&[255; 8 * 8 * 4], 8, 8, 4, 4, &|| calls
+                .fetch_add(1, Ordering::Relaxed)
+                < 4,)
+            .is_err()
+        );
     }
 
     fn corner(matrix: &[f32; 6], x: f32, y: f32) -> (f32, f32) {

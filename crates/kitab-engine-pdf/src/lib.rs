@@ -15,10 +15,11 @@ use kitab_core::{
     ImageRenderSettings, ImageScaling, Link, LinkTarget, OpenError, OutlineItem, Permissions,
     RenderRequest, Rendered, SharedPage, SignatureCheck, SizePt, TextChar,
 };
-use kitab_pdf_scene::device::{DEFAULT_DETAIL, SceneInfo, compile_page_at};
+use kitab_pdf_scene::device::{DEFAULT_DETAIL, SceneInfo, compile_page_at_when};
 use kitab_pdf_scene::hayro_syntax::Pdf;
 use kitab_pdf_scene::text::{GlyphChar, LinkRef, extract_text, page_links};
-use kitab_render_cpu::native::{SceneOptions, render_with_transform};
+use kitab_render_cpu::image_cache::{ImageCacheArena, ImagePixmapCache};
+use kitab_render_cpu::native::{SceneOptions, render_into_cached, render_with_transform_cached};
 use kitab_ui::engine::{
     DocEngine, DocHandle, ExportKind, Exported, PageOp, SignRequest, TrustedCert, Wanted,
 };
@@ -28,7 +29,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod area_cache;
-use area_cache::{AreaCache, area_scene_when};
+mod byte_admission;
+mod pipeline_trace;
+mod scene_flight;
+mod scene_work;
+mod work_memory;
+#[cfg(test)]
+use area_cache::area_scene_when;
+use area_cache::{AreaCache, AreaKey};
+use byte_admission::ByteAdmission;
 
 /// One line into `$KITAB_PDF_TRACE`, when it is set.
 ///
@@ -415,10 +424,29 @@ struct Doc {
     text: Mutex<HashMap<u32, Arc<Vec<TextChar>>>>,
     /// Compiled scenes, keyed by page: zooming re-renders one page many times.
     scenes: Mutex<SceneCache>,
+    scene_flights: scene_flight::FlightTable<(u32, u64), CachedScene>,
+    /// Shared Area filters, keyed by page, revision, source identity and exact scale.
+    area_flights: scene_flight::FlightTable<AreaKey, kitab_pdf_scene::PageScene>,
+    /// Premultiplied copies of source images, keyed by scene identity and image buffer.
+    /// This document's scope in the engine-wide arena: the arena bounds the total, and
+    /// closing the document releases only these entries.
+    image_cache: ImagePixmapCache,
+    #[cfg(test)]
+    compile_hook: Option<Arc<dyn Fn(u32, f32) + Send + Sync>>,
+    #[cfg(test)]
+    area_hook: Option<Arc<dyn Fn(u32, f64) + Send + Sync>>,
     /// Per-item bounds, keyed by page: a tile needs them to drop the drawings
     /// that cannot reach it, and computing them for a 233k-item page costs one
     /// pass (M02632). Only filled for pages big enough to need it.
-    tile_bounds: Mutex<HashMap<u32, Arc<Vec<Option<kitab_pdf_scene::kurbo::Rect>>>>>,
+    tile_bounds: Mutex<
+        HashMap<
+            u32,
+            (
+                std::sync::Weak<kitab_pdf_scene::PageScene>,
+                Arc<Vec<Option<kitab_pdf_scene::kurbo::Rect>>>,
+            ),
+        >,
+    >,
 }
 
 /// Cancellation is distinct from a GPU failure: cancelled work must not start a CPU draw.
@@ -458,7 +486,6 @@ impl Drop for RenderInFlight<'_> {
 }
 
 /// Renders PDFs through `kitab-pdf-scene` instead of MuPDF.
-#[derive(Default)]
 pub struct PdfSceneEngine {
     next: AtomicU64,
     docs: Mutex<HashMap<DocHandle, Arc<Doc>>>,
@@ -466,13 +493,107 @@ pub struct PdfSceneEngine {
     rendering: AtomicU64,
     /// Low bits hold options; upper bits are a monotonically increasing revision.
     /// Publishing settings never waits for scene compilation or GPU submission.
-    image_settings: AtomicU64,
+    image_settings: Arc<AtomicU64>,
+    scene_admission: scene_flight::HeavyAdmission,
+    area_admission: scene_flight::HeavyAdmission,
+    scene_memory: work_memory::WorkMemory,
+    area_memory: work_memory::WorkMemory,
+    /// Bytes of page-wide CPU image copies allowed to be in flight at once.
+    draw_bytes: ByteAdmission,
+    /// One bounded premultiplied-image LRU for every document this engine opens.
+    image_cache: ImageCacheArena,
+    /// Whether documents share `image_cache` (D2b). `KITAB_PDF_IMAGE_CACHE_SHARED=0`
+    /// restores the pre-D2b shape, where each document owned a whole budget, for A/B runs.
+    share_image_cache: bool,
+}
+
+/// Concurrent scene compilations across the engine. One compile is tens of
+/// milliseconds of mostly CPU work; two overlap without starving drawing.
+const SCENE_ADMISSION: usize = 2;
+/// Concurrent Area filters. One filter is a whole-page resample bound by memory
+/// bandwidth, so a second one does not add throughput: with two permits the
+/// per-level time measured 11.5 ms -> 21-22 ms and the four-level wall stayed
+/// flat (D64 A/B 2026-12-09). One at a time still removes the old cache-lock
+/// coupling, which is what this change is for.
+const AREA_ADMISSION: usize = 1;
+
+/// Source-image bytes a CPU draw may copy and premultiply in flight.
+///
+/// `set_image_paint` allocates a pixmap of every source image and premultiplies
+/// it per draw, even for a 128 px tile. Eight concurrent tiles of one
+/// full-resolution scan therefore held the same ~103 MiB image eight times and
+/// the probe peaked at ~1.0 GiB commit, against ~0.6 GiB for Area, whose level
+/// is under 1 MiB (D65). 256 MiB admits one full scan copy plus a second small
+/// page; `KITAB_PDF_DRAW_BYTES_MIB=0` disables the gate for A/B.
+fn draw_budget() -> usize {
+    let mib = std::env::var("KITAB_PDF_DRAW_BYTES_MIB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(256);
+    if mib == 0 {
+        usize::MAX
+    } else {
+        mib.saturating_mul(1 << 20)
+    }
+}
+
+/// Whether every open document draws from one premultiplied-image budget (D2b).
+///
+/// Before D2b each document owned a full 128 MiB cache, so N open books could retain
+/// N budgets. `KITAB_PDF_IMAGE_CACHE_SHARED=0` keeps the old shape for A/B evidence.
+fn share_image_cache() -> bool {
+    !std::env::var("KITAB_PDF_IMAGE_CACHE_SHARED").is_ok_and(|value| value.trim() == "0")
+}
+
+impl Default for PdfSceneEngine {
+    fn default() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            docs: Mutex::new(HashMap::new()),
+            gpu: Arc::new(Mutex::new(Gpu::default())),
+            rendering: AtomicU64::new(0),
+            image_settings: Arc::new(AtomicU64::new(0)),
+            scene_admission: scene_flight::HeavyAdmission::new(SCENE_ADMISSION),
+            area_admission: scene_flight::HeavyAdmission::new(AREA_ADMISSION),
+            scene_memory: work_memory::WorkMemory::default(),
+            area_memory: work_memory::WorkMemory::default(),
+            draw_bytes: ByteAdmission::new(draw_budget()),
+            image_cache: ImageCacheArena::from_env(),
+            share_image_cache: share_image_cache(),
+        }
+    }
 }
 
 impl PdfSceneEngine {
     /// A fresh engine with no open documents.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reuse counters and retained bytes of the engine-wide image cache.
+    ///
+    /// Diagnostics only: the counters say whether page draws actually reused image
+    /// bytes, which is what the tile benchmark needs to prove a speed-up. The figures
+    /// cover every document this engine has open, not just `doc`.
+    pub fn image_cache_stats(
+        &self,
+        doc: DocHandle,
+    ) -> Option<kitab_render_cpu::image_cache::CacheStats> {
+        self.doc(doc).map(|doc| doc.image_cache.stats())
+    }
+
+    /// Reuse counters and retained bytes of the engine's shared image cache.
+    pub fn image_cache_arena_stats(&self) -> kitab_render_cpu::image_cache::CacheStats {
+        self.image_cache.stats()
+    }
+
+    /// The image-cache handle a new document should draw from.
+    fn image_cache_handle(&self) -> ImagePixmapCache {
+        if self.share_image_cache {
+            self.image_cache.handle()
+        } else {
+            ImageCacheArena::from_env().handle()
+        }
     }
 
     /// Start opening the renderer on a background thread.
@@ -562,7 +683,7 @@ impl PdfSceneEngine {
         &self,
         doc: DocHandle,
         req: RenderRequest,
-        check: &kitab_render_gpu::RenderCheck<'_>,
+        check: &Wanted,
     ) -> Result<Option<Bitmap>, String> {
         if !check() {
             return Ok(None);
@@ -574,22 +695,30 @@ impl PdfSceneEngine {
                 Ok(None)
             };
         };
-        if !request_is_current(&doc, &req, check) {
+        if !request_is_current(&doc, &req, check.as_ref()) {
             return Ok(None);
         }
-        let scene_check = || request_is_current(&doc, &req, check);
+        let scene_check = || request_is_current(&doc, &req, check.as_ref());
         let image_settings = self.image_settings.load(Ordering::Acquire);
-        let Some(scene) = compiled_scene_with_settings_when(
+        let owned_doc = Arc::clone(&doc);
+        let owned_check = Arc::clone(check);
+        let generation = req.generation;
+        let interest: Wanted = Arc::new(move || {
+            !owned_doc.closed.load(Ordering::Acquire)
+                && generation >= owned_doc.generation.load(Ordering::Relaxed)
+                && owned_check()
+        });
+        let Some(scene) = self.shared_scene(
             &doc,
             req.page,
             scene_detail(req.scale),
             image_settings,
-            &scene_check,
+            Arc::clone(&interest),
         )?
         else {
             return Ok(None);
         };
-        if !request_is_current(&doc, &req, check) {
+        if !request_is_current(&doc, &req, check.as_ref()) {
             return Ok(None);
         }
         trace_gpu(&format!(
@@ -603,26 +732,50 @@ impl PdfSceneEngine {
         } else {
             scale
         };
-        let Some(scene) = area_scene_when(
+        let Some(scene) = self.shared_area(
             &doc,
             req.page,
             scene,
             actual_scale,
             image_settings,
-            &scene_check,
-        )? else {
+            interest,
+        )?
+        else {
             return Ok(None);
         };
         if !scene_check() {
             return Ok(None);
         }
+        // Every source image of the page is copied and premultiplied for the
+        // draw, so reserve its bytes (plus the output row buffer) before asking
+        // for a pixmap. The permit is released when the bitmap is returned.
+        let output_pixels = match req.tile {
+            Some(tile) => u64::from(tile.w) * u64::from(tile.h),
+            None => {
+                let (width, height, _) = rotated_page(&scene, req.rotation);
+                (f64::from(width) * scale).round().max(1.0) as u64
+                    * (f64::from(height) * scale).round().max(1.0) as u64
+            }
+        };
+        let estimate = area_cache::image_bytes(&scene.items).saturating_add(
+            usize::try_from(output_pixels)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(4),
+        );
+        let mut draw_timing =
+            pipeline_trace::Trace::new("draw", &doc, req.page, image_settings, scale);
+        let draw_started = std::time::Instant::now();
+        let Some(_draw_permit) = self.draw_bytes.acquire(estimate, &scene_check) else {
+            return Ok(None);
+        };
+        draw_timing.bytes(estimate, draw_started.elapsed());
         // Tiles use device pixels of the rotated page. Render directly into that
         // rectangle so a rotated tile never returns a whole-page stand-in.
         let bitmap = match req.tile {
-            Some(tile) => render_tile_bitmap(&scene, scale, req.rotation, tile)?,
-            None => render_page_bitmap(&scene, scale, req.rotation),
+            Some(tile) => render_tile_bitmap(&scene, scale, req.rotation, tile, &doc.image_cache)?,
+            None => render_page_bitmap(&scene, scale, req.rotation, &doc.image_cache),
         };
-        if request_is_current(&doc, &req, check) {
+        if request_is_current(&doc, &req, check.as_ref()) {
             Ok(Some(bitmap))
         } else {
             Ok(None)
@@ -633,12 +786,7 @@ impl PdfSceneEngine {
     ///
     /// Only `Fallback` requests a CPU draw. `Cancelled` ends the request without
     /// decoding or rendering it again through another backend.
-    fn render_on_gpu(
-        &self,
-        doc: DocHandle,
-        req: &RenderRequest,
-        check: &kitab_render_gpu::RenderCheck<'_>,
-    ) -> GpuAttempt {
+    fn render_on_gpu(&self, doc: DocHandle, req: &RenderRequest, check: &Wanted) -> GpuAttempt {
         if !check() {
             return GpuAttempt::Cancelled;
         }
@@ -658,7 +806,7 @@ impl PdfSceneEngine {
         let Some(doc) = self.doc(doc_handle) else {
             return GpuAttempt::Cancelled;
         };
-        if !request_is_current(&doc, req, check) {
+        if !request_is_current(&doc, req, check.as_ref()) {
             return GpuAttempt::Cancelled;
         }
         self.render_on_gpu_document(doc_handle, &doc, req, check)
@@ -667,11 +815,11 @@ impl PdfSceneEngine {
     fn render_on_gpu_document(
         &self,
         doc_handle: DocHandle,
-        doc: &Doc,
+        doc: &Arc<Doc>,
         req: &RenderRequest,
-        check: &kitab_render_gpu::RenderCheck<'_>,
+        check: &Wanted,
     ) -> GpuAttempt {
-        if !request_is_current(doc, req, check) {
+        if !request_is_current(doc, req, check.as_ref()) {
             return GpuAttempt::Cancelled;
         }
         let scale = f64::from(req.scale.max(0.01));
@@ -703,9 +851,11 @@ impl PdfSceneEngine {
         });
         let mut key = GpuRenderKey::new(doc_handle, req, mask_key);
         key.image_settings = self.image_settings.load(Ordering::Acquire);
+        let mut timing =
+            pipeline_trace::Trace::new("gpu", doc, req.page, key.image_settings, scale);
         let cache_allowed = std::env::var_os("KITAB_PDF_NO_GPU_CACHE").is_none();
-        if let Ok(mut gpu) = self.gpu.lock() {
-            if !request_is_current(doc, req, check) {
+        if let Ok(mut gpu) = timing.measure("gpu_cache_lock_wait", || self.gpu.lock()) {
+            if !request_is_current(doc, req, check.as_ref()) {
                 return GpuAttempt::Cancelled;
             }
             if doc
@@ -731,34 +881,41 @@ impl PdfSceneEngine {
                 });
             }
         }
-        if !request_is_current(doc, req, check) {
+        if !request_is_current(doc, req, check.as_ref()) {
             return GpuAttempt::Cancelled;
         }
-        let scene_check = || request_is_current(doc, req, check);
-        let scene = match compiled_scene_with_settings_when(
+        let scene_check = || request_is_current(doc, req, check.as_ref());
+        let owned_doc = Arc::clone(doc);
+        let owned_check = Arc::clone(check);
+        let generation = req.generation;
+        let interest: Wanted = Arc::new(move || {
+            !owned_doc.closed.load(Ordering::Acquire)
+                && generation >= owned_doc.generation.load(Ordering::Relaxed)
+                && owned_check()
+        });
+        let scene = match self.shared_scene(
             doc,
             req.page,
             scene_detail(req.scale),
             key.image_settings,
-            &scene_check,
+            Arc::clone(&interest),
         ) {
             Ok(Some(scene)) => scene,
             Ok(None) => return GpuAttempt::Cancelled,
             Err(_) => return self.note_fallback("scene", check),
         };
-        if !request_is_current(doc, req, check) {
+        if !request_is_current(doc, req, check.as_ref()) {
             return GpuAttempt::Cancelled;
         }
 
         // Opening the renderer costs ~0.7 s, so this thread never does it: ask
         // for a background warm-up and let this page, and the ones that arrive
         // while it opens, be drawn by the CPU.
-        let ready = self
-            .gpu
-            .lock()
-            .map(|gpu| request_is_current(doc, req, check) && gpu.renderer.is_some())
+        let ready = timing
+            .measure("gpu_ready_lock_wait", || self.gpu.lock())
+            .map(|gpu| request_is_current(doc, req, check.as_ref()) && gpu.renderer.is_some())
             .unwrap_or(false);
-        if !request_is_current(doc, req, check) {
+        if !request_is_current(doc, req, check.as_ref()) {
             return GpuAttempt::Cancelled;
         }
         if !ready {
@@ -769,26 +926,20 @@ impl PdfSceneEngine {
             warm_in_background(&self.gpu);
             return GpuAttempt::Fallback;
         }
-        let scene = match area_scene_when(
-            doc,
-            req.page,
-            scene,
-            scale,
-            key.image_settings,
-            &scene_check,
-        ) {
-            Ok(Some(scene)) => scene,
-            Ok(None) => return GpuAttempt::Cancelled,
-            Err(_) => return self.note_fallback("area scene", check),
-        };
+        let scene =
+            match self.shared_area(doc, req.page, scene, scale, key.image_settings, interest) {
+                Ok(Some(scene)) => scene,
+                Ok(None) => return GpuAttempt::Cancelled,
+                Err(_) => return self.note_fallback("area scene", check),
+            };
         if !scene_check() {
             return GpuAttempt::Cancelled;
         }
-        let mut gpu = match self.gpu.lock() {
+        let mut gpu = match timing.measure("gpu_render_lock_wait", || self.gpu.lock()) {
             Ok(gpu) => gpu,
             Err(_) => return GpuAttempt::Fallback,
         };
-        if !request_is_current(doc, req, check) {
+        if !request_is_current(doc, req, check.as_ref()) {
             return GpuAttempt::Cancelled;
         }
         // A tile is asked for in device pixels and must come back exactly that
@@ -808,7 +959,7 @@ impl PdfSceneEngine {
         let cache_enabled = !gpu.cache_disabled && cache_allowed;
         // Another queued request may have completed while this one compiled.
 
-        if !request_is_current(doc, req, check) {
+        if !request_is_current(doc, req, check.as_ref()) {
             return GpuAttempt::Cancelled;
         }
         if doc
@@ -830,7 +981,7 @@ impl PdfSceneEngine {
                 mask: image.mask,
             });
         }
-        let render_check = || request_is_current(doc, req, check);
+        let render_check = || request_is_current(doc, req, check.as_ref());
         let rendered = {
             let Some(renderer) = gpu.renderer.as_mut() else {
                 return GpuAttempt::Fallback;
@@ -891,11 +1042,11 @@ impl PdfSceneEngine {
             Ok(image) => {
                 gpu.last_use = Some(std::time::Instant::now());
                 gpu.renders_since_release += 1;
-                if !request_is_current(doc, req, check) {
+                if !request_is_current(doc, req, check.as_ref()) {
                     return GpuAttempt::Cancelled;
                 }
                 if cache_enabled
-                    && request_is_current(doc, req, check)
+                    && request_is_current(doc, req, check.as_ref())
                     && let Some(token) = gpu
                         .renderer
                         .as_ref()
@@ -924,7 +1075,7 @@ impl PdfSceneEngine {
             }
             Err(error)
                 if error.is::<kitab_render_gpu::RenderCancelled>()
-                    || !request_is_current(doc, req, check) =>
+                    || !request_is_current(doc, req, check.as_ref()) =>
             {
                 GpuAttempt::Cancelled
             }
@@ -938,7 +1089,7 @@ impl PdfSceneEngine {
         }
     }
 
-    fn note_fallback(&self, reason: &str, check: &kitab_render_gpu::RenderCheck<'_>) -> GpuAttempt {
+    fn note_fallback(&self, reason: &str, check: &Wanted) -> GpuAttempt {
         trace_gpu(&format!("gpu: page fell back ({reason})"));
         if let Ok(mut gpu) = self.gpu.lock() {
             // The request can expire while this waits for the lock. Counting it
@@ -1087,6 +1238,13 @@ impl DocEngine for PdfSceneEngine {
             annotated_pages,
             text: Mutex::new(HashMap::new()),
             scenes: Mutex::new(SceneCache::default()),
+            scene_flights: scene_flight::FlightTable::default(),
+            area_flights: scene_flight::FlightTable::default(),
+            image_cache: self.image_cache_handle(),
+            #[cfg(test)]
+            compile_hook: None,
+            #[cfg(test)]
+            area_hook: None,
             tile_bounds: Mutex::new(HashMap::new()),
         });
         // The GPU renderer is not warmed here: opening it costs ~0.7 s and
@@ -1108,7 +1266,9 @@ impl DocEngine for PdfSceneEngine {
     ) -> Result<Option<Bitmap>, String> {
         let _render = RenderInFlight::new(&self.rendering);
         let image_settings = self.image_settings.load(Ordering::Acquire);
-        let check = || self.image_settings.load(Ordering::Acquire) == image_settings && wanted();
+        let revision = Arc::clone(&self.image_settings);
+        let check: Wanted =
+            Arc::new(move || revision.load(Ordering::Acquire) == image_settings && wanted());
         kitab_pdf_scene::sampling::with_nearest(image_settings & 4 != 0, || {
             self.render_bitmap(doc, req, &check)
         })
@@ -1148,10 +1308,12 @@ impl DocEngine for PdfSceneEngine {
             return Err("document is closed".to_string());
         };
         let image_settings = self.image_settings.load(Ordering::Acquire);
-        let check = || {
-            self.image_settings.load(Ordering::Acquire) == image_settings
-                && request_is_current(&document, &req, wanted.as_ref())
-        };
+        let revision = Arc::clone(&self.image_settings);
+        let request = req.clone();
+        let check: Wanted = Arc::new(move || {
+            revision.load(Ordering::Acquire) == image_settings
+                && request_is_current(&document, &request, wanted.as_ref())
+        });
         if !check() {
             return Ok(None);
         }
@@ -1290,6 +1452,9 @@ impl DocEngine for PdfSceneEngine {
             && let Some(document) = docs.remove(&doc)
         {
             document.closed.store(true, Ordering::Release);
+            // Drop this document's share of the shared image cache now, so a closed
+            // book does not keep its page images resident until the LRU evicts them.
+            document.image_cache.release();
         }
         // Never hold docs and gpu together: a render resolves its document
         // before taking gpu, and the reaper takes only gpu.
@@ -1328,10 +1493,11 @@ fn rotated_page(
 
 /// Render exactly the requested device-pixel rectangle of a rotated page.
 fn render_tile_bitmap(
-    scene: &kitab_pdf_scene::PageScene,
+    scene: &Arc<kitab_pdf_scene::PageScene>,
     scale: f64,
     rotation: u16,
     tile: kitab_core::TilePx,
+    image_cache: &ImagePixmapCache,
 ) -> Result<Bitmap, String> {
     use kitab_pdf_scene::kurbo::Affine;
     let width = u16::try_from(tile.w).ok().filter(|width| *width > 0);
@@ -1342,7 +1508,7 @@ fn render_tile_bitmap(
     let (_, _, rotate) = rotated_page(scene, rotation);
     let base =
         Affine::translate((-f64::from(tile.x), -f64::from(tile.y))) * Affine::scale(scale) * rotate;
-    Ok(into_bitmap(render_with_transform(
+    Ok(into_bitmap(render_with_transform_cached(
         scene,
         &SceneOptions {
             scale,
@@ -1351,6 +1517,7 @@ fn render_tile_bitmap(
         width,
         height,
         base,
+        Some(image_cache),
     )))
 }
 
@@ -2366,14 +2533,15 @@ impl SceneCache {
 fn tile_bounds(
     doc: &Doc,
     page: u32,
-    scene: &kitab_pdf_scene::PageScene,
+    scene: &Arc<kitab_pdf_scene::PageScene>,
 ) -> Arc<Vec<Option<kitab_pdf_scene::kurbo::Rect>>> {
     const TILE_BOUNDS_MIN_ITEMS: usize = 20_000;
     if scene.items.len() < TILE_BOUNDS_MIN_ITEMS {
         return Arc::new(Vec::new());
     }
     if let Ok(cache) = doc.tile_bounds.lock()
-        && let Some(bounds) = cache.get(&page)
+        && let Some((source, bounds)) = cache.get(&page)
+        && source.ptr_eq(&Arc::downgrade(scene))
     {
         return Arc::clone(bounds);
     }
@@ -2388,7 +2556,7 @@ fn tile_bounds(
         if cache.len() > SCENE_CACHE_PAGES {
             cache.clear();
         }
-        cache.insert(page, Arc::clone(&bounds));
+        cache.insert(page, (Arc::downgrade(scene), Arc::clone(&bounds)));
     }
     bounds
 }
@@ -2453,11 +2621,12 @@ fn compiled_scene_with_settings_when(
     if !check() {
         return Ok(None);
     }
+    let mut timing =
+        pipeline_trace::Trace::new("scene", doc, page, image_settings, f64::from(detail));
     // Keep the lock through compilation: simultaneous tiles must share one decode,
     // and a late low-detail request must never overwrite an upgraded scene.
-    let mut cache = doc
-        .scenes
-        .lock()
+    let mut cache = timing
+        .measure("scene_lock_wait", || doc.scenes.lock())
         .map_err(|_| "scene cache lock is poisoned".to_string())?;
     if !check() {
         return Ok(None);
@@ -2494,8 +2663,14 @@ fn compiled_scene_with_settings_when(
         return Ok(Some(scene));
     }
     let started = std::time::Instant::now();
-    let (scene, skipped, info) =
-        compile_page_at(&doc.pdf, page as usize, detail).map_err(|error| error.to_string())?;
+    let compiled = timing
+        .measure("compile", || {
+            compile_page_at_when(&doc.pdf, page as usize, detail, check)
+        })
+        .map_err(|error| error.to_string())?;
+    let Some((scene, skipped, info)) = compiled else {
+        return Ok(None);
+    };
     if !check() {
         return Ok(None);
     }
@@ -2603,7 +2778,12 @@ fn text_contrast(bgra: &mut [u8], ink: f32) {
     kitab_render_cpu::pixels::text_contrast(bgra, ink, text_contrast_gamma(), text_contrast_gain());
 }
 
-fn render_page_bitmap(scene: &kitab_pdf_scene::PageScene, scale: f64, rotation: u16) -> Bitmap {
+fn render_page_bitmap(
+    scene: &Arc<kitab_pdf_scene::PageScene>,
+    scale: f64,
+    rotation: u16,
+    image_cache: &ImagePixmapCache,
+) -> Bitmap {
     let (page_width, page_height, rotate) = rotated_page(scene, rotation);
     let (scale, width, height) = page_render_size(page_width, page_height, scale);
     let options = SceneOptions {
@@ -2613,7 +2793,7 @@ fn render_page_bitmap(scene: &kitab_pdf_scene::PageScene, scale: f64, rotation: 
     let mut bitmap = if rotation % 360 == 0 {
         // The usual path still writes straight into the buffer kitab receives.
         let mut bgra = vec![0u8; usize::from(width) * usize::from(height) * 4];
-        kitab_render_cpu::native::render_into(scene, &options, &mut bgra);
+        render_into_cached(scene, &options, &mut bgra, image_cache);
         swap_red_blue(&mut bgra);
         Bitmap {
             width: u32::from(width),
@@ -2621,12 +2801,13 @@ fn render_page_bitmap(scene: &kitab_pdf_scene::PageScene, scale: f64, rotation: 
             bgra,
         }
     } else {
-        into_bitmap(render_with_transform(
+        into_bitmap(render_with_transform_cached(
             scene,
             &options,
             width,
             height,
             kitab_pdf_scene::kurbo::Affine::scale(scale) * rotate,
+            Some(image_cache),
         ))
     };
     // Match the GPU coverage curve for monochrome whole-page stand-ins.

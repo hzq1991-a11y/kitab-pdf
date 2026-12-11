@@ -7,6 +7,16 @@ use kurbo::{BezPath, Rect, Shape};
 
 /// A trait for a device that can be used to process PDF drawing instructions.
 pub trait Device<'a> {
+    /// Whether interpretation should continue at an operation or glyph boundary.
+    ///
+    /// Returning false stops reading further instructions while existing clip,
+    /// text and group scopes are unwound normally. The caller must keep a
+    /// cancellation irreversible and discard any partially recorded output.
+    /// This cannot interrupt a single decoder or other operation already running.
+    fn should_continue(&mut self) -> bool {
+        true
+    }
+
     /// Draw a path.
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode);
     /// Push a new clip path to the clip stack.

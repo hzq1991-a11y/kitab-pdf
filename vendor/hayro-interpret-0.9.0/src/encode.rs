@@ -122,8 +122,26 @@ impl EncodedShadingPattern {
         &self,
         bbox: Rect,
         scale: f32,
-        mut f: impl FnMut([f32; 4]),
+        f: impl FnMut([f32; 4]),
     ) -> (u32, u32, Affine) {
+        match self.sample_texture_when(bbox, scale, f, &mut || true) {
+            Some(dimensions) => dimensions,
+            None => unreachable!("an always-live demand cannot cancel sampling"),
+        }
+    }
+
+    /// Like [`Self::sample_texture`], but returns `None` when demand expires
+    /// between sample rows.
+    pub fn sample_texture_when(
+        &self,
+        bbox: Rect,
+        scale: f32,
+        mut f: impl FnMut([f32; 4]),
+        should_continue: &mut dyn FnMut() -> bool,
+    ) -> Option<(u32, u32, Affine)> {
+        if !should_continue() {
+            return None;
+        }
         let (width, height) = texture_dimensions(bbox, scale);
         let inv_scale = 1.0 / scale as f64;
 
@@ -134,7 +152,10 @@ impl EncodedShadingPattern {
             * Affine::translate((0.5 * inv_scale, 0.5 * inv_scale))
             * Point::new(bbox.x0, bbox.y0);
 
-        for _ in 0..height {
+        for row in 0..height {
+            if row % 32 == 0 && !should_continue() {
+                return None;
+            }
             let mut point = start_point;
 
             for _ in 0..width {
@@ -146,11 +167,15 @@ impl EncodedShadingPattern {
             start_point += y_advance;
         }
 
-        (
+        if !should_continue() {
+            return None;
+        }
+
+        Some((
             width,
             height,
             Affine::translate((bbox.x0, bbox.y0)) * Affine::scale(inv_scale),
-        )
+        ))
     }
 
     /// Rasterize the shading into a straight (non-premultiplied) RGBA8
@@ -187,6 +212,21 @@ impl EncodedShadingPattern {
 impl ShadingPattern {
     /// Encode the shading pattern.
     pub fn encode(&self) -> EncodedShadingPattern {
+        match self.encode_when(&mut || true) {
+            Some(encoded) => encoded,
+            None => unreachable!("an always-live demand cannot cancel encoding"),
+        }
+    }
+
+    /// Like [`Self::encode`], but returns `None` when demand expires while mesh
+    /// patches are sampled.
+    pub fn encode_when(
+        &self,
+        should_continue: &mut dyn FnMut() -> bool,
+    ) -> Option<EncodedShadingPattern> {
+        if !should_continue() {
+            return None;
+        }
         let base_transform;
 
         let shading_type = match self.shading.shading_type.as_ref() {
@@ -217,7 +257,7 @@ impl ShadingPattern {
                 function,
             } => {
                 let full_transform = self.matrix;
-                let samples = sample_triangles(triangles, full_transform);
+                let samples = sample_triangles(triangles, full_transform, should_continue)?;
 
                 base_transform = Affine::IDENTITY;
 
@@ -233,7 +273,7 @@ impl ShadingPattern {
                 }
 
                 let full_transform = self.matrix;
-                let samples = sample_triangles(&triangles, full_transform);
+                let samples = sample_triangles(&triangles, full_transform, should_continue)?;
 
                 base_transform = Affine::IDENTITY;
 
@@ -249,7 +289,7 @@ impl ShadingPattern {
                 }
 
                 let full_transform = self.matrix;
-                let samples = sample_triangles(&triangles, full_transform);
+                let samples = sample_triangles(&triangles, full_transform, should_continue)?;
 
                 base_transform = Affine::IDENTITY;
 
@@ -274,14 +314,18 @@ impl ShadingPattern {
             .map(|b| color_space.to_rgba(b, 1.0))
             .unwrap_or(AlphaColor::TRANSPARENT);
 
-        EncodedShadingPattern {
+        if !should_continue() {
+            return None;
+        }
+
+        Some(EncodedShadingPattern {
             color_space,
             background_color,
             shading_type,
             base_transform,
             opacity: self.opacity,
             transfer_function: self.transfer_function.clone(),
-        }
+        })
     }
 }
 
@@ -332,10 +376,14 @@ fn encode_axial_shading(
 fn sample_triangles(
     triangles: &[Triangle],
     transform: Affine,
-) -> FxHashMap<(u16, u16), ColorComponents> {
+    should_continue: &mut dyn FnMut() -> bool,
+) -> Option<FxHashMap<(u16, u16), ColorComponents>> {
     let mut map = FxHashMap::default();
 
-    for t in triangles {
+    for (index, t) in triangles.iter().enumerate() {
+        if index % 64 == 0 && !should_continue() {
+            return None;
+        }
         let t = {
             let p0 = transform * t.p0.point;
             let p1 = transform * t.p1.point;
@@ -353,7 +401,10 @@ fn sample_triangles(
 
         let bbox = t.bounding_box();
 
-        for y in (bbox.y0.floor() as u16)..(bbox.y1.ceil() as u16) {
+        for (row, y) in ((bbox.y0.floor() as u16)..(bbox.y1.ceil() as u16)).enumerate() {
+            if row % 256 == 0 && !should_continue() {
+                return None;
+            }
             for x in (bbox.x0.floor() as u16)..(bbox.x1.ceil() as u16) {
                 let point = Point::new(x as f64, y as f64);
                 if t.contains_point(point) {
@@ -363,7 +414,10 @@ fn sample_triangles(
         }
     }
 
-    map
+    if !should_continue() {
+        return None;
+    }
+    Some(map)
 }
 
 fn encode_function_shading(domain: &[f32; 4], function: &ShadingFunction) -> EncodedShadingType {

@@ -7,6 +7,8 @@
 //!
 //! `KITAB_PDF_BITMAP_LEGACY=1` restores the old serial byte loops, for A/B measurement.
 //! `KITAB_PDF_BITMAP_THREADS=1` keeps the packed path but forces it onto one thread.
+//! `KITAB_PDF_BITMAP_PREV=1` keeps the packed path but restores the previous per-pixel
+//! interpolation and four-byte coverage stores, for A/B against the fused versions.
 
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -20,6 +22,15 @@ const MAX_WORKERS: usize = 4;
 fn legacy() -> bool {
     static LEGACY: OnceLock<bool> = OnceLock::new();
     *LEGACY.get_or_init(|| std::env::var("KITAB_PDF_BITMAP_LEGACY").is_ok_and(|value| value == "1"))
+}
+
+/// Selects the packed implementations that preceded the D79 fused store and row-pair cache.
+///
+/// `KITAB_PDF_BITMAP_PREV=1` restores them so a real page can be A/B compared without
+/// keeping a second binary; both versions must stay byte-identical.
+fn previous_bitmap() -> bool {
+    static PREVIOUS: OnceLock<bool> = OnceLock::new();
+    *PREVIOUS.get_or_init(|| std::env::var("KITAB_PDF_BITMAP_PREV").is_ok_and(|value| value == "1"))
 }
 
 /// Keep image transforms on one small, reusable pool instead of creating threads per image.
@@ -44,7 +55,7 @@ fn bitmap_pool() -> Option<&'static ThreadPool> {
     .as_ref()
 }
 
-fn pool_for_bitmap(width: u32, height: u32) -> Option<&'static ThreadPool> {
+pub(crate) fn pool_for_bitmap(width: u32, height: u32) -> Option<&'static ThreadPool> {
     if legacy() {
         return None;
     }
@@ -84,6 +95,19 @@ fn write_packed(destination: &mut [MaybeUninit<u8>], packed: [u8; 4]) {
             destination.as_mut_ptr().cast::<u8>(),
             packed.len(),
         );
+    }
+}
+
+/// Write one native-endian 32-bit pixel (its bytes are `[r, g, b, a]`).
+///
+/// The LUT holds `u32::from_ne_bytes`, so this writes exactly the four bytes
+/// `write_packed` would, in one store instead of a four-byte copy.
+fn write_packed_u32(destination: &mut [MaybeUninit<u8>], packed: u32) {
+    debug_assert_eq!(destination.len(), 4);
+    // SAFETY: four `MaybeUninit<u8>` slots are initialized by the store; the destination may
+    // be unaligned (row starts are 4-byte aligned here, but the helper must not rely on it).
+    unsafe {
+        std::ptr::write_unaligned(destination.as_mut_ptr().cast::<u32>(), packed);
     }
 }
 
@@ -205,6 +229,46 @@ pub(crate) fn rgba_from_bgra(source: &[u8], width: u32, height: u32) -> Vec<u8> 
     assume_init_bytes(output)
 }
 
+/// Whether the WIC buffer is converted in place rather than copied first.
+///
+/// Default on. Measured on a 26-page scanned book at 1x (D78): conversion
+/// 3.32 → 1.15 ms per page (2.87x) and peak working set 311.1 → 284.1 MB,
+/// with byte-identical output on every page. `KITAB_PDF_JPEG_INPLACE=0`
+/// restores the copying baseline for A/B.
+fn inplace_bgra() -> bool {
+    static INPLACE: OnceLock<bool> = OnceLock::new();
+    *INPLACE
+        .get_or_init(|| std::env::var("KITAB_PDF_JPEG_INPLACE").map_or(true, |value| value != "0"))
+}
+
+/// Swizzle an exclusively owned WIC BGRA buffer into straight RGBA8.
+///
+/// Only the red and blue bytes move; alpha and every sample value are kept, so
+/// the result is byte-identical to [`rgba_from_bgra`] while reusing the decode
+/// allocation instead of holding a second full-size buffer.
+pub(crate) fn rgba_from_owned_bgra(mut source: Vec<u8>, width: u32, height: u32) -> Vec<u8> {
+    let valid = row_layout(width, height, 4)
+        .is_some_and(|(stride, _, len)| stride > 0 && len == source.len());
+    if !inplace_bgra() || !valid || legacy() {
+        return rgba_from_bgra(&source, width, height);
+    }
+    swizzle_bgra_in_place(&mut source, width, height);
+    source
+}
+
+fn swizzle_bgra_in_place(source: &mut [u8], width: u32, height: u32) {
+    let row = |bytes: &mut [u8]| {
+        for pixel in bytes.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    };
+    if let Some(pool) = pool_for_bitmap(width, height) {
+        pool.install(|| source.par_chunks_mut(width as usize * 4).for_each(row));
+    } else {
+        row(source);
+    }
+}
+
 fn rgba_from_bgra_legacy(source: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(source.len());
     for bgra in source.chunks_exact(4) {
@@ -272,7 +336,60 @@ fn rgba_from_luma_legacy(source: &[u8]) -> Vec<u8> {
 
 /// Expand 8-bit mask coverage into an RGBA image of one colour, with `alpha * coverage / 255`
 /// as the pixel alpha (the stencil-mask path).
+///
+/// The LUT holds the whole native-endian pixel, so each sample is one 32-bit store instead of a
+/// four-byte copy; the bytes are identical to `rgba_from_coverage_previous`. That function is
+/// reachable with `KITAB_PDF_BITMAP_PREV=1` for A/B measurement.
 pub(crate) fn rgba_from_coverage(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    rgb: [u8; 3],
+    alpha: u8,
+) -> Vec<u8> {
+    let rows_match = (width as usize)
+        .checked_mul(height as usize)
+        .is_some_and(|pixels| pixels == source.len() && pixels > 0);
+    if legacy() || !rows_match {
+        return rgba_from_coverage_legacy(source, rgb, alpha);
+    }
+    if previous_bitmap() {
+        return rgba_from_coverage_previous(source, width, height, rgb, alpha);
+    }
+
+    let lut: [u32; 256] = std::array::from_fn(|value| {
+        let pixel_alpha = (value as u16 * u16::from(alpha) / 255) as u8;
+        u32::from_ne_bytes([rgb[0], rgb[1], rgb[2], pixel_alpha])
+    });
+    let source_stride = width as usize;
+    let Some(output_len) = source.len().checked_mul(4) else {
+        return rgba_from_coverage_legacy(source, rgb, alpha);
+    };
+    let mut output = uninit_bytes(output_len);
+    let rows = |output: &mut [MaybeUninit<u8>], source: &[u8]| {
+        for (rgba, &value) in output.chunks_exact_mut(4).zip(source) {
+            write_packed_u32(rgba, lut[usize::from(value)]);
+        }
+    };
+    if let Some(pool) = pool_for_bitmap(width, height) {
+        pool.install(|| {
+            output
+                .par_chunks_mut(source_stride * 4)
+                .zip(source.par_chunks(source_stride))
+                .for_each(|(row, source)| rows(row, source));
+        });
+    } else {
+        for (row, source) in output
+            .chunks_mut(source_stride * 4)
+            .zip(source.chunks(source_stride))
+        {
+            rows(row, source);
+        }
+    }
+    assume_init_bytes(output)
+}
+
+fn rgba_from_coverage_previous(
     source: &[u8],
     width: u32,
     height: u32,
@@ -283,13 +400,6 @@ pub(crate) fn rgba_from_coverage(
         let pixel_alpha = (u16::from(value as u8) * u16::from(alpha) / 255) as u8;
         [rgb[0], rgb[1], rgb[2], pixel_alpha]
     });
-
-    let rows_match = (width as usize)
-        .checked_mul(height as usize)
-        .is_some_and(|pixels| pixels == source.len() && pixels > 0);
-    if legacy() || !rows_match {
-        return rgba_from_coverage_legacy(source, rgb, alpha);
-    }
 
     let source_stride = width as usize;
     let Some(output_len) = source.len().checked_mul(4) else {
@@ -422,18 +532,23 @@ fn sample_channel<const CHANNELS: usize>(
     (top * (1.0 - y.weight) + bottom * y.weight).round() as u8
 }
 
-/// MRC scans store low-frequency colour separately from fine text coverage. Never
-/// reduce that coverage to the colour grid: preserve the larger grid on *each*
-/// axis and interpolate the other plane onto it. The caller compensates the image
-/// matrix for the new dimensions, retaining a single quad and its edge coverage.
-fn higher_resolution_alpha<const CHANNELS: usize>(
-    source: &[u8],
+/// Validated geometry for interpolating a colour plane and a finer mask onto one grid.
+struct FusedPlan {
+    out_width: u32,
+    out_height: u32,
+    row_bytes: usize,
+    output_len: usize,
+    exact_alpha: bool,
+}
+
+fn plan_fused_grid<const CHANNELS: usize>(
+    source_len: usize,
     width: u32,
     height: u32,
-    alpha: &[u8],
+    alpha_len: usize,
     alpha_width: u32,
     alpha_height: u32,
-) -> Option<(Vec<u8>, u32, u32)> {
+) -> Option<FusedPlan> {
     if width == 0
         || height == 0
         || alpha_width == 0
@@ -442,11 +557,11 @@ fn higher_resolution_alpha<const CHANNELS: usize>(
     {
         return None;
     }
-    let source_len = (width as usize)
+    let source_len_expected = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(CHANNELS)?;
-    let alpha_len = (alpha_width as usize).checked_mul(alpha_height as usize)?;
-    if source.len() != source_len || alpha.len() != alpha_len {
+    let alpha_len_expected = (alpha_width as usize).checked_mul(alpha_height as usize)?;
+    if source_len != source_len_expected || alpha_len != alpha_len_expected {
         return None;
     }
     let out_width = width.max(alpha_width);
@@ -463,14 +578,168 @@ fn higher_resolution_alpha<const CHANNELS: usize>(
     {
         return None;
     }
+    Some(FusedPlan {
+        out_width,
+        out_height,
+        row_bytes,
+        output_len,
+        exact_alpha: alpha_width == out_width && alpha_height == out_height,
+    })
+}
+
+/// The horizontally interpolated top and bottom source rows for one band of output rows.
+///
+/// `axis_samples` maps a run of consecutive output rows to the same pair of source rows, so a
+/// row-parallel split only recomputes the horizontal pass when that pair changes. The values
+/// are the exact `top`/`bottom` terms of `sample_channel`, which keeps the rounding identical.
+struct RowPair<const CHANNELS: usize> {
+    rows: Option<(usize, usize)>,
+    top: Vec<f64>,
+    bottom: Vec<f64>,
+}
+
+impl<const CHANNELS: usize> RowPair<CHANNELS> {
+    fn new(columns: usize) -> Self {
+        Self {
+            rows: None,
+            top: vec![0.0; CHANNELS * columns],
+            bottom: vec![0.0; CHANNELS * columns],
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        source: &[u8],
+        width: usize,
+        samples: &[AxisSample],
+        (top_row, bottom_row): (usize, usize),
+    ) {
+        if self.rows == Some((top_row, bottom_row)) {
+            return;
+        }
+        let columns = samples.len();
+        for (x, sample) in samples.iter().enumerate() {
+            let top_left = (top_row * width + sample.low) * CHANNELS;
+            let top_right = (top_row * width + sample.high) * CHANNELS;
+            let bottom_left = (bottom_row * width + sample.low) * CHANNELS;
+            let bottom_right = (bottom_row * width + sample.high) * CHANNELS;
+            for channel in 0..CHANNELS {
+                self.top[channel * columns + x] = f64::from(source[top_left + channel])
+                    * (1.0 - sample.weight)
+                    + f64::from(source[top_right + channel]) * sample.weight;
+                self.bottom[channel * columns + x] = f64::from(source[bottom_left + channel])
+                    * (1.0 - sample.weight)
+                    + f64::from(source[bottom_right + channel]) * sample.weight;
+            }
+        }
+        self.rows = Some((top_row, bottom_row));
+    }
+}
+
+/// MRC scans store low-frequency colour separately from fine text coverage. Never
+/// reduce that coverage to the colour grid: preserve the larger grid on *each*
+/// axis and interpolate the other plane onto it. The caller compensates the image
+/// matrix for the new dimensions, retaining a single quad and its edge coverage.
+///
+/// When the mask already sits on the output grid (the usual MRC case) the horizontal
+/// pass is shared by every output row that maps to the same source row pair. The
+/// per-pixel arithmetic and rounding are unchanged; `KITAB_PDF_BITMAP_PREV=1`
+/// selects the previous per-pixel implementation for A/B.
+fn higher_resolution_alpha<const CHANNELS: usize>(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    alpha: &[u8],
+    alpha_width: u32,
+    alpha_height: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let plan = plan_fused_grid::<CHANNELS>(
+        source.len(),
+        width,
+        height,
+        alpha.len(),
+        alpha_width,
+        alpha_height,
+    )?;
+    if previous_bitmap() || !plan.exact_alpha {
+        return higher_resolution_alpha_previous::<CHANNELS>(
+            &plan,
+            source,
+            width,
+            height,
+            alpha,
+            alpha_width,
+            alpha_height,
+        );
+    }
+
+    let out_width = plan.out_width;
+    let out_height = plan.out_height;
+    let columns = out_width as usize;
+    let color_x = axis_samples(width, out_width);
+    let color_y = axis_samples(height, out_height);
     let mut output: Vec<MaybeUninit<u8>> = Vec::new();
-    output.try_reserve_exact(output_len).ok()?;
+    output.try_reserve_exact(plan.output_len).ok()?;
     // SAFETY: MaybeUninit permits uninitialized bytes; each row writes all slots.
-    unsafe { output.set_len(output_len) };
+    unsafe { output.set_len(plan.output_len) };
+    let row = |pair: &mut RowPair<CHANNELS>, y: usize, out: &mut [MaybeUninit<u8>]| {
+        let sample = color_y[y];
+        pair.prepare(source, width as usize, &color_x, (sample.low, sample.high));
+        let top_weight = 1.0 - sample.weight;
+        for (x, pixel) in out.chunks_exact_mut(4).enumerate() {
+            let red = (pair.top[x] * top_weight + pair.bottom[x] * sample.weight).round() as u8;
+            let (green, blue) = if CHANNELS == 1 {
+                (red, red)
+            } else {
+                (
+                    (pair.top[columns + x] * top_weight + pair.bottom[columns + x] * sample.weight)
+                        .round() as u8,
+                    (pair.top[2 * columns + x] * top_weight
+                        + pair.bottom[2 * columns + x] * sample.weight)
+                        .round() as u8,
+                )
+            };
+            write_packed(pixel, [red, green, blue, alpha[y * columns + x]]);
+        }
+    };
+    if let Some(pool) = pool_for_bitmap(out_width, out_height) {
+        pool.install(|| {
+            output
+                .par_chunks_mut(plan.row_bytes)
+                .enumerate()
+                .for_each_init(
+                    || RowPair::<CHANNELS>::new(columns),
+                    |pair, (y, out)| row(pair, y, out),
+                );
+        });
+    } else {
+        let mut pair = RowPair::<CHANNELS>::new(columns);
+        for (y, out) in output.chunks_mut(plan.row_bytes).enumerate() {
+            row(&mut pair, y, out);
+        }
+    }
+    Some((assume_init_bytes(output), out_width, out_height))
+}
+
+fn higher_resolution_alpha_previous<const CHANNELS: usize>(
+    plan: &FusedPlan,
+    source: &[u8],
+    width: u32,
+    height: u32,
+    alpha: &[u8],
+    alpha_width: u32,
+    alpha_height: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let out_width = plan.out_width;
+    let out_height = plan.out_height;
+    let mut output: Vec<MaybeUninit<u8>> = Vec::new();
+    output.try_reserve_exact(plan.output_len).ok()?;
+    // SAFETY: MaybeUninit permits uninitialized bytes; each row writes all slots.
+    unsafe { output.set_len(plan.output_len) };
     let color_x = axis_samples(width, out_width);
     let color_y = axis_samples(height, out_height);
     // The common case keeps the mask's exact grid, with no alpha resampling at all.
-    let exact_alpha = alpha_width == out_width && alpha_height == out_height;
+    let exact_alpha = plan.exact_alpha;
     let alpha_x = (!exact_alpha).then(|| axis_samples(alpha_width, out_width));
     let alpha_y = (!exact_alpha).then(|| axis_samples(alpha_height, out_height));
     let row = |y: usize, out: &mut [MaybeUninit<u8>]| {
@@ -501,13 +770,13 @@ fn higher_resolution_alpha<const CHANNELS: usize>(
     if let Some(pool) = pool_for_bitmap(out_width, out_height) {
         pool.install(|| {
             output
-                .par_chunks_mut(row_bytes)
+                .par_chunks_mut(plan.row_bytes)
                 .enumerate()
                 .for_each(|(y, out)| row(y, out))
         });
     } else {
         output
-            .chunks_mut(row_bytes)
+            .chunks_mut(plan.row_bytes)
             .enumerate()
             .for_each(|(y, out)| row(y, out));
     }
@@ -665,7 +934,114 @@ pub(crate) fn rgba_from_luma_with_alpha(
 
 #[cfg(test)]
 mod tests {
-    use super::{rgba_from_luma_with_alpha, rgba_from_rgb_with_alpha, shrink_mask};
+    use super::{
+        higher_resolution_alpha, higher_resolution_alpha_previous, plan_fused_grid, rgba_from_bgra,
+        rgba_from_bgra_legacy, rgba_from_coverage, rgba_from_coverage_legacy,
+        rgba_from_coverage_previous, rgba_from_luma_with_alpha, rgba_from_rgb_with_alpha,
+        shrink_mask, swizzle_bgra_in_place,
+    };
+
+    #[test]
+    fn u32_coverage_lut_writes_the_same_bytes_as_the_previous_lut() {
+        for (width, height) in [(1u32, 1u32), (17, 9), (257, 129), (600, 500)] {
+            let source: Vec<u8> = (0..width as usize * height as usize)
+                .map(|index| ((index * 73 + index / 11) % 256) as u8)
+                .collect();
+            for (rgb, alpha) in [
+                ([0u8, 0, 0], 255u8),
+                ([173, 41, 3], 0),
+                ([9, 200, 255], 128),
+                ([255, 255, 255], 254),
+            ] {
+                let previous = rgba_from_coverage_previous(&source, width, height, rgb, alpha);
+                assert_eq!(
+                    rgba_from_coverage(&source, width, height, rgb, alpha),
+                    previous,
+                    "{width}x{height} {rgb:?} alpha={alpha}"
+                );
+                assert_eq!(
+                    rgba_from_coverage_legacy(&source, rgb, alpha),
+                    previous,
+                    "the serial reference must agree too"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fused_row_pair_matches_previous_for_luma_and_rgb() {
+        fn check<const CHANNELS: usize>(cases: &[(u32, u32, u32, u32)]) {
+            for &(width, height, alpha_width, alpha_height) in cases {
+                let source: Vec<u8> = (0..width as usize * height as usize * CHANNELS)
+                    .map(|index| ((index * 37 + index / 5) % 256) as u8)
+                    .collect();
+                let alpha: Vec<u8> = (0..alpha_width as usize * alpha_height as usize)
+                    .map(|index| ((index * 29 + index / 3) % 256) as u8)
+                    .collect();
+                let plan = plan_fused_grid::<CHANNELS>(
+                    source.len(),
+                    width,
+                    height,
+                    alpha.len(),
+                    alpha_width,
+                    alpha_height,
+                )
+                .expect("the test grids are valid");
+                let previous = higher_resolution_alpha_previous::<CHANNELS>(
+                    &plan,
+                    &source,
+                    width,
+                    height,
+                    &alpha,
+                    alpha_width,
+                    alpha_height,
+                );
+                let current = higher_resolution_alpha::<CHANNELS>(
+                    &source,
+                    width,
+                    height,
+                    &alpha,
+                    alpha_width,
+                    alpha_height,
+                );
+                assert_eq!(
+                    current, previous,
+                    "channels={CHANNELS} {width}x{height} mask {alpha_width}x{alpha_height}"
+                );
+            }
+        }
+        // Exact mask grid (the MRC case), a crossing pair with mask resampling,
+        // and one large case that exercises the row-parallel pool.
+        let cases = [
+            (1u32, 1u32, 8u32, 8u32),
+            (3, 2, 17, 9),
+            (5, 7, 23, 31),
+            (10, 4, 4, 9),
+            (4, 3, 10, 9),
+            (600, 500, 650, 520),
+        ];
+        check::<1>(&cases);
+        check::<3>(&cases);
+    }
+
+    #[test]
+    fn inplace_swizzle_matches_copied_conversion_and_keeps_the_allocation() {
+        for (width, height) in [(1u32, 1u32), (17, 9), (1025, 257)] {
+            let source: Vec<u8> = (0..width as usize * height as usize * 4)
+                .map(|index| ((index * 37 + index / 7) % 256) as u8)
+                .collect();
+            let expected = rgba_from_bgra(&source, width, height);
+            let expected_legacy = rgba_from_bgra_legacy(&source);
+            assert_eq!(expected, expected_legacy);
+            let mut owned = source.clone();
+            let pointer = owned.as_ptr();
+            let capacity = owned.capacity();
+            swizzle_bgra_in_place(&mut owned, width, height);
+            assert_eq!(owned, expected);
+            assert_eq!(owned.as_ptr(), pointer, "the WIC allocation must be reused");
+            assert_eq!(owned.capacity(), capacity);
+        }
+    }
 
     #[test]
     fn rgb_alpha_is_preserved_and_resampled_over_image_rect() {

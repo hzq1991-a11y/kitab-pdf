@@ -3,6 +3,7 @@
 //! The `hep` feature additionally exposes the research archive renderer and its
 //! render-plan API. Product builds leave it disabled; research tools opt in.
 
+pub mod image_cache;
 pub mod native;
 pub mod pixels;
 

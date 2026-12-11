@@ -15,7 +15,7 @@ pub(crate) fn show_text_string<'a>(
     text: &object::String<'_>,
 ) {
     begin_glyph_run(ctx);
-    append_text_string(ctx, resources, text);
+    append_text_string(ctx, device, resources, text);
     show_glyph_run(ctx, device);
 }
 
@@ -25,6 +25,7 @@ pub(crate) fn begin_glyph_run(ctx: &mut Context<'_>) {
 
 pub(crate) fn append_text_string<'a>(
     ctx: &mut Context<'a>,
+    device: &mut impl Device<'a>,
     resources: &Resources<'a>,
     text: &object::String<'_>,
 ) {
@@ -42,6 +43,9 @@ pub(crate) fn append_text_string<'a>(
 
     let mut cur_idx = 0;
     while cur_idx < bytes.len() {
+        if !device.should_continue() {
+            break;
+        }
         let (code, adv) = font.read_code(bytes, cur_idx);
         cur_idx += adv;
 
@@ -76,7 +80,8 @@ pub(crate) fn next_line(ctx: &mut Context<'_>, tx: f64, ty: f64) {
 }
 
 pub(crate) fn show_glyph_run<'a>(ctx: &mut Context<'a>, device: &mut impl Device<'a>) {
-    if ctx.glyph_scratch.is_empty() {
+    if ctx.glyph_scratch.is_empty() || !device.should_continue() {
+        ctx.glyph_scratch.clear();
         return;
     }
 
@@ -122,6 +127,9 @@ pub(crate) fn show_glyph_run<'a>(ctx: &mut Context<'a>, device: &mut impl Device
         ) {
             let mut clip_path = BezPath::new();
             for glyph in run.glyphs() {
+                if !device.should_continue() {
+                    break;
+                }
                 clip_glyph(&mut clip_path, glyph);
             }
             Some(clip_path)

@@ -280,6 +280,67 @@ fn colored_type3_without_declared_bounds_uses_charproc_geometry() {
 }
 
 #[test]
+fn glyphs_without_ink_get_boxes_from_their_advances() {
+    // Hidden OCR layers over scanned pages use fonts whose glyph programs draw
+    // nothing: there is no ink to measure, only the positions in the content
+    // stream. Selecting such text used to paint nothing at all.
+    let pdf = document(
+        &["BT /F1 40 Tf 50 100 Td (AA) Tj ET".into()],
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+         /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /A 4 0 R >> \
+         /Encoding << /Type /Encoding /Differences [65 /A] >> \
+         /FirstChar 65 /LastChar 65 /Widths [600] /Resources << >> >>",
+        &[stream("600 0 d0")],
+    );
+    let extracted = chars(&pdf, 0);
+    assert_eq!(text(&extracted), "AA");
+    let [first, second] = [&extracted[0], &extracted[1]];
+    for ch in &extracted {
+        assert!(ch.w > 0.0 && ch.h > 0.0, "no box to highlight: {ch:?}");
+    }
+    // 600 units of a 40-point em at 0.001: one glyph is 24 points wide.
+    assert!((first.w - 24.0).abs() < 0.5, "advance width: {first:?}");
+    assert!((first.h - 40.0).abs() < 1.0, "line height: {first:?}");
+    assert!(
+        (second.x - first.x - 24.0).abs() < 0.5,
+        "the second glyph starts one advance on: {first:?} {second:?}"
+    );
+    // The box sits on the line: the 220-point page is flipped, so the baseline
+    // written at y = 100 is at 120, with the ascender above it.
+    assert!(
+        (first.y - (120.0 - 0.82 * first.h)).abs() < 1.0,
+        "ascender above the baseline: {first:?}"
+    );
+}
+
+#[test]
+fn glyphs_without_ink_keep_their_box_turned_with_the_line() {
+    // The same empty font on a rotated page: the box follows the glyphs.
+    let pdf = document(
+        &["q 0 1 -1 0 200 60 cm BT /F1 40 Tf 0 0 Td (AA) Tj ET Q".into()],
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+         /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /A 4 0 R >> \
+         /Encoding << /Type /Encoding /Differences [65 /A] >> \
+         /FirstChar 65 /LastChar 65 /Widths [600] /Resources << >> >>",
+        &[stream("600 0 d0")],
+    );
+    let extracted = chars(&pdf, 0);
+    assert_eq!(text(&extracted), "AA");
+    let [first, second] = [&extracted[0], &extracted[1]];
+    for ch in &extracted {
+        assert!(ch.w > 0.0 && ch.h > 0.0, "no box to highlight: {ch:?}");
+    }
+    assert!(
+        (first.h - 24.0).abs() < 0.5 && (first.w - 40.0).abs() < 1.0,
+        "a quarter turn swaps width and height: {first:?}"
+    );
+    assert!(
+        (first.y - second.y - 24.0).abs() < 0.5 && (first.x - second.x).abs() < 0.5,
+        "the next glyph runs up the page: {first:?} {second:?}"
+    );
+}
+
+#[test]
 fn malformed_tounicode_system_info_keeps_text_and_identical_artwork() {
     // HEPR 0.2.5 compatibility case: ToUnicode maps character codes to text;
     // its placeholder CIDSystemInfo must not suppress text or font artwork.

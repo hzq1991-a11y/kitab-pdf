@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 gpui = { workspace = true }
 image = { workspace = true }
+serde_json.workspace = true
 # G2: render a real page on the GPU instead of clearing the texture green.
 kitab-pdf-scene = { workspace = true }
 kitab-render-gpu = { workspace = true }

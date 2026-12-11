@@ -3652,6 +3652,7 @@ dependencies = [
  "image",
  "kitab-pdf-scene",
  "kitab-render-gpu",
+ "serde_json",
  "windows 0.61.3",
 ]
 
@@ -3739,6 +3740,7 @@ version = "0.1.0"
 dependencies = [
  "fontdb 0.23.0",
  "hayro",
+ "hayro-cmap",
  "kurbo 0.13.1",
  "rayon",
  "ttf-parser 0.25.1",

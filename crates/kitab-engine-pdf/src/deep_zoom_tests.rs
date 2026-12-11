@@ -38,10 +38,11 @@ fn area_cache_reuses_concurrent_requests_and_invalidates_on_source_replacement()
             .collect::<Vec<_>>()
     });
     assert!(results.iter().all(|scene| Arc::ptr_eq(scene, &results[0])));
-    let fresh = kitab_pdf_scene::sampling::area_scene(&source, 0.25);
+    let fresh = Arc::new(kitab_pdf_scene::sampling::area_scene(&source, 0.25));
+    let cache = ImagePixmapCache::default();
     assert_eq!(
-        render_page_bitmap(&fresh, 0.25, 0).bgra,
-        render_page_bitmap(&results[0], 0.25, 0).bgra
+        render_page_bitmap(&fresh, 0.25, 0, &cache).bgra,
+        render_page_bitmap(&results[0], 0.25, 0, &cache).bgra
     );
     assert!(
         area_scene_when(&doc, 0, source.clone(), 0.25, 8, &|| false)
@@ -126,7 +127,7 @@ fn area_cache_reuses_concurrent_requests_and_invalidates_on_source_replacement()
     let old = area_scene_when(&doc, 0, source.clone(), 0.25, 8, &|| true)
         .unwrap()
         .unwrap();
-    assert_eq!(old.as_ref(), &fresh);
+    assert_eq!(old.as_ref(), fresh.as_ref());
     {
         let mut cache = doc.scenes.lock().unwrap();
         assert_eq!(cache.area.len(), 1);
@@ -227,7 +228,7 @@ fn cancelled_old_settings_cannot_replace_the_new_scene_cache() {
 
 #[test]
 fn nearest_and_bilinear_produce_distinct_image_pixels() {
-    let page = PageScene {
+    let page = Arc::new(PageScene {
         width: 16.0,
         height: 8.0,
         items: vec![Item::Image {
@@ -236,11 +237,13 @@ fn nearest_and_bilinear_produce_distinct_image_pixels() {
             rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
             matrix: [8.0, 0.0, 0.0, 8.0, 0.0, 0.0],
         }],
-    };
+    });
+    let cache = ImagePixmapCache::default();
     let nearest =
-        kitab_pdf_scene::sampling::with_nearest(true, || render_page_bitmap(&page, 1.0, 0));
-    let linear =
-        kitab_pdf_scene::sampling::with_nearest(false, || render_page_bitmap(&page, 1.0, 0));
+        kitab_pdf_scene::sampling::with_nearest(true, || render_page_bitmap(&page, 1.0, 0, &cache));
+    let linear = kitab_pdf_scene::sampling::with_nearest(false, || {
+        render_page_bitmap(&page, 1.0, 0, &cache)
+    });
     let n = pixel(&nearest, 7, 4);
     let b = pixel(&linear, 7, 4);
     assert!(
@@ -263,7 +266,7 @@ fn area_scan_tiles_match_whole_page_and_preserve_the_mean() {
             rgba.extend_from_slice(&[c, c, c, 255]);
         }
     }
-    let page = PageScene {
+    let page = Arc::new(PageScene {
         width: 128.0,
         height: 64.0,
         items: vec![Item::Image {
@@ -272,16 +275,17 @@ fn area_scan_tiles_match_whole_page_and_preserve_the_mean() {
             rgba,
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         }],
-    };
-    let filtered = kitab_pdf_scene::sampling::area_scene(&page, 0.25);
-    let whole = render_page_bitmap(&filtered, 0.25, 0);
+    });
+    let filtered = Arc::new(kitab_pdf_scene::sampling::area_scene(&page, 0.25));
+    let cache = ImagePixmapCache::default();
+    let whole = render_page_bitmap(&filtered, 0.25, 0, &cache);
     for (x, y, w, h) in [
         (0, 0, 7, 16),
         (7, 0, 11, 16),
         (18, 0, 14, 16),
         (3, 5, 19, 7),
     ] {
-        let tile = render_tile_bitmap(&filtered, 0.25, 0, TilePx { x, y, w, h }).unwrap();
+        let tile = render_tile_bitmap(&filtered, 0.25, 0, TilePx { x, y, w, h }, &cache).unwrap();
         for row in 0..h {
             for col in 0..w {
                 assert_eq!(pixel(&tile, col, row), pixel(&whole, x + col, y + row));
@@ -368,14 +372,15 @@ fn pixel(bitmap: &Bitmap, x: u32, y: u32) -> [u8; 4] {
 
 #[test]
 fn quarter_turns_preserve_the_colours_and_swap_non_square_page_dimensions() {
-    let page = four_colour_page();
+    let page = Arc::new(four_colour_page());
+    let cache = ImagePixmapCache::default();
     for (rotation, expected) in [
         (0, [RED, GREEN, BLUE, YELLOW]),
         (90, [BLUE, RED, YELLOW, GREEN]),
         (180, [YELLOW, BLUE, GREEN, RED]),
         (270, [GREEN, YELLOW, RED, BLUE]),
     ] {
-        let bitmap = render_page_bitmap(&page, 1.25, rotation);
+        let bitmap = render_page_bitmap(&page, 1.25, rotation, &cache);
         let size = if rotation % 180 == 0 {
             (100, 60)
         } else {
@@ -400,9 +405,10 @@ fn quarter_turns_preserve_the_colours_and_swap_non_square_page_dimensions() {
 
 #[test]
 fn rotated_tiles_return_exact_dimensions_and_match_the_rotated_page_at_their_offset() {
-    let page = four_colour_page();
+    let page = Arc::new(four_colour_page());
+    let cache = ImagePixmapCache::default();
     for rotation in [0, 90, 180, 270] {
-        let whole = render_page_bitmap(&page, 1.25, rotation);
+        let whole = render_page_bitmap(&page, 1.25, rotation, &cache);
         for (x, y) in [
             (5, 3),
             (whole.width - 19, 3),
@@ -410,7 +416,7 @@ fn rotated_tiles_return_exact_dimensions_and_match_the_rotated_page_at_their_off
             (whole.width - 19, whole.height - 13),
         ] {
             let rect = TilePx { x, y, w: 11, h: 7 };
-            let tile = render_tile_bitmap(&page, 1.25, rotation, rect).unwrap();
+            let tile = render_tile_bitmap(&page, 1.25, rotation, rect, &cache).unwrap();
             assert_eq!((tile.width, tile.height), (rect.w, rect.h));
             assert_eq!(tile.bgra.len(), (rect.w * rect.h * 4) as usize);
             for row in 0..rect.h {
@@ -428,13 +434,14 @@ fn rotated_tiles_return_exact_dimensions_and_match_the_rotated_page_at_their_off
 
 #[test]
 fn whole_page_standins_bound_long_edges_without_allocating_a_long_page() {
-    let page = PageScene {
+    let page = Arc::new(PageScene {
         width: 100_000.0,
         height: 1.0,
         items: Vec::new(),
-    };
+    });
+    let cache = ImagePixmapCache::default();
     for (rotation, size) in [(0, (8192, 1)), (90, (1, 8192))] {
-        let bitmap = render_page_bitmap(&page, 1.0, rotation);
+        let bitmap = render_page_bitmap(&page, 1.0, rotation, &cache);
         assert_eq!((bitmap.width, bitmap.height), size);
         assert_eq!(bitmap.bgra.len(), 8192 * 4);
         assert!(bitmap.bgra.iter().all(|channel| *channel == 255));

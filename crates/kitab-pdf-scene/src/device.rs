@@ -1,8 +1,8 @@
 //! The hayro `Device` implementation that records drawing operations into a [`PageScene`].
 
 use crate::bitmap::{
-    rgba_from_bgra, rgba_from_coverage, rgba_from_luma, rgba_from_luma_with_alpha, rgba_from_rgb,
-    rgba_from_rgb_with_alpha, shrink_mask,
+    rgba_from_coverage, rgba_from_luma, rgba_from_luma_with_alpha, rgba_from_owned_bgra,
+    rgba_from_rgb, rgba_from_rgb_with_alpha, shrink_mask,
 };
 use crate::jpeg;
 use crate::{Color, FillRule, Item, PageScene, Paint, SceneError};
@@ -12,13 +12,55 @@ use hayro::hayro_interpret::{
     BlendMode, CacheKey, ClipPath, Device, DrawMode, DrawProps, Image, ImageDrawProps, SoftMask,
 };
 use kurbo::{Affine, BezPath, Rect, Shape};
+use std::{cell::Cell, rc::Rc, time::Instant};
+
+/// One latch and sampling budget shared by every recorder in this compilation.
+/// Keep expensive caller predicates (including single-flight bookkeeping) out
+/// of the per-operator fast path. False is permanent, even if demand returns.
+struct CompileCheck<'check> {
+    wanted: &'check dyn Fn() -> bool,
+    remaining: Cell<u8>,
+    cancelled: Cell<bool>,
+}
+
+impl CompileCheck<'_> {
+    fn force(&self) -> bool {
+        if self.cancelled.get() {
+            return false;
+        }
+        let live = (self.wanted)();
+        self.cancelled.set(!live);
+        self.remaining.set(64);
+        live
+    }
+
+    fn poll(&self) -> bool {
+        if self.cancelled.get() {
+            return false;
+        }
+        let remaining = self.remaining.get();
+        if remaining <= 1 {
+            self.force()
+        } else {
+            self.remaining.set(remaining - 1);
+            true
+        }
+    }
+}
+
+/// Force a sample at a scope boundary: false means the latch is cancelled or
+/// demand has expired. Unchecked recorders always want to continue.
+fn wanted(device: &SceneDevice<'_>) -> bool {
+    device.check.as_ref().is_none_or(|check| check.force())
+}
 
 /// Records `hayro_interpret` callbacks as scene items.
 ///
 /// Paths and glyph outlines are baked into page space as they arrive, so a renderer never
 /// sees a PDF matrix. Clips arrive already in device space (the interpreter resets the
 /// transform before pushing them).
-pub struct SceneDevice {
+pub struct SceneDevice<'check> {
+    check: Option<Rc<CompileCheck<'check>>>,
     items: Vec<Item>,
     /// Number of operations that had to be dropped because they are not supported yet.
     skipped: usize,
@@ -72,7 +114,7 @@ struct TextPaintScope {
     uncolored_type3_overlap: bool,
 }
 
-impl SceneDevice {
+impl SceneDevice<'_> {
     /// A recorder for a page whose user space maps into device space through `transform`.
     ///
     /// Images are decoded at twice the page's own resolution; [`Self::with_detail`] asks for
@@ -84,6 +126,7 @@ impl SceneDevice {
     /// A recorder that keeps `detail` times the page's resolution for images it decodes.
     pub fn with_detail(_transform: Affine, detail: f32) -> Self {
         Self {
+            check: None,
             items: Vec::new(),
             skipped: 0,
             groups: Vec::new(),
@@ -139,7 +182,15 @@ impl SceneDevice {
         }
         let mut recorder = SceneDevice::with_detail(Affine::IDENTITY, self.detail);
         recorder.allow_passthrough = false;
+        recorder.check = self.check.clone();
         mask.interpret(&mut recorder);
+        if recorder
+            .check
+            .as_ref()
+            .is_some_and(|check| check.cancelled.get())
+        {
+            return false;
+        }
         self.scaled_images += recorder.scaled_images();
         self.skipped += recorder.skipped();
         self.diagnostics.merge(recorder.diagnostics());
@@ -238,6 +289,7 @@ fn color_of(paint: &hayro::hayro_interpret::Paint<'_>) -> Option<Color> {
 fn shading_texture(
     pattern: &hayro::hayro_interpret::pattern::Pattern<'_>,
     bbox: kurbo::Rect,
+    should_continue: &mut dyn FnMut() -> bool,
 ) -> Option<Paint> {
     use hayro::hayro_interpret::pattern::Pattern;
 
@@ -250,17 +302,22 @@ fn shading_texture(
     let scale = (MAX_TEXTURE_SIDE / bbox.width().max(1.0))
         .min(MAX_TEXTURE_SIDE / bbox.height().max(1.0))
         .min(1.0) as f32;
-    let encoded = shading.encode();
+    let encoded = shading.encode_when(should_continue)?;
     let mut rgba = Vec::new();
-    let (width, height, image_transform) = encoded.sample_texture(bbox, scale, |sample| {
-        let quantize = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-        rgba.extend_from_slice(&[
-            quantize(sample[0]),
-            quantize(sample[1]),
-            quantize(sample[2]),
-            quantize(sample[3]),
-        ]);
-    });
+    let (width, height, image_transform) = encoded.sample_texture_when(
+        bbox,
+        scale,
+        |sample| {
+            let quantize = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba.extend_from_slice(&[
+                quantize(sample[0]),
+                quantize(sample[1]),
+                quantize(sample[2]),
+                quantize(sample[3]),
+            ]);
+        },
+        should_continue,
+    )?;
     if width == 0 || height == 0 || rgba.is_empty() {
         return None;
     }
@@ -354,9 +411,10 @@ fn paint_for(
     paint: &hayro::hayro_interpret::Paint<'_>,
     transform: Affine,
     page_bbox: kurbo::Rect,
+    should_continue: &mut dyn FnMut() -> bool,
 ) -> Option<Paint> {
     if let hayro::hayro_interpret::Paint::Pattern(pattern) = paint
-        && let Some(texture) = shading_texture(pattern, page_bbox)
+        && let Some(texture) = shading_texture(pattern, page_bbox, should_continue)
     {
         return Some(texture);
     }
@@ -432,7 +490,7 @@ fn stencil_hint(width: u32, height: u32, max: u64) -> Option<(u32, u32)> {
     ))
 }
 
-impl SceneDevice {
+impl SceneDevice<'_> {
     /// Whether an enclosing text operation already opened a compositing group
     /// for its fill and stroke callbacks.
     fn text_blend_in_effect(&self) -> bool {
@@ -440,7 +498,11 @@ impl SceneDevice {
     }
 }
 
-impl<'a> Device<'a> for SceneDevice {
+impl<'a> Device<'a> for SceneDevice<'_> {
+    fn should_continue(&mut self) -> bool {
+        self.check.as_ref().is_none_or(|check| check.poll())
+    }
+
     fn begin_text_show(&mut self, mask: Option<SoftMask<'a>>) {
         let key = mask.as_ref().map(CacheKey::cache_key);
         let pushed = self.push_soft_mask(mask.as_ref());
@@ -509,7 +571,14 @@ impl<'a> Device<'a> for SceneDevice {
             local_bbox = local_bbox.inflate(radius, radius);
         }
         let page_bbox = props.transform.transform_rect_bbox(local_bbox);
-        let Some(paint) = paint_for(&props.paint, props.transform, page_bbox) else {
+        let keep = self.check.clone();
+        let mut paint_may_continue = move || keep.as_ref().is_none_or(|check| check.force());
+        let Some(paint) = paint_for(
+            &props.paint,
+            props.transform,
+            page_bbox,
+            &mut paint_may_continue,
+        ) else {
             self.skipped += 1;
             return;
         };
@@ -634,6 +703,9 @@ impl<'a> Device<'a> for SceneDevice {
             // outlines before the interpreter reports the run as invisible. A
             // wrong glyph would silently clip every later operation.
             for glyph in glyph_run.glyphs() {
+                if !self.should_continue() {
+                    break;
+                }
                 if let Glyph::Outline(outline) = &**glyph {
                     self.diagnostics.observe_invisible_outline(outline);
                 }
@@ -678,6 +750,9 @@ impl<'a> Device<'a> for SceneDevice {
             scope.translucent |= translucent;
         }
         for glyph in glyph_run.glyphs() {
+            if !self.should_continue() {
+                break;
+            }
             let blended_type3 =
                 props.blend_mode != BlendMode::Normal && matches!(&**glyph, Glyph::Type3(_));
             for (count, has_blended_type3) in &mut self.text_glyph_counts {
@@ -692,7 +767,12 @@ impl<'a> Device<'a> for SceneDevice {
                     if matches!(draw_mode, DrawMode::Fill(_)) {
                         let transform = props.transform * glyph.transform();
                         let bbox = transform.transform_rect_bbox(outline.bounding_box());
-                        let Some(paint) = paint_for(&props.paint, props.transform, bbox) else {
+                        let keep = self.check.clone();
+                        let mut paint_may_continue =
+                            move || keep.as_ref().is_none_or(|check| check.force());
+                        let Some(paint) =
+                            paint_for(&props.paint, props.transform, bbox, &mut paint_may_continue)
+                        else {
                             self.skipped += 1;
                             continue;
                         };
@@ -796,8 +876,11 @@ impl<'a> Device<'a> for SceneDevice {
     }
 }
 
-impl SceneDevice {
+impl SceneDevice<'_> {
     fn record_image<'a>(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        if !wanted(self) {
+            return;
+        }
         let matrix = props.transform.as_coeffs();
         let matrix = [
             matrix[0] as f32,
@@ -807,26 +890,41 @@ impl SceneDevice {
             matrix[4] as f32,
             matrix[5] as f32,
         ];
+        let decode_timer = crate::census::start(image.cache_key());
         match image {
             Image::Raster(raster) => {
                 let width = raster.width();
                 let height = raster.height();
                 // Scanned books draw one huge JPEG per page. Decode it at the page's own
                 // resolution instead of the sensor's; anything else falls through to hayro.
-                if let Some(decoded) = jpeg::decode_scaled(
+                let decoded = jpeg::decode_scaled(
                     raster.stream(),
                     width,
                     height,
                     &matrix,
-                    self.detail.max(DEFAULT_DETAIL),
-                ) {
+                    self.detail.max(jpeg::detail_floor()),
+                );
+                if !wanted(self) {
+                    return;
+                }
+                if let Some(decoded) = decoded {
                     self.scaled_images += 1;
-                    let rgba = rgba_from_bgra(&decoded.pixels, decoded.width, decoded.height);
+                    let decoded_at = decode_timer
+                        .as_ref()
+                        .map(crate::census::DecodeTimer::elapsed);
+                    let rgba = rgba_from_owned_bgra(decoded.pixels, decoded.width, decoded.height);
+                    let converted_at = decode_timer
+                        .as_ref()
+                        .map(crate::census::DecodeTimer::elapsed);
+                    if !wanted(self) {
+                        return;
+                    }
                     let scale_x = width as f32 / decoded.width as f32;
                     let scale_y = height as f32 / decoded.height as f32;
+                    let (decoded_width, decoded_height) = (decoded.width, decoded.height);
                     self.push(Item::Image {
-                        width: decoded.width,
-                        height: decoded.height,
+                        width: decoded_width,
+                        height: decoded_height,
                         rgba,
                         matrix: [
                             matrix[0] * scale_x,
@@ -837,13 +935,39 @@ impl SceneDevice {
                             matrix[5],
                         ],
                     });
+                    if let Some(timer) = decode_timer {
+                        timer.finish_jpeg(
+                            decoded_width,
+                            decoded_height,
+                            decoded_at.unwrap(),
+                            converted_at.unwrap(),
+                        );
+                    }
                     return;
                 }
                 let mut recorded = false;
-                raster.with_rgba(
+                let mut census_details: Option<(u32, u32, &'static str, std::time::Duration)> =
+                    None;
+                // The decoder samples this between coarse decode batches. It owns
+                // the latch rather than borrowing `self`, because the recording
+                // callback below needs `&mut self` at the same time.
+                let keep = self.check.clone();
+                let mut decode_may_continue =
+                    move || keep.as_ref().is_none_or(|check| check.force());
+                raster.with_rgba_when(
                     |data, alpha| {
+                        if !wanted(self) {
+                            return;
+                        }
                         let (color_width, color_height) = (data.width(), data.height());
                         let (scale_x, scale_y) = data.scale_factors();
+                        let format = match (&data, alpha.as_ref()) {
+                            (hayro::hayro_interpret::ImageData::Rgb(_), Some(_)) => "rgb+alpha",
+                            (hayro::hayro_interpret::ImageData::Rgb(_), None) => "rgb",
+                            (hayro::hayro_interpret::ImageData::Luma(_), Some(_)) => "luma+alpha",
+                            (hayro::hayro_interpret::ImageData::Luma(_), None) => "luma",
+                        };
+                        let conversion_started = decode_timer.as_ref().map(|_| Instant::now());
                         let Some((rgba, width, height)) = (match data {
                             hayro::hayro_interpret::ImageData::Rgb(rgb) => match alpha.as_ref() {
                                 Some(mask) => rgba_from_rgb_with_alpha(
@@ -878,6 +1002,11 @@ impl SceneDevice {
                         }) else {
                             return;
                         };
+                        let convert = conversion_started
+                            .map_or(std::time::Duration::ZERO, |started| started.elapsed());
+                        if !wanted(self) {
+                            return;
+                        }
                         // Preserve both the decoder's metadata correction and the
                         // image rectangle when fine MRC coverage enlarges the RGBA grid.
                         // This scales the affine columns, retaining rotation/shear and
@@ -902,9 +1031,17 @@ impl SceneDevice {
                             ],
                         });
                         recorded = true;
+                        census_details = Some((width, height, format, convert));
                     },
                     None,
+                    &mut decode_may_continue,
                 );
+                if let Some((width, height, format, convert)) = census_details {
+                    crate::census::finish(decode_timer, width, height, format, convert);
+                }
+                if !wanted(self) {
+                    return;
+                }
                 if !recorded {
                     self.diagnostics.failed_images += 1;
                     self.skipped += 1;
@@ -919,16 +1056,27 @@ impl SceneDevice {
                 let budget =
                     stencil_budget(source_width, source_height, props.transform, self.detail);
                 let hint = stencil_hint(source_width, source_height, budget);
-                stencil.with_stencil(
+                let keep = self.check.clone();
+                let mut decode_may_continue =
+                    move || keep.as_ref().is_none_or(|check| check.force());
+                let mut census_details: Option<(u32, u32, std::time::Duration)> = None;
+                stencil.with_stencil_when(
                     |mask, paint| {
+                        if !wanted(self) {
+                            return;
+                        }
                         let hayro::hayro_interpret::Paint::Color(paint_color) = paint else {
                             // A pattern painted through a mask needs a repetition pass.
                             self.skipped += 1;
                             return;
                         };
                         let [red, green, blue, paint_alpha] = paint_color.to_rgba().to_rgba8();
+                        let conversion_started = decode_timer.as_ref().map(|_| Instant::now());
                         let (coverage, width, height, factor_x, factor_y) =
                             shrink_mask(mask.data, mask.width, mask.height, budget);
+                        if !wanted(self) {
+                            return;
+                        }
                         if width < source_width || height < source_height {
                             self.scaled_images += 1;
                         }
@@ -940,6 +1088,11 @@ impl SceneDevice {
                             [red, green, blue],
                             paint_alpha,
                         );
+                        let convert = conversion_started
+                            .map_or(std::time::Duration::ZERO, |started| started.elapsed());
+                        if !wanted(self) {
+                            return;
+                        }
                         let local = Affine::scale_non_uniform(
                             f64::from(mask.scale_factors.0) * factor_x,
                             f64::from(mask.scale_factors.1) * factor_y,
@@ -958,9 +1111,14 @@ impl SceneDevice {
                                 m[5] as f32,
                             ],
                         });
+                        census_details = Some((width, height, convert));
                     },
                     hint,
+                    &mut decode_may_continue,
                 );
+                if let Some((width, height, convert)) = census_details {
+                    crate::census::finish(decode_timer, width, height, "stencil", convert);
+                }
             }
         }
     }
@@ -1025,6 +1183,32 @@ pub fn compile_page_at(
     page_index: usize,
     detail: f32,
 ) -> Result<(PageScene, usize, SceneInfo), SceneError> {
+    compile_page_at_inner(pdf, page_index, detail, None)
+        .map(|result| result.expect("unconditional scene compilation cannot be cancelled"))
+}
+
+/// Compile cooperatively, returning no scene or metadata when demand expires.
+///
+/// The predicate is sampled at most every 64 operation/glyph boundaries, and
+/// before/after interpretation and finalization. It must be cheap and must not
+/// acquire renderer/cache locks. Nested Form, Type3 and mask recorders share
+/// one irreversible latch. A single stream decode or drawing callback already
+/// executing cannot be interrupted here.
+pub fn compile_page_at_when(
+    pdf: &hayro::hayro_syntax::Pdf,
+    page_index: usize,
+    detail: f32,
+    check: &dyn Fn() -> bool,
+) -> Result<Option<(PageScene, usize, SceneInfo)>, SceneError> {
+    compile_page_at_inner(pdf, page_index, detail, Some(check))
+}
+
+fn compile_page_at_inner<'check>(
+    pdf: &hayro::hayro_syntax::Pdf,
+    page_index: usize,
+    detail: f32,
+    check: Option<&'check dyn Fn() -> bool>,
+) -> Result<Option<(PageScene, usize, SceneInfo)>, SceneError> {
     let pages = pdf.pages();
     let page = pages.get(page_index).ok_or(SceneError::PageOutOfRange {
         page: page_index,
@@ -1035,6 +1219,17 @@ pub fn compile_page_at(
     let transform = page.initial_transform(true).to_kurbo();
 
     let mut device = SceneDevice::with_detail(transform, detail);
+    device.check = check.map(|wanted| {
+        Rc::new(CompileCheck {
+            wanted,
+            remaining: Cell::new(64),
+            cancelled: Cell::new(false),
+        })
+    });
+    // An already-abandoned request must not decode or record anything.
+    if !wanted(&device) {
+        return Ok(None);
+    }
     let warnings = std::sync::Arc::new(std::sync::Mutex::new(
         crate::diagnostics::SceneDiagnostics::default(),
     ));
@@ -1057,6 +1252,10 @@ pub fn compile_page_at(
         settings,
     );
     hayro::hayro_interpret::interpret_page(page, &mut context, &mut device);
+    // Never turn a cancelled partial recording into a scene, not even metadata.
+    if !wanted(&device) {
+        return Ok(None);
+    }
     let skipped = device.skipped();
     let scaled_images = device.scaled_images();
     let mut diagnostics = device.diagnostics();
@@ -1076,6 +1275,7 @@ pub fn compile_page_at(
             diagnostics.unsupported_compositing += 1;
         }
     }
+    let latch = device.check.clone();
     let items = device.finish();
     let image_bytes = scene_image_bytes(&items);
     let before = items.len();
@@ -1092,7 +1292,12 @@ pub fn compile_page_at(
             items.len()
         );
     }
-    Ok((
+    // Post-processing can be long on pathological pages; a request that expired
+    // while it ran must not publish a scene either.
+    if latch.as_ref().is_some_and(|check| !check.force()) {
+        return Ok(None);
+    }
+    Ok(Some((
         PageScene {
             width,
             height,
@@ -1105,7 +1310,7 @@ pub fn compile_page_at(
             image_bytes,
             diagnostics,
         },
-    ))
+    )))
 }
 
 /// Normalize adjacent equal clipping scopes at every nesting level without

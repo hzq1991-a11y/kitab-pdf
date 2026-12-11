@@ -16,6 +16,7 @@ use hayro::hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, Rect as PdfRect, String as PdfString,
 };
 use hayro::hayro_syntax::page::Page;
+use hayro_cmap::WritingMode;
 use kurbo::Shape;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -516,8 +517,18 @@ impl<'a> Device<'a> for TextDevice {
         if !run.is_text_extraction_pass() {
             return;
         }
+        let glyphs = run.glyphs();
+        // Device-space origins of the run. Text with no ink of its own (the
+        // hidden OCR layers over scans, whose fonts carry positions but empty
+        // glyph programs) still has its advances written into the content
+        // stream, so the distance between neighbours is the character's width.
+        let origins = glyphs
+            .iter()
+            .map(|glyph| (props.transform * glyph.transform()) * kurbo::Point::ORIGIN)
+            .collect::<Vec<_>>();
+        let vertical = run.writing_mode() == WritingMode::Vertical;
         let mut previous: Option<kurbo::Rect> = None;
-        for glyph in run.glyphs() {
+        for (index, glyph) in glyphs.iter().enumerate() {
             let matrix = props.transform * glyph.transform();
             let text = glyph
                 .as_unicode()
@@ -526,16 +537,26 @@ impl<'a> Device<'a> for TextDevice {
             if text.is_empty() {
                 continue;
             }
-            let rect = glyph_box(glyph, matrix, &props.paint, 0).unwrap_or_else(|| {
-                // Empty outlines include spaces and logical characters such as ZWJ.
-                // Keep all mapped codepoints at their actual origin rather than
-                // deleting non-whitespace characters which have no ink of their own.
-                let origin = matrix * kurbo::Point::ORIGIN;
-                match previous {
-                    Some(rect) => kurbo::Rect::new(origin.x, rect.y0, origin.x, rect.y1),
-                    None => kurbo::Rect::new(origin.x, origin.y, origin.x, origin.y),
-                }
-            });
+            let rect = match glyph_box(glyph, matrix, &props.paint, 0) {
+                Some(rect) => rect,
+                // Empty outlines include spaces and logical characters such as
+                // ZWJ: keep those at their origin so they copy and search but
+                // take no room. A character that would show ink does get a box,
+                // from its advance, when the font draws none (hidden OCR
+                // layers).
+                None => carries_ink(&text)
+                    .then(|| advance_box(&origins, index, matrix, vertical))
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        let origin = matrix * kurbo::Point::ORIGIN;
+                        match previous {
+                            Some(rect) => {
+                                kurbo::Rect::new(origin.x, rect.y0, origin.x, rect.y1)
+                            }
+                            None => kurbo::Rect::new(origin.x, origin.y, origin.x, origin.y),
+                        }
+                    }),
+            };
             if !rect.is_finite() {
                 continue;
             }
@@ -573,6 +594,94 @@ impl<'a> Device<'a> for TextDevice {
     fn end_marked_content(&mut self) {
         self.end_scope();
     }
+}
+
+/// Whether a character would normally paint something: letters and marks in a
+/// script yes; spaces and the invisible separators (zero-width space, joiners,
+/// soft hyphen, word joiner) no.
+fn carries_ink(text: &str) -> bool {
+    text.chars().any(|ch| {
+        !ch.is_whitespace()
+            && !matches!(ch, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    })
+}
+
+/// The box a glyph would occupy given only its position: the advance to its
+/// neighbour out to the side, and a line's worth of em around the baseline.
+///
+/// Hidden OCR layers — the text laid invisibly over a scanned page — often use
+/// fonts whose glyph programs are empty, so there is no ink to measure. Left
+/// without a box, those characters copy and search but never show a selection.
+/// The advances are still in the content stream, and the run's transform gives
+/// the em, so a plausible box can be built where the ink would be.
+fn advance_box(
+    origins: &[kurbo::Point],
+    index: usize,
+    matrix: kurbo::Affine,
+    vertical: bool,
+) -> Option<kurbo::Rect> {
+    let origin = *origins.get(index)?;
+    if !origin.is_finite() {
+        return None;
+    }
+    // The run's axes in page points. One axis unit is a thousandth of an em,
+    // because hayro replays every glyph outline at an upem of 1000.
+    let x_axis = matrix * kurbo::Point::new(1.0, 0.0) - origin;
+    let y_axis = matrix * kurbo::Point::new(0.0, 1.0) - origin;
+    // A text matrix may stretch one axis (OCR layers often do, to sit over a
+    // scan), so the em is the larger of the two: the ink of a CJK character
+    // would fill neither box exactly, and this keeps the highlight square.
+    let em = 1000.0 * x_axis.length().max(y_axis.length());
+    if !em.is_finite() || em <= 0.0 {
+        return None;
+    }
+    // The other axis is the one the baseline does not run along: up is the way
+    // the run's transform takes it, so flipped and rotated text still gets its
+    // box on the ascent side of the baseline. The same axis, taken as the line,
+    // answers for a glyph that stands alone in its run.
+    let across = if vertical { x_axis } else { y_axis };
+    let across = across / across.length().max(1e-9);
+    let along = if vertical { y_axis } else { x_axis };
+    let along = along / along.length().max(1e-9);
+    // The advance reaches the next glyph of the run; the last glyph borrows the
+    // one behind it. A lone glyph takes an em, which is right for the CJK OCR
+    // layers this exists for, and overprinting duplicates keep their cell.
+    let (advance, direction) = match origins.get(index + 1) {
+        Some(next) => (origin.distance(*next), *next - origin),
+        None => match index.checked_sub(1).and_then(|prior| origins.get(prior)) {
+            Some(prior) => (prior.distance(origin), origin - *prior),
+            None => (em, along),
+        },
+    };
+    // A joiner or mark sharing its origin with the next glyph has no width of
+    // its own; the character it joins carries the box.
+    if !advance.is_finite() || advance <= 0.0 {
+        return None;
+    }
+    let direction = direction / advance;
+    let start = origin;
+    let end = origin + direction * advance;
+    let (above, below) = if vertical {
+        (0.5 * em, 0.5 * em)
+    } else {
+        (0.82 * em, 0.18 * em)
+    };
+    let corners = [
+        start + across * above,
+        end + across * above,
+        start - across * below,
+        end - across * below,
+    ];
+    let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
+    let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for corner in corners {
+        x0 = x0.min(corner.x);
+        y0 = y0.min(corner.y);
+        x1 = x1.max(corner.x);
+        y1 = y1.max(corner.y);
+    }
+    let rect = kurbo::Rect::new(x0, y0, x1, y1);
+    (rect.is_finite() && rect.width() > 0.0 && rect.height() > 0.0).then_some(rect)
 }
 
 fn glyph_box<'a>(

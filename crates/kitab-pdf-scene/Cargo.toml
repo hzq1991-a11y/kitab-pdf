@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 hayro.workspace = true
+# Only for the writing mode the vendored interpreter reports per glyph run.
+hayro-cmap = "0.1"
 kurbo.workspace = true
 rayon = "1"
 fontdb = "0.23"

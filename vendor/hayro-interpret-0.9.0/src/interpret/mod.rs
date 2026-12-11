@@ -148,6 +148,9 @@ pub fn interpret_page<'a>(
     context: &mut Context<'a>,
     device: &mut impl Device<'a>,
 ) {
+    if !device.should_continue() {
+        return;
+    }
     let resources = page.resources();
     let render_content = context.settings.render_content;
 
@@ -159,6 +162,9 @@ pub fn interpret_page<'a>(
         && let Some(annot_arr) = page.raw().get::<Array<'_>>(ANNOTS)
     {
         for annot in annot_arr.iter::<Dict<'_>>() {
+            if !device.should_continue() {
+                break;
+            }
             interpret_annotation(&annot, resources, context, device);
         }
     }
@@ -258,7 +264,10 @@ pub fn interpret<'a>(
 
     context.save_state();
 
-    while let Some(op) = ops.next() {
+    while device.should_continue() {
+        let Some(op) = ops.next() else {
+            break;
+        };
         match op {
             TypedInstruction::SaveState(_) => context.save_state(),
             TypedInstruction::StrokeColorDeviceRgb(s) => {
@@ -605,12 +614,15 @@ pub fn interpret<'a>(
 
                 text::begin_glyph_run(context);
                 for obj in s.0.iter::<Object<'_>>() {
+                    if !device.should_continue() {
+                        break;
+                    }
                     match obj {
                         Object::Number(num) => {
                             text::apply_glyph_run_adjustment(context, num.as_f32());
                         }
                         Object::String(text) => {
-                            text::append_text_string(context, resources, &text);
+                            text::append_text_string(context, device, resources, &text);
                         }
                         _ => {}
                     }

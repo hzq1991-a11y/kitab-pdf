@@ -29,6 +29,22 @@ pub(crate) struct ScaledJpeg {
     pub height: u32,
 }
 
+/// Floor under the compile detail when scaling scanned JPEGs (`KITAB_PDF_JPEG_DETAIL_MIN`).
+///
+/// The default remains `2.0`: although a `1.0` floor reduces decoded bytes,
+/// native-resolution DCT decoding visibly softens fine text after bilinear
+/// sampling. The override allows measuring that quality/performance tradeoff.
+pub(crate) fn detail_floor() -> f32 {
+    static FLOOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("KITAB_PDF_JPEG_DETAIL_MIN")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(crate::device::DEFAULT_DETAIL)
+    })
+}
+
 /// Decode `stream` at a resolution scaled to the page, or `None` to let hayro decode it.
 ///
 /// `detail` is the resolution the caller needs relative to the page's own pixels: `2.0` keeps

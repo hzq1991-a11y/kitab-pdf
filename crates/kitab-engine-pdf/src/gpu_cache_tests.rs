@@ -137,7 +137,12 @@ fn close_marks_retained_document_and_rejects_old_gpu_request() {
     assert!(retained.closed.load(std::sync::atomic::Ordering::Acquire));
     assert!(engine.doc(doc).is_none());
     assert!(matches!(
-        engine.render_on_gpu_document(doc, &retained, &request(None), &|| true),
+        engine.render_on_gpu_document(
+            doc,
+            &retained,
+            &request(None),
+            &(std::sync::Arc::new(|| true) as crate::Wanted)
+        ),
         super::GpuAttempt::Cancelled
     ));
 }

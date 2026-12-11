@@ -138,7 +138,7 @@ fn fallback_count_is_not_taken_after_the_request_expires_on_the_gpu_lock() {
         ..request()
     };
     let (notified, attempt) = std::thread::scope(|scope| {
-        let pending = scope.spawn(|| engine.render_on_gpu(doc, &req, wanted.as_ref()));
+        let pending = scope.spawn(|| engine.render_on_gpu(doc, &req, &wanted));
         let notified = entered.recv_timeout(Duration::from_secs(5)).is_ok();
         enabled.store(false, Ordering::Release);
         drop(gpu);
@@ -197,8 +197,7 @@ fn gpu_lock_wait_cancels_without_compiling_or_starting_fallback() {
     let (notified, result) = std::thread::scope(|scope| {
         // The document helper's first check precedes its first GPU lock. It
         // avoids environment-dependent GPU switches and never opens a device.
-        let pending =
-            scope.spawn(|| engine.render_on_gpu_document(doc, &document, &req, wanted.as_ref()));
+        let pending = scope.spawn(|| engine.render_on_gpu_document(doc, &document, &req, &wanted));
         let notified = entered.recv_timeout(Duration::from_secs(5)).is_ok();
         enabled.store(false, Ordering::Release);
         drop(gpu);

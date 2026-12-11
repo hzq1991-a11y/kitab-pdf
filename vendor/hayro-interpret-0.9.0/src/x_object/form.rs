@@ -49,7 +49,7 @@ impl<'a> FormXObject<'a> {
         context: &mut Context<'a>,
         device: &mut impl Device<'a>,
     ) {
-        if !context.ocg_state.is_visible() {
+        if !device.should_continue() || !context.ocg_state.is_visible() {
             return;
         }
 
@@ -58,7 +58,7 @@ impl<'a> FormXObject<'a> {
         }
 
         let has_oc = xobject_oc(&self.dict, context);
-        if !context.ocg_state.is_visible() {
+        if !device.should_continue() || !context.ocg_state.is_visible() {
             if has_oc {
                 context.ocg_state.end_marked_content();
             }

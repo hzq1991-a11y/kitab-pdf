@@ -16,8 +16,9 @@ pub(crate) struct DecodedImage {
 pub(crate) fn decode_image(
     obj: &ImageXObject<'_>,
     target_dimension: Option<(u32, u32)>,
+    should_continue: &mut dyn FnMut() -> bool,
 ) -> Option<DecodedImage> {
-    ImageDecoder::new(obj, target_dimension)?.decode()
+    ImageDecoder::new(obj, target_dimension, should_continue)?.decode(should_continue)
 }
 
 struct ImageDecoder<'a, 'b> {
@@ -29,8 +30,15 @@ struct ImageDecoder<'a, 'b> {
 }
 
 impl<'a, 'b> ImageDecoder<'a, 'b> {
-    fn new(obj: &'a ImageXObject<'b>, target_dimension: Option<(u32, u32)>) -> Option<Self> {
-        let ctx = decode_context(obj, target_dimension)?;
+    fn new(
+        obj: &'a ImageXObject<'b>,
+        target_dimension: Option<(u32, u32)>,
+        should_continue: &mut dyn FnMut() -> bool,
+    ) -> Option<Self> {
+        if !should_continue() {
+            return None;
+        }
+        let ctx = decode_context(obj, target_dimension, should_continue)?;
         let color_key_mask = obj.stream.dict().get::<SmallVec<[u16; 4]>>(MASK);
 
         Some(Self {
@@ -42,14 +50,20 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         })
     }
 
-    fn decode(mut self) -> Option<DecodedImage> {
-        let mut image = self.decode_image()?;
-        let alpha = self.decode_alpha(&mut image);
+    fn decode(mut self, should_continue: &mut dyn FnMut() -> bool) -> Option<DecodedImage> {
+        let mut image = self.decode_image(should_continue)?;
+        if !should_continue() {
+            return None;
+        }
+        let alpha = self.decode_alpha(&mut image, should_continue);
+        if !should_continue() {
+            return None;
+        }
 
         Some(DecodedImage { image, alpha })
     }
 
-    fn decode_image(&mut self) -> Option<ImageData> {
+    fn decode_image(&mut self, should_continue: &mut dyn FnMut() -> bool) -> Option<ImageData> {
         let num_components = self.ctx.color_space.num_components() as usize;
 
         // To prevent a panic when calling the `chunks` method.
@@ -99,11 +113,17 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             )?;
 
             if self.color_key_mask.is_some() {
-                self.decoded_color_key_mask = self.decode_color_key_mask();
+                self.decoded_color_key_mask = self.decode_color_key_mask(should_continue);
+                if !should_continue() {
+                    return None;
+                }
             }
 
             if invert {
-                for value in self.ctx.decoded.data.to_mut() {
+                for (index, value) in self.ctx.decoded.data.to_mut().iter_mut().enumerate() {
+                    if index % 16_384 == 0 && !should_continue() {
+                        return None;
+                    }
                     *value = 255 - *value;
                 }
             }
@@ -117,6 +137,7 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
                 &self.ctx.color_space,
                 self.ctx.bits_per_component,
                 &self.ctx.decode_arr,
+                should_continue,
             )?;
 
             fix_image_length(
@@ -130,15 +151,26 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             components
         };
 
-        if self
+        if !should_continue() {
+            return None;
+        }
+        let can_use_luma = self
             .obj
             .transfer_function
             .as_ref()
-            .is_none_or(|t| matches!(t, ActiveTransferFunction::Single(_)))
-            && self.ctx.color_space.to_luma(&mut components).is_some()
-        {
+            .is_none_or(|t| matches!(t, ActiveTransferFunction::Single(_)));
+        if !should_continue() {
+            return None;
+        }
+        if can_use_luma && self.ctx.color_space.to_luma(&mut components).is_some() {
+            if !should_continue() {
+                return None;
+            }
             if let Some(transfer_function) = &self.obj.transfer_function {
                 transfer_function.apply_to(&mut components);
+            }
+            if !should_continue() {
+                return None;
             }
 
             return Some(ImageData::Luma(LumaData {
@@ -150,22 +182,41 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             }));
         }
 
-        let mut rgb_data = self.convert_to_rgb(components)?;
+        let mut rgb_data = self.convert_to_rgb(components, should_continue)?;
+        if !should_continue() {
+            return None;
+        }
 
         self.apply_transfer_function(&mut rgb_data);
+        if !should_continue() {
+            return None;
+        }
 
         Some(ImageData::Rgb(rgb_data))
     }
 
-    fn convert_to_rgb(&self, mut decoded: Vec<u8>) -> Option<RgbData> {
-        if self
+    fn convert_to_rgb(
+        &self,
+        mut decoded: Vec<u8>,
+        should_continue: &mut dyn FnMut() -> bool,
+    ) -> Option<RgbData> {
+        if !should_continue() {
+            return None;
+        }
+        let converted_in_place = self
             .ctx
             .color_space
             .convert_in_place(&mut decoded)
-            .is_none()
-        {
+            .is_some();
+        if !should_continue() {
+            return None;
+        }
+        if !converted_in_place {
             let mut output = vec![0; self.ctx.width as usize * self.ctx.height as usize * 3];
             self.ctx.color_space.convert(&decoded, &mut output)?;
+            if !should_continue() {
+                return None;
+            }
             decoded = output;
         }
 
@@ -184,14 +235,22 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         }
     }
 
-    fn decode_alpha(&mut self, image: &mut ImageData) -> Option<LumaData> {
-        if let Some((alpha, matte_rgb)) = self.resolve_matte()
+    fn decode_alpha(
+        &mut self,
+        image: &mut ImageData,
+        should_continue: &mut dyn FnMut() -> bool,
+    ) -> Option<LumaData> {
+        if let Some((alpha, matte_rgb)) = self.resolve_matte(should_continue)
             && alpha.width == self.ctx.width
             && alpha.height == self.ctx.height
         {
-            unpremultiply(image, &alpha.data, &matte_rgb);
-
+            if !unpremultiply(image, &alpha.data, &matte_rgb, should_continue) {
+                return None;
+            }
             return Some(alpha);
+        }
+        if !should_continue() {
+            return None;
         }
 
         // If the alpha channel is invalid, return no alpha so the main image can
@@ -221,17 +280,20 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         {
             let obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
 
-            decode_mask(&obj, self.target_dimension).map(|decoded| decoded.luma)
+            decode_mask(&obj, self.target_dimension, should_continue).map(|decoded| decoded.luma)
         } else if self.color_key_mask.is_some() {
             self.decoded_color_key_mask
                 .take()
-                .or_else(|| self.decode_color_key_mask())
+                .or_else(|| self.decode_color_key_mask(should_continue))
         } else {
             None
         }
     }
 
-    fn resolve_matte(&self) -> Option<(LumaData, [u8; 3])> {
+    fn resolve_matte(
+        &self,
+        should_continue: &mut dyn FnMut() -> bool,
+    ) -> Option<(LumaData, [u8; 3])> {
         let s_mask = self.obj.stream.dict().get::<Stream<'_>>(SMASK)?;
         let matte = s_mask.dict().get::<ColorComponents>(MATTE)?;
 
@@ -245,12 +307,12 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         self.ctx.color_space.convert_values(&matte, &mut matte_rgb);
 
         let mask_obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
-        let alpha = decode_mask(&mask_obj, self.target_dimension)?.luma;
+        let alpha = decode_mask(&mask_obj, self.target_dimension, should_continue)?.luma;
 
         Some((alpha, matte_rgb))
     }
 
-    fn decode_color_key_mask(&self) -> Option<LumaData> {
+    fn decode_color_key_mask(&self, should_continue: &mut dyn FnMut() -> bool) -> Option<LumaData> {
         let color_key_mask = self.color_key_mask.as_deref()?;
         let num_components = self.ctx.color_space.num_components() as usize;
         let components = unpack_samples(
@@ -259,10 +321,14 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             self.ctx.height,
             num_components,
             self.ctx.bits_per_component,
+            should_continue,
         )?;
         let mut data = Vec::with_capacity(self.ctx.width as usize * self.ctx.height as usize);
 
-        for pixel in components.chunks_exact(num_components) {
+        for (index, pixel) in components.chunks_exact(num_components).enumerate() {
+            if index % 16_384 == 0 && !should_continue() {
+                return None;
+            }
             let mut value = 0;
 
             for (component, min_max) in pixel.iter().zip(color_key_mask.as_chunks::<2>().0) {
@@ -274,6 +340,9 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             data.push(value);
         }
 
+        if !should_continue() {
+            return None;
+        }
         let mut height = self.ctx.height;
         fix_image_length(&mut data, self.ctx.width, &mut height, 0, 1)?;
 
@@ -287,10 +356,25 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
     }
 }
 
-fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
+fn unpremultiply(
+    image: &mut ImageData,
+    alpha: &[u8],
+    matte_rgb: &[u8],
+    should_continue: &mut dyn FnMut() -> bool,
+) -> bool {
     match image {
         ImageData::Rgb(rgb) => {
-            for (pixel, &a) in rgb.data.as_chunks_mut::<3>().0.iter_mut().zip(alpha.iter()) {
+            for (index, (pixel, &a)) in rgb
+                .data
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(alpha.iter())
+                .enumerate()
+            {
+                if index % 16_384 == 0 && !should_continue() {
+                    return false;
+                }
                 if a == 0 {
                     continue;
                 }
@@ -303,7 +387,10 @@ fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
         }
         ImageData::Luma(luma) => {
             let m = matte_rgb[0] as f32;
-            for (c, &a) in luma.data.iter_mut().zip(alpha.iter()) {
+            for (index, (c, &a)) in luma.data.iter_mut().zip(alpha.iter()).enumerate() {
+                if index % 16_384 == 0 && !should_continue() {
+                    return false;
+                }
                 if a == 0 {
                     continue;
                 }
@@ -312,4 +399,5 @@ fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
             }
         }
     }
+    true
 }

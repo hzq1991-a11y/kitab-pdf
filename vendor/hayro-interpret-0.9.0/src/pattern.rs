@@ -221,6 +221,9 @@ impl<'a> TilingPattern<'a> {
         initial_transform: Affine,
         is_stroke: bool,
     ) -> Option<()> {
+        if !device.should_continue() {
+            return Some(());
+        }
         let state = State::new(initial_transform);
 
         let mut context = Context::new_with(
@@ -297,6 +300,10 @@ impl<'a, 'b, T: Device<'a>> StencilPatternDevice<'a, 'b, T> {
 
 // Only filling, stroking of paths and stencil masks are allowed.
 impl<'a, T: Device<'a>> Device<'a> for StencilPatternDevice<'a, '_, T> {
+    fn should_continue(&mut self) -> bool {
+        self.inner.should_continue()
+    }
+
     fn begin_text_show(&mut self, mask: Option<SoftMask<'a>>) {
         self.inner.begin_text_show(mask);
     }

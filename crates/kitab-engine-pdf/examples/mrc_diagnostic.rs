@@ -89,7 +89,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(image.width, reference.width);
         assert!(reference.height >= image.height && reference.height - image.height <= 1);
         if reference.height != image.height {
-            println!("oracle extent {}x{}; native {}x{}; comparing common rows (ceil vs round)", reference.width, reference.height, image.width, image.height);
+            println!(
+                "oracle extent {}x{}; native {}x{}; comparing common rows (ceil vs round)",
+                reference.width, reference.height, image.width, image.height
+            );
         }
         let mut rgba = reference.bgra;
         rgba.truncate((image.width * image.height * 4) as usize);

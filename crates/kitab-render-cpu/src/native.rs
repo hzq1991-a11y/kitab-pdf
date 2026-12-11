@@ -5,7 +5,9 @@
 //! page pixels with y down, so the only transform needed is a scale (plus a translation
 //! when rendering a tile).
 
+use crate::image_cache::{ImageCacheContext, ImagePixmapCache};
 use kitab_pdf_scene::{FillRule, GradientKind, Item, PageScene, Paint};
+use std::sync::Arc;
 use vello_cpu::kurbo::{Affine, BezPath};
 use vello_cpu::peniko::Color;
 use vello_cpu::{Pixmap, RenderContext, RenderSettings};
@@ -67,6 +69,33 @@ pub fn render_with_transform(
         height,
         base,
         pixmap.data_as_u8_slice_mut(),
+        None,
+    );
+    pixmap
+}
+
+/// Rasterize with an explicit transform, reusing `page`'s premultiplied images.
+///
+/// `page` is the same allocation the renderer walks, so the cache can prove that
+/// a hit belongs to this scene rather than to a freed allocation at the same address.
+pub fn render_with_transform_cached(
+    page: &Arc<PageScene>,
+    options: &SceneOptions,
+    width: u16,
+    height: u16,
+    base: Affine,
+    cache: Option<&ImagePixmapCache>,
+) -> Pixmap {
+    let mut pixmap = Pixmap::new(width.max(1), height.max(1));
+    let scope = cache.map(|cache| ImageCacheContext::new(cache, page));
+    draw_into(
+        page,
+        options,
+        width,
+        height,
+        base,
+        pixmap.data_as_u8_slice_mut(),
+        scope.as_ref(),
     );
     pixmap
 }
@@ -179,6 +208,7 @@ pub fn render_into_with_settings(
         Affine::scale(options.scale),
         buffer,
         settings,
+        None,
     );
     (width, height)
 }
@@ -192,6 +222,7 @@ fn paint_scene(
     height: u16,
     base: Affine,
     resources: &mut vello_cpu::Resources,
+    cache: Option<&ImageCacheContext<'_>>,
 ) {
     let _ = &resources;
 
@@ -204,18 +235,25 @@ fn paint_scene(
             f64::from(height),
         ));
     }
-    paint_items(ctx, &page.items, width, height, base);
+    paint_items(ctx, &page.items, width, height, base, cache);
 }
 
 /// Paint page-space items without initializing a background. Soft masks use the same
 /// drawing semantics as the page, including clips, images and transparency groups.
-fn paint_items(ctx: &mut RenderContext, items: &[Item], width: u16, height: u16, base: Affine) {
+fn paint_items(
+    ctx: &mut RenderContext,
+    items: &[Item],
+    width: u16,
+    height: u16,
+    base: Affine,
+    cache: Option<&ImageCacheContext<'_>>,
+) {
     ctx.set_transform(base);
     let mut group_layers: Vec<bool> = Vec::new();
     for item in items {
         match item {
             Item::Fill { path, paint, rule } => {
-                apply_paint(ctx, paint, Affine::IDENTITY);
+                apply_paint(ctx, paint, Affine::IDENTITY, cache);
                 set_fill_rule(ctx, *rule);
                 ctx.fill_path(path);
             }
@@ -247,12 +285,12 @@ fn paint_items(ctx: &mut RenderContext, items: &[Item], width: u16, height: u16,
                     hairline.dash_offset = 0.0;
                     ctx.set_transform(Affine::IDENTITY);
                     // The stroke geometry is now device space, so the paint must be too.
-                    apply_paint(ctx, paint, base);
+                    apply_paint(ctx, paint, base, cache);
                     ctx.set_stroke(hairline);
                     ctx.stroke_path(&centreline);
                 } else {
                     ctx.set_transform(base * *transform);
-                    apply_paint(ctx, paint, transform.inverse());
+                    apply_paint(ctx, paint, transform.inverse(), cache);
                     ctx.set_stroke(stroke.clone());
                     ctx.stroke_path(path);
                 }
@@ -264,7 +302,7 @@ fn paint_items(ctx: &mut RenderContext, items: &[Item], width: u16, height: u16,
                 paint,
             } => {
                 ctx.set_transform(base * *transform);
-                apply_paint(ctx, paint, transform.inverse());
+                apply_paint(ctx, paint, transform.inverse(), cache);
                 set_fill_rule(ctx, FillRule::NonZero);
                 ctx.fill_path(outline);
                 ctx.set_transform(base);
@@ -275,7 +313,7 @@ fn paint_items(ctx: &mut RenderContext, items: &[Item], width: u16, height: u16,
                 rgba,
                 matrix,
             } => {
-                draw_image(ctx, *image_width, *image_height, rgba, *matrix);
+                draw_image(ctx, *image_width, *image_height, rgba, *matrix, cache);
             }
             Item::PushClip { path, rule } => {
                 // Clips arrive in page space, so they use only the page-to-device map.
@@ -295,7 +333,7 @@ fn paint_items(ctx: &mut RenderContext, items: &[Item], width: u16, height: u16,
                 }
             }
             Item::PushMask(mask) => {
-                let coverage = render_mask(mask, width, height, base);
+                let coverage = render_mask(mask, width, height, base, cache);
                 // A PDF transparency group's mask applies to its composited
                 // result. Per-path set_mask would darken overlapping glyphs
                 // repeatedly and would replace, rather than nest, outer masks.
@@ -325,6 +363,33 @@ pub fn render_into(page: &PageScene, options: &SceneOptions, buffer: &mut [u8]) 
         height,
         Affine::scale(options.scale),
         buffer,
+        None,
+    );
+    (width, height)
+}
+
+/// Whole-page entry point that reuses `page`'s premultiplied images.
+pub fn render_into_cached(
+    page: &Arc<PageScene>,
+    options: &SceneOptions,
+    buffer: &mut [u8],
+    cache: &ImagePixmapCache,
+) -> (u16, u16) {
+    let width = (f64::from(page.width) * options.scale)
+        .round()
+        .clamp(1.0, 65_535.0) as u16;
+    let height = (f64::from(page.height) * options.scale)
+        .round()
+        .clamp(1.0, 65_535.0) as u16;
+    let scope = ImageCacheContext::new(cache, page);
+    draw_into(
+        page,
+        options,
+        width,
+        height,
+        Affine::scale(options.scale),
+        buffer,
+        Some(&scope),
     );
     (width, height)
 }
@@ -340,7 +405,7 @@ pub fn render_region_into(
     let width = ((x1 - x0) * options.scale).round().max(1.0) as u16;
     let height = ((y1 - y0) * options.scale).round().max(1.0) as u16;
     let transform = Affine::scale(options.scale) * Affine::translate((-x0, -y0));
-    draw_into(page, options, width, height, transform, buffer);
+    draw_into(page, options, width, height, transform, buffer, None);
     (width, height)
 }
 
@@ -352,6 +417,7 @@ fn draw_into(
     height: u16,
     base: Affine,
     buffer: &mut [u8],
+    cache: Option<&ImageCacheContext<'_>>,
 ) {
     draw_into_with_settings(
         page,
@@ -361,6 +427,7 @@ fn draw_into(
         base,
         buffer,
         render_settings(page, width, height),
+        cache,
     );
 }
 
@@ -373,6 +440,7 @@ fn draw_into_with_settings(
     base: Affine,
     buffer: &mut [u8],
     settings: RenderSettings,
+    cache: Option<&ImageCacheContext<'_>>,
 ) {
     let needed = usize::from(width) * usize::from(height) * 4;
     assert!(
@@ -385,7 +453,7 @@ fn draw_into_with_settings(
             .iter()
             .any(|item| matches!(item, Item::PushMask(_)));
     with_context(width, height, settings, release_masks, |ctx, resources| {
-        paint_scene(ctx, page, options, width, height, base, resources);
+        paint_scene(ctx, page, options, width, height, base, resources, cache);
         let pixmap = vello_cpu::PixmapMut::new(width, height, &mut buffer[..needed])
             .expect("validated render target size");
         ctx.render(pixmap, resources);
@@ -400,6 +468,7 @@ fn render_mask(
     width: u16,
     height: u16,
     base: Affine,
+    cache: Option<&ImageCacheContext<'_>>,
 ) -> vello_cpu::Mask {
     let mut ctx = RenderContext::new_with(
         width,
@@ -430,7 +499,7 @@ fn render_mask(
         ));
         ctx.push_layer(None, None, None, None, None);
     }
-    paint_items(&mut ctx, &mask.items, width, height, base);
+    paint_items(&mut ctx, &mask.items, width, height, base, cache);
     if background.is_some() {
         ctx.pop_layer();
     }
@@ -484,7 +553,12 @@ fn set_fill_rule(ctx: &mut RenderContext, rule: FillRule) {
     });
 }
 
-fn apply_paint(ctx: &mut RenderContext, paint: &Paint, page_to_local: Affine) {
+fn apply_paint(
+    ctx: &mut RenderContext,
+    paint: &Paint,
+    page_to_local: Affine,
+    cache: Option<&ImageCacheContext<'_>>,
+) {
     ctx.reset_paint_transform();
     match paint {
         Paint::Solid(color) => {
@@ -546,7 +620,7 @@ fn apply_paint(ctx: &mut RenderContext, paint: &Paint, page_to_local: Affine) {
             height,
             rgba,
             matrix,
-        } => set_image_paint(ctx, *width, *height, rgba, *matrix),
+        } => set_image_paint(ctx, *width, *height, rgba, *matrix, cache),
     }
     if !matches!(paint, Paint::Solid(_)) {
         // Geometry is local, but gradients and image matrices are already in page space.
@@ -561,14 +635,16 @@ fn set_image_paint(
     height: u32,
     rgba: &[u8],
     matrix: [f32; 6],
+    cache: Option<&ImageCacheContext<'_>>,
 ) {
-    let (width, height) = (width.max(1), height.max(1));
-    let mut pixmap = Pixmap::new(width as u16, height as u16);
-    pixmap.data_as_u8_slice_mut().copy_from_slice(rgba);
-    premultiply(pixmap.data_as_u8_slice_mut());
+    let (width, height) = (width.max(1) as u16, height.max(1) as u16);
+    let pixmap = cache.map_or_else(
+        || std::sync::Arc::new(crate::image_cache::prepared_pixmap(width, height, rgba)),
+        |cache| cache.pixmap(u32::from(width), u32::from(height), rgba),
+    );
 
     let brush = vello_cpu::peniko::ImageBrush {
-        image: vello_cpu::ImageSource::Pixmap(std::sync::Arc::new(pixmap)),
+        image: vello_cpu::ImageSource::Pixmap(pixmap),
         sampler: vello_cpu::peniko::ImageSampler::default()
             .with_extend(vello_cpu::peniko::Extend::Pad)
             .with_quality(if kitab_pdf_scene::sampling::nearest() {
@@ -591,9 +667,16 @@ fn set_image_paint(
     ctx.set_paint(brush);
 }
 
-fn draw_image(ctx: &mut RenderContext, width: u32, height: u32, rgba: &[u8], matrix: [f32; 6]) {
+fn draw_image(
+    ctx: &mut RenderContext,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    matrix: [f32; 6],
+    cache: Option<&ImageCacheContext<'_>>,
+) {
     let (width, height) = (width.max(1), height.max(1));
-    set_image_paint(ctx, width, height, rgba, matrix);
+    set_image_paint(ctx, width, height, rgba, matrix, cache);
     let (w, h) = (f64::from(width), f64::from(height));
     let mut quad = BezPath::new();
     for (corner, (x, y)) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].iter().enumerate() {
@@ -609,8 +692,4 @@ fn draw_image(ctx: &mut RenderContext, width: u32, height: u32, rgba: &[u8], mat
     set_fill_rule(ctx, FillRule::NonZero);
     ctx.fill_path(&quad);
     ctx.reset_paint_transform();
-}
-
-fn premultiply(rgba: &mut [u8]) {
-    crate::pixels::premultiply_rgba(rgba);
 }

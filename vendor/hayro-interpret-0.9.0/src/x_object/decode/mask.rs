@@ -23,8 +23,9 @@ pub(crate) struct DecodedMask {
 pub(crate) fn decode_mask(
     obj: &ImageXObject<'_>,
     target_dimension: Option<(u32, u32)>,
+    should_continue: &mut dyn FnMut() -> bool,
 ) -> Option<DecodedMask> {
-    let ctx = decode_context(obj, target_dimension)?;
+    let ctx = decode_context(obj, target_dimension, should_continue)?;
     let width = ctx.width;
     let scale_factors = ctx.scale_factors;
 
@@ -35,7 +36,7 @@ pub(crate) fn decode_mask(
     // fully opaque. For stencil masks, it's the other way around: 1 means the
     // paint is visible, while 0 means it's invisible.
     let invert = obj.kind == ImageKind::StencilMask;
-    let (data, height) = decode_mask_data(ctx, invert)?;
+    let (data, height) = decode_mask_data(ctx, invert, should_continue)?;
 
     Some(DecodedMask {
         luma: LumaData {
@@ -48,7 +49,14 @@ pub(crate) fn decode_mask(
     })
 }
 
-fn decode_mask_data(mut ctx: DecodeContext<'_>, invert: bool) -> Option<(Vec<u8>, u32)> {
+fn decode_mask_data(
+    mut ctx: DecodeContext<'_>,
+    invert: bool,
+    should_continue: &mut dyn FnMut() -> bool,
+) -> Option<(Vec<u8>, u32)> {
+    if !should_continue() {
+        return None;
+    }
     let default_decode = ctx
         .color_space
         .default_decode_arr(ctx.bits_per_component as f32);
@@ -68,12 +76,16 @@ fn decode_mask_data(mut ctx: DecodeContext<'_>, invert: bool) -> Option<(Vec<u8>
         decode_bilevel_mask_data(
             &ctx,
             invert ^ (ctx.decode_arr.as_slice() == inverted_default.as_slice()),
-        )
+            should_continue,
+        )?
     } else if fast_path {
         let mut decoded = ctx.decoded.data;
         let should_invert = invert ^ (ctx.decode_arr.as_slice() == inverted_default.as_slice());
         if should_invert {
-            for byte in decoded.to_mut() {
+            for (index, byte) in decoded.to_mut().iter_mut().enumerate() {
+                if index % 16_384 == 0 && !should_continue() {
+                    return None;
+                }
                 *byte = 255 - *byte;
             }
         }
@@ -87,12 +99,16 @@ fn decode_mask_data(mut ctx: DecodeContext<'_>, invert: bool) -> Option<(Vec<u8>
             ctx.height,
             num_components,
             ctx.bits_per_component,
+            should_continue,
         )?;
 
         let source_max = 2.0_f32.powi(ctx.bits_per_component as i32) - 1.0;
         let mut decoded = Vec::with_capacity(components.len());
 
-        for pixel in components.chunks(num_components) {
+        for (index, pixel) in components.chunks(num_components).enumerate() {
+            if index % 16_384 == 0 && !should_continue() {
+                return None;
+            }
             for (component, (decode_min, decode_max)) in pixel.iter().zip(&ctx.decode_arr) {
                 let value =
                     interpolate(*component as f32, 0.0, source_max, *decode_min, *decode_max);
@@ -104,6 +120,9 @@ fn decode_mask_data(mut ctx: DecodeContext<'_>, invert: bool) -> Option<(Vec<u8>
         decoded
     };
 
+    if !should_continue() {
+        return None;
+    }
     fix_image_length(
         &mut data,
         ctx.width,
@@ -115,7 +134,11 @@ fn decode_mask_data(mut ctx: DecodeContext<'_>, invert: bool) -> Option<(Vec<u8>
     Some((data, ctx.height))
 }
 
-fn decode_bilevel_mask_data(ctx: &DecodeContext<'_>, should_invert: bool) -> Vec<u8> {
+fn decode_bilevel_mask_data(
+    ctx: &DecodeContext<'_>,
+    should_invert: bool,
+    should_continue: &mut dyn FnMut() -> bool,
+) -> Option<Vec<u8>> {
     let width = ctx.width as usize;
     let height = ctx.height as usize;
     let row_bytes = width.div_ceil(8);
@@ -130,7 +153,10 @@ fn decode_bilevel_mask_data(ctx: &DecodeContext<'_>, should_invert: bool) -> Vec
     // expensive.
     let mut buffer = [[0; 8]; 32];
 
-    for row in data.chunks(row_bytes).take(height) {
+    for (row_index, row) in data.chunks(row_bytes).take(height).enumerate() {
+        if row_index % 64 == 0 && !should_continue() {
+            return None;
+        }
         for chunk in row[..row.len().min(full_bytes)].chunks(buffer.len()) {
             for (expanded, &byte) in buffer.iter_mut().zip(chunk) {
                 *expanded = (lut[byte as usize] ^ xor_mask).to_ne_bytes();
@@ -143,5 +169,8 @@ fn decode_bilevel_mask_data(ctx: &DecodeContext<'_>, should_invert: bool) -> Vec
             out.extend_from_slice(&expanded[..tail_bits]);
         }
     }
-    out
+    if !should_continue() {
+        return None;
+    }
+    Some(out)
 }

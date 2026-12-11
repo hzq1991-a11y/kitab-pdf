@@ -42,7 +42,21 @@ impl<'a, 'b> StencilImage<'a, 'b> {
         func: impl FnOnce(LumaData, &Paint<'a>),
         target_dimension: Option<(u32, u32)>,
     ) {
-        if let Some(decoded) = self.image_xobject.decoded_mask(target_dimension) {
+        self.with_stencil_when(func, target_dimension, &mut || true);
+    }
+
+    /// Like [`Self::with_stencil`], but lets the caller cancel after decoding and
+    /// between bounded mask-processing batches. A cancelled operation calls no callback.
+    pub fn with_stencil_when(
+        &self,
+        func: impl FnOnce(LumaData, &Paint<'a>),
+        target_dimension: Option<(u32, u32)>,
+        should_continue: &mut dyn FnMut() -> bool,
+    ) {
+        if let Some(decoded) = self
+            .image_xobject
+            .decoded_mask_when(target_dimension, should_continue)
+        {
             func(decoded.luma, &self.paint);
         }
     }
@@ -89,7 +103,19 @@ impl RasterImage<'_> {
         func: impl FnOnce(ImageData, Option<LumaData>),
         target_dimension: Option<(u32, u32)>,
     ) {
-        if let Some(decoded) = self.0.decoded_image(target_dimension) {
+        self.with_rgba_when(func, target_dimension, &mut || true);
+    }
+
+    /// Like [`Self::with_rgba`], but checks cancellation after the opaque stream
+    /// filter and between bounded image post-processing batches. A cancelled image
+    /// does not invoke `func`.
+    pub fn with_rgba_when(
+        &self,
+        func: impl FnOnce(ImageData, Option<LumaData>),
+        target_dimension: Option<(u32, u32)>,
+        should_continue: &mut dyn FnMut() -> bool,
+    ) {
+        if let Some(decoded) = self.0.decoded_image_when(target_dimension, should_continue) {
             func(decoded.image, decoded.alpha);
         }
     }

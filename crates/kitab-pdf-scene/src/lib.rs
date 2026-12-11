@@ -13,6 +13,7 @@ use kurbo::{Affine, BezPath, Rect, Shape};
 
 mod area;
 mod bitmap;
+pub mod census;
 mod clips;
 pub mod device;
 pub mod diagnostics;
