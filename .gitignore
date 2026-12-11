@@ -1,4 +1,6 @@
 /target/
+/vendor/*/target/
+/vendor/*/Cargo.lock
 /dist/
 /dist-backup-*/
 /.research/

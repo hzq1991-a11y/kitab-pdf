@@ -1,6 +1,64 @@
 //! Area prefiltering shared by CPU and GPU render requests.
 use crate::{Item, PageScene, Paint};
 use rayon::prelude::*;
+use std::sync::Arc;
+
+/// Prepare an Area level, retaining the original allocation when no image needs
+/// reduction. Source identity lets renderers reuse prepared image resources.
+/// Image paints and nested soft masks follow the same predicate as filtering.
+/// `KITAB_PDF_AREA_SOURCE_REUSE=0` restores the owned preparation for A/B probes.
+pub fn area_scene_shared_with_check(
+    page: &Arc<PageScene>,
+    scale: f64,
+    check: &(dyn Fn() -> bool + Sync),
+) -> Option<Arc<PageScene>> {
+    fn needs_filter(items: &[Item], scale: f64, check: &(dyn Fn() -> bool + Sync)) -> Option<bool> {
+        for item in items {
+            if !check() {
+                return None;
+            }
+            let needed = match item {
+                Item::Image {
+                    width,
+                    height,
+                    rgba,
+                    matrix,
+                } => filter_target(*width, *height, rgba.len(), *matrix, scale).is_some(),
+                Item::Fill { paint, .. }
+                | Item::Stroke { paint, .. }
+                | Item::Glyph { paint, .. } => {
+                    if let Paint::Image {
+                        width,
+                        height,
+                        rgba,
+                        matrix,
+                    } = paint
+                    {
+                        filter_target(*width, *height, rgba.len(), *matrix, scale).is_some()
+                    } else {
+                        false
+                    }
+                }
+                Item::PushMask(mask) => needs_filter(&mask.items, scale, check)?,
+                _ => false,
+            };
+            if needed {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+    if !check() {
+        return None;
+    }
+    if std::env::var("KITAB_PDF_AREA_SOURCE_REUSE").is_ok_and(|value| value == "0")
+        || needs_filter(&page.items, scale, check)?
+    {
+        area_scene_with_check(page, scale, check).map(Arc::new)
+    } else {
+        check().then(|| Arc::clone(page))
+    }
+}
 
 /// Build one selected image level before tile clipping, keeping a common source
 /// grid and halo for all tiles. Sheared/non-uniform images retain bilinear sampling.
@@ -159,20 +217,16 @@ fn filtered_image(
         .expect("an unconditional Area preparation cannot be cancelled")
 }
 
-// `Ok(None)` preserves the original image; `Err(())` cancels the entire scene.
-fn filtered_image_with_check(
+// The preflight and the actual filter must agree on every no-op boundary.
+fn filter_target(
     width: u32,
     height: u32,
-    rgba: &[u8],
-    mut matrix: [f32; 6],
+    rgba_len: usize,
+    matrix: [f32; 6],
     scale: f64,
-    check: &(dyn Fn() -> bool + Sync),
-) -> Result<Option<(u32, u32, Vec<u8>, [f32; 6])>, ()> {
-    if !check() {
-        return Err(());
-    }
+) -> Option<(u32, u32)> {
     if matrix.iter().any(|value| !value.is_finite()) || !scale.is_finite() || scale <= 0.0 {
-        return Ok(None);
+        return None;
     }
     // Source pixels map to the page through the matrix, so a scanner that stores a
     // page sideways (matrix `[0, s, -s, 0, …]`) is the common case, not an exotic
@@ -189,33 +243,45 @@ fn filtered_image_with_check(
     let sx = a.hypot(b);
     let sy = c.hypot(d);
     if sx <= 0.0 || sy <= 0.0 {
-        return Ok(None);
+        return None;
     }
     let orthogonal = (a * c + b * d).abs() <= 1e-3 * sx * sy;
     let uniform = (sx - sy).abs() <= 1e-3 * sx.max(sy);
     if !orthogonal || !uniform {
-        return Ok(None);
+        return None;
     }
     let device_scale = sx * scale;
     if width == 0 || height == 0 || device_scale >= 1.0 {
-        return Ok(None);
+        return None;
     }
     let target_w = (f64::from(width) * device_scale).ceil().max(1.0) as u32;
     let target_h = (f64::from(height) * device_scale).ceil().max(1.0) as u32;
     if target_w >= width && target_h >= height {
-        return Ok(None);
+        return None;
     }
-    let source_w = width;
-    let source_h = height;
-    let Some(source_len) = (source_w as usize)
-        .checked_mul(source_h as usize)
-        .and_then(|len| len.checked_mul(4))
-    else {
+    let source_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    (rgba_len == source_len).then_some((target_w, target_h))
+}
+
+// `Ok(None)` preserves the original image; `Err(())` cancels the entire scene.
+fn filtered_image_with_check(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    mut matrix: [f32; 6],
+    scale: f64,
+    check: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<(u32, u32, Vec<u8>, [f32; 6])>, ()> {
+    if !check() {
+        return Err(());
+    }
+    let Some((target_w, target_h)) = filter_target(width, height, rgba.len(), matrix, scale) else {
         return Ok(None);
     };
-    if rgba.len() != source_len {
-        return Ok(None);
-    }
+    let source_w = width;
+    let source_h = height;
     let rx = f64::from(source_w) / f64::from(target_w);
     let ry = f64::from(source_h) / f64::from(target_h);
     // Read at each image so a diagnostic can alternate paths in one process.
@@ -382,6 +448,140 @@ fn filtered_pixels(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn shared_scene_retains_source_for_every_noop_boundary() {
+        let identity = [1., 0., 0., 1., 0., 0.];
+        let mut invalid = identity;
+        invalid[4] = f32::NAN;
+        for (width, height, len, matrix, scale) in [
+            (8, 8, 256, identity, 1.),
+            (8, 8, 256, identity, 16.),
+            (8, 8, 256, identity, 0.),
+            (8, 8, 256, identity, -1.),
+            (8, 8, 256, identity, f64::NAN),
+            (8, 8, 256, identity, f64::INFINITY),
+            (8, 8, 256, invalid, 0.5),
+            (8, 8, 256, [1., 0., 0.5, 1., 0., 0.], 0.5),
+            (8, 8, 256, [1., 0., 0., 2., 0., 0.], 0.5),
+            (8, 8, 256, [0.; 6], 0.5),
+            (0, 8, 0, identity, 0.5),
+            (8, 0, 0, identity, 0.5),
+            (1, 1, 4, identity, 0.5), // ceil leaves both axes unchanged
+            (8, 8, 255, identity, 0.5),
+            (u32::MAX, u32::MAX, 0, identity, 0.5),
+        ] {
+            let page = Arc::new(PageScene {
+                width: 8.,
+                height: 8.,
+                items: vec![Item::Image {
+                    width,
+                    height,
+                    rgba: vec![127; len],
+                    matrix,
+                }],
+            });
+            let result = area_scene_shared_with_check(&page, scale, &|| true).unwrap();
+            assert!(
+                Arc::ptr_eq(&page, &result),
+                "{width}x{height} matrix={matrix:?} scale={scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_scene_finds_reductions_in_every_paint_and_nested_mask() {
+        use kurbo::{Affine, BezPath, Stroke};
+        let make_image = || Item::Image {
+            width: 8,
+            height: 8,
+            rgba: vec![127; 256],
+            matrix: [1., 0., 0., 1., 0., 0.],
+        };
+        let make_paint = || Paint::Image {
+            width: 8,
+            height: 8,
+            rgba: vec![127; 256],
+            matrix: [0., 1., -1., 0., 8., 0.],
+        };
+        let mask = |items| {
+            Item::PushMask(Box::new(crate::MaskScene {
+                kind: crate::MaskKind::Alpha,
+                items,
+                background: None,
+                transfer: None,
+            }))
+        };
+        for item in [
+            make_image(),
+            Item::Fill {
+                path: BezPath::new(),
+                paint: make_paint(),
+                rule: crate::FillRule::NonZero,
+            },
+            Item::Stroke {
+                path: BezPath::new(),
+                paint: make_paint(),
+                stroke: Stroke::new(1.),
+                transform: Affine::IDENTITY,
+            },
+            Item::Glyph {
+                outline: BezPath::new(),
+                transform: Affine::IDENTITY,
+                paint: make_paint(),
+            },
+            mask(vec![mask(vec![make_image()])]),
+        ] {
+            // The first image is already magnified; a later image must still trigger filtering.
+            let mut unchanged = make_image();
+            if let Item::Image { matrix, .. } = &mut unchanged {
+                *matrix = [4., 0., 0., 4., 0., 0.];
+            }
+            let page = Arc::new(PageScene {
+                width: 8.,
+                height: 8.,
+                items: vec![unchanged, item],
+            });
+            let expected = area_scene(&page, 0.5);
+            let actual = area_scene_shared_with_check(&page, 0.5, &|| true).unwrap();
+            assert!(!Arc::ptr_eq(&actual, &page));
+            assert_eq!(*actual, expected);
+            assert_ne!(actual.items, page.items);
+            let again = area_scene_shared_with_check(&page, 2., &|| true).unwrap();
+            assert!(Arc::ptr_eq(&again, &page));
+        }
+    }
+
+    #[test]
+    fn shared_scene_cancellation_discards_preflight_and_final_noop_result() {
+        let page = Arc::new(PageScene {
+            width: 8.,
+            height: 8.,
+            items: vec![
+                Item::PopClip,
+                Item::PushMask(Box::new(crate::MaskScene {
+                    kind: crate::MaskKind::Alpha,
+                    items: vec![Item::PopClip, Item::PopClip],
+                    background: None,
+                    transfer: None,
+                })),
+            ],
+        });
+        // Entry, every recursive item, and the final shared result must all be cancellable.
+        for limit in 0..6 {
+            let calls = AtomicUsize::new(0);
+            assert!(
+                area_scene_shared_with_check(&page, 2., &|| calls.fetch_add(1, Ordering::Relaxed)
+                    < limit)
+                .is_none()
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), limit + 1);
+        }
+        assert!(Arc::ptr_eq(
+            &page,
+            &area_scene_shared_with_check(&page, 2., &|| true).unwrap()
+        ));
+    }
 
     #[test]
     fn checked_scene_preserves_unconditional_pixels_and_rejects_cancelled_entry() {

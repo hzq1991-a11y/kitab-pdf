@@ -550,9 +550,7 @@ impl<'a> Device<'a> for TextDevice {
                     .unwrap_or_else(|| {
                         let origin = matrix * kurbo::Point::ORIGIN;
                         match previous {
-                            Some(rect) => {
-                                kurbo::Rect::new(origin.x, rect.y0, origin.x, rect.y1)
-                            }
+                            Some(rect) => kurbo::Rect::new(origin.x, rect.y0, origin.x, rect.y1),
                             None => kurbo::Rect::new(origin.x, origin.y, origin.x, origin.y),
                         }
                     }),

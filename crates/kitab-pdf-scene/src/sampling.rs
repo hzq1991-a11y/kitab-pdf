@@ -25,7 +25,7 @@ pub fn with_nearest<T>(nearest: bool, draw: impl FnOnce() -> T) -> T {
     draw()
 }
 
-pub use crate::area::{area_scene, area_scene_with_check};
+pub use crate::area::{area_scene, area_scene_shared_with_check, area_scene_with_check};
 
 #[cfg(test)]
 mod tests {

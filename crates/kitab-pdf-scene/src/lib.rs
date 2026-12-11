@@ -19,6 +19,8 @@ pub mod device;
 pub mod diagnostics;
 mod fonts;
 mod jpeg;
+#[cfg(windows)]
+mod jpeg_turbo;
 pub mod sampling;
 pub mod text;
 

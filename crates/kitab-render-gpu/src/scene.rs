@@ -75,6 +75,24 @@ fn limit(name: &str, fallback: usize) -> usize {
         .unwrap_or(fallback)
 }
 
+/// Shared image payloads for one encode.
+///
+/// Several encodings of the same scene (a zoom step inside one detail tier, or
+/// the chunks of a page too big for one vello scene) can hand the same image
+/// bytes back instead of copying them again. An implementation must return a
+/// blob holding exactly `rgba`; the renderer only reads it.
+pub trait ImagePayloads: Sync {
+    /// The pixels of this image, copied at most once per implementation.
+    fn blob(&self, width: u32, height: u32, rgba: &[u8]) -> Blob<u8>;
+
+    /// Return an existing whole-image payload without copying on a miss.
+    /// Tiles can reuse an image already encoded for the page picture; a cold
+    /// tile must retain its small crop instead of creating a whole-page copy.
+    fn cached_blob(&self, _width: u32, _height: u32, _rgba: &[u8]) -> Option<Blob<u8>> {
+        None
+    }
+}
+
 impl std::fmt::Display for Unsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -114,7 +132,7 @@ enum MaskMode {
 /// PDF soft mask multiplies the group drawn *after* the `PushMask`. Only used by
 /// `examples/mask_probe.rs`; the engine refuses such pages instead (D21).
 pub fn to_vello_with_luminance_masks(page: &PageScene, root: Affine) -> Result<Scene, Unsupported> {
-    build(page, root, MaskMode::LuminanceLayer, None, None)
+    build(page, root, MaskMode::LuminanceLayer, None, None, None)
 }
 
 /// Build the vello scene for `page` under `root`: page units go through `root`
@@ -125,7 +143,16 @@ pub fn to_vello_with_luminance_masks(page: &PageScene, root: Affine) -> Result<S
 /// out at the same pixels it would have in the full page (the "tiles on the same
 /// path" requirement of G3).
 pub fn to_vello_with(page: &PageScene, root: Affine) -> Result<Scene, Unsupported> {
-    build(page, root, MaskMode::Native, None, None)
+    to_vello_with_payloads(page, root, None)
+}
+
+/// [`to_vello_with`], reusing image bytes the caller already copied.
+pub fn to_vello_with_payloads(
+    page: &PageScene,
+    root: Affine,
+    payloads: Option<&(dyn ImagePayloads + Sync)>,
+) -> Result<Scene, Unsupported> {
+    build(page, root, MaskMode::Native, None, None, payloads)
 }
 
 /// Build the vello scene for the part of `page` that a tile covers: `tile` is
@@ -137,7 +164,7 @@ pub fn to_vello_with(page: &PageScene, root: Affine) -> Result<Scene, Unsupporte
 /// of the page, so only the drawings near it survive and the encoder sees a
 /// scene it can handle (M02632).
 pub fn to_vello_tile(page: &PageScene, root: Affine, tile: Rect) -> Result<Scene, Unsupported> {
-    build(page, root, MaskMode::Native, Some(tile), None)
+    build(page, root, MaskMode::Native, Some(tile), None, None)
 }
 
 /// [`to_vello_tile`], with `bounds` (from [`PageScene::item_bounds`]) culling
@@ -153,7 +180,18 @@ pub fn to_vello_tile_culled(
     tile: Rect,
     bounds: &[Option<Rect>],
 ) -> Result<Scene, Unsupported> {
-    build(page, root, MaskMode::Native, Some(tile), Some(bounds))
+    to_vello_tile_culled_payloads(page, root, tile, bounds, None)
+}
+
+/// [`to_vello_tile_culled`], reusing image bytes across tiles and encodes.
+pub fn to_vello_tile_culled_payloads(
+    page: &PageScene,
+    root: Affine,
+    tile: Rect,
+    bounds: &[Option<Rect>],
+    payloads: Option<&(dyn ImagePayloads + Sync)>,
+) -> Result<Scene, Unsupported> {
+    build(page, root, MaskMode::Native, Some(tile), Some(bounds), payloads)
 }
 
 /// Whether an item paints something (and so may be culled by its own bounds).
@@ -367,6 +405,7 @@ fn build(
     mode: MaskMode,
     tile: Option<Rect>,
     bounds: Option<&[Option<Rect>]>,
+    payloads: Option<&(dyn ImagePayloads + Sync)>,
 ) -> Result<Scene, Unsupported> {
     let kept = tile.map(|area| keep_mask(&page.items, area));
     let tile_area =
@@ -417,7 +456,7 @@ fn build(
     // Clips and groups both push Vello layers; track group nesting separately
     // so malformed group pops cannot consume a clip layer.
     let mut groups: Vec<bool> = Vec::new();
-    draw_items(&mut scene, &items, page_rect, root, mode, &mut groups, tile)?;
+    draw_items(&mut scene, &items, page_rect, root, mode, &mut groups, tile, payloads)?;
     Ok(scene)
 }
 
@@ -484,6 +523,7 @@ fn draw_items(
     mode: MaskMode,
     groups: &mut Vec<bool>,
     tile: Option<Rect>,
+    payloads: Option<&(dyn ImagePayloads + Sync)>,
 ) -> Result<(), Unsupported> {
     let mut masks = Vec::new();
     // These layers establish compositing, not clipping. Their edges must lie
@@ -496,7 +536,7 @@ fn draw_items(
     for item in items {
         match *item {
             Item::Fill { path, paint, rule } => {
-                let brush = Brush::new(paint)?;
+                let brush = Brush::new(paint, payloads)?;
                 draw_fill(
                     scene,
                     fill_rule(*rule),
@@ -512,7 +552,7 @@ fn draw_items(
                 stroke,
                 transform,
             } => {
-                let brush = Brush::new(paint)?;
+                let brush = Brush::new(paint, payloads)?;
                 if stroke.width == 0.0 {
                     let (path, stroke) = device_hairline(path, stroke, root * *transform);
                     brush.stroke(
@@ -537,7 +577,7 @@ fn draw_items(
                 transform,
                 paint,
             } => {
-                let brush = Brush::new(paint)?;
+                let brush = Brush::new(paint, payloads)?;
                 draw_fill(
                     scene,
                     Fill::NonZero,
@@ -554,7 +594,7 @@ fn draw_items(
                 matrix,
             } => {
                 if let Some((image, image_transform)) =
-                    standalone_image(*width, *height, rgba, affine(*matrix), tile)?
+                    standalone_image(*width, *height, rgba, affine(*matrix), tile, payloads)?
                 {
                     scene.draw_image(&image, root * image_transform);
                 }
@@ -593,7 +633,7 @@ fn draw_items(
                 MaskMode::LuminanceLayer => {
                     scene.push_luminance_mask_layer(Fill::NonZero, 1.0, root, &page_rect);
                     let mask_items: Vec<&Item> = mask.items.iter().collect();
-                    draw_items(scene, &mask_items, page_rect, root, mode, groups, tile)?;
+                    draw_items(scene, &mask_items, page_rect, root, mode, groups, tile, payloads)?;
                     scene.pop_layer();
                 }
             },
@@ -622,7 +662,7 @@ fn draw_items(
                         .then_some(mask.background)
                         .flatten();
                     if let Some(background) = background {
-                        let brush = Brush::new(&Paint::Solid(background))?;
+                        let brush = Brush::new(&Paint::Solid(background), payloads)?;
                         draw_fill(
                             scene,
                             Fill::NonZero,
@@ -640,7 +680,7 @@ fn draw_items(
                         );
                     }
                     let mask_items: Vec<&Item> = mask.items.iter().collect();
-                    draw_items(scene, &mask_items, page_rect, root, mode, groups, tile)?;
+                    draw_items(scene, &mask_items, page_rect, root, mode, groups, tile, payloads)?;
                     if background.is_some() {
                         scene.pop_layer();
                     }
@@ -686,7 +726,10 @@ enum Brush {
 }
 
 impl Brush {
-    fn new(paint: &Paint) -> Result<Self, Unsupported> {
+    fn new(
+        paint: &Paint,
+        payloads: Option<&(dyn ImagePayloads + Sync)>,
+    ) -> Result<Self, Unsupported> {
         Ok(match paint {
             Paint::Solid(color) => Self::Solid(solid(color.rgba)),
             Paint::Gradient(gradient) => Self::Gradient(gradient_brush(gradient)),
@@ -695,7 +738,7 @@ impl Brush {
                 height,
                 rgba,
                 ..
-            } => Self::Image(image_brush(*width, *height, rgba)?),
+            } => Self::Image(image_brush(*width, *height, rgba, payloads)?),
         })
     }
 
@@ -824,15 +867,16 @@ fn standalone_image(
     rgba: &[u8],
     matrix: Affine,
     tile: Option<Rect>,
+    payloads: Option<&(dyn ImagePayloads + Sync)>,
 ) -> Result<Option<(ImageBrush, Affine)>, Unsupported> {
     let Some(tile) = tile else {
-        return Ok(Some((image_brush(width, height, rgba)?, matrix)));
+        return Ok(Some((image_brush(width, height, rgba, payloads)?, matrix)));
     };
     let inverse = matrix.inverse();
     if !inverse.is_finite() {
         // A degenerate transform has no reliable source crop. Keep the existing
         // geometry and let the normal atlas-size check decide whether it is usable.
-        return Ok(Some((image_brush(width, height, rgba)?, matrix)));
+        return Ok(Some((image_brush(width, height, rgba, payloads)?, matrix)));
     }
     let source = inverse.transform_rect_bbox(tile);
     if ![source.x0, source.y0, source.x1, source.y1]
@@ -862,12 +906,24 @@ fn standalone_image(
     if rgba.len() < expected {
         return Err(Unsupported::ImageAtlas);
     }
+    // A page picture may already have copied and uploaded this exact image.
+    // Query only: a cold tile must not allocate a whole source to warm the cache.
+    // Keep oversized sources on the crop path, where their visible part fits.
+    if width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE
+        && let Some(blob) = payloads.and_then(|source| source.cached_blob(width, height, rgba))
+    {
+        return Ok(Some((image_brush_from_blob(width, height, blob), matrix)));
+    }
     let row_bytes = crop_width as usize * 4;
+    #[cfg(feature = "copy-metrics")]
+    let copy_started = crate::copy_metrics::start();
     let mut pixels = Vec::with_capacity(row_bytes * crop_height as usize);
     for y in y0..y1 {
         let start = y as usize * stride + x0 as usize * 4;
         pixels.extend_from_slice(&rgba[start..start + row_bytes]);
     }
+    #[cfg(feature = "copy-metrics")]
+    crate::copy_metrics::copied(copy_started, pixels.len(), true, crop_width == width && crop_height == height);
     let image = image_brush_from_pixels(crop_width, crop_height, pixels);
     // Cropped pixel (0,0) was source (x0,y0); retain the original affine,
     // including its rotation/shear, rather than rebuilding an axis-aligned one.
@@ -877,19 +933,43 @@ fn standalone_image(
 
 fn check_image_size(width: u32, height: u32) -> Result<(), Unsupported> {
     if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        #[cfg(feature = "copy-metrics")]
+        crate::copy_metrics::rejected();
         return Err(Unsupported::ImageAtlas);
     }
     Ok(())
 }
 
-fn image_brush(width: u32, height: u32, rgba: &[u8]) -> Result<ImageBrush, Unsupported> {
+fn image_brush(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    payloads: Option<&(dyn ImagePayloads + Sync)>,
+) -> Result<ImageBrush, Unsupported> {
     check_image_size(width, height)?;
-    Ok(image_brush_from_pixels(width, height, rgba.to_vec()))
+    let data = match payloads {
+        // The provider copies on a miss and counts that copy itself; a hit
+        // moves no bytes.
+        Some(payloads) => payloads.blob(width, height, rgba),
+        None => {
+            #[cfg(feature = "copy-metrics")]
+            let copy_started = crate::copy_metrics::start();
+            let pixels = rgba.to_vec();
+            #[cfg(feature = "copy-metrics")]
+            crate::copy_metrics::copied(copy_started, pixels.len(), false, true);
+            Blob::from(pixels)
+        }
+    };
+    Ok(image_brush_from_blob(width, height, data))
 }
 
 fn image_brush_from_pixels(width: u32, height: u32, pixels: Vec<u8>) -> ImageBrush {
+    image_brush_from_blob(width, height, Blob::from(pixels))
+}
+
+fn image_brush_from_blob(width: u32, height: u32, data: Blob<u8>) -> ImageBrush {
     let image = ImageData {
-        data: Blob::from(pixels),
+        data,
         format: ImageFormat::Rgba8,
         alpha_type: ImageAlphaType::Alpha,
         width: width.max(1),

@@ -129,15 +129,14 @@ pub(super) fn area_scene_when(
         }
     }
     let Some(filtered) = timing.measure("area_filter", || {
-        kitab_pdf_scene::sampling::area_scene_with_check(&source, scale, check)
+        kitab_pdf_scene::sampling::area_scene_shared_with_check(&source, scale, check)
     }) else {
         return Ok(None);
     };
     if !check() {
         return Ok(None);
     }
-    let filtered = Arc::new(filtered);
-    if current_source && enabled {
+    if current_source && enabled && !Arc::ptr_eq(&filtered, &source) {
         cache
             .area
             .insert(page, &source, scale, Arc::clone(&filtered));
@@ -298,18 +297,18 @@ impl PdfSceneEngine {
                             .start(timing.enabled(), source_bytes.saturating_mul(2));
                         let filtered = timing
                             .measure("area_filter", || {
-                                kitab_pdf_scene::sampling::area_scene_with_check(
+                                kitab_pdf_scene::sampling::area_scene_shared_with_check(
                                     &source,
                                     scale,
                                     &|| leader.wanted(),
                                 )
                             })
                             .ok_or(FlightError::Cancelled)?;
-                        if timing.enabled() {
+                        let changed = !Arc::ptr_eq(&filtered, &source);
+                        if timing.enabled() && changed {
                             memory.output(image_bytes(&filtered.items));
                         }
-                        let filtered = Arc::new(filtered);
-                        if current && enabled {
+                        if current && enabled && changed {
                             let mut cache = doc.scenes.lock().map_err(|_| {
                                 FlightError::Failed("scene cache lock is poisoned".into())
                             })?;
@@ -645,6 +644,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(digest(&serial), expected);
+    }
+
+    #[test]
+    fn noop_area_reuses_each_source_without_charging_a_derived_level() {
+        let (engine, doc) = fixture(Some(Arc::new(|_, _| {})));
+        let source = gradient(64, 64, 3);
+        let replacement = gradient(64, 64, 4);
+        for source in [&source, &replacement] {
+            install(&doc, 0, source);
+            for scale in [1., 2., 16.] {
+                let shared = engine
+                    .shared_area(&doc, 0, Arc::clone(source), scale, AREA, Arc::new(|| true))
+                    .unwrap()
+                    .unwrap();
+                let serial = area_scene_when(&doc, 0, Arc::clone(source), scale, AREA, &|| true)
+                    .unwrap()
+                    .unwrap();
+                assert!(Arc::ptr_eq(source, &shared));
+                assert!(Arc::ptr_eq(source, &serial));
+            }
+        }
+        let cache = doc.scenes.lock().unwrap();
+        assert_eq!(cache.area.len(), 0);
+        assert_eq!(cache.area.bytes, 0);
+    }
+
+    #[test]
+    fn noop_area_still_observes_cancel_close_and_settings_revision() {
+        for reason in 0..3 {
+            let (engine, doc) = fixture(None);
+            let source = gradient(64, 64, 6);
+            install(&doc, 0, &source);
+            if reason == 1 {
+                doc.closed.store(true, Ordering::Release);
+            }
+            if reason == 2 {
+                engine.image_settings.store(AREA + 16, Ordering::Release);
+            }
+            assert!(
+                engine
+                    .shared_area(&doc, 0, source, 2., AREA, Arc::new(move || reason != 0))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(doc.scenes.lock().unwrap().area.len(), 0);
+        }
+        let (engine, doc) = fixture(None);
+        let source = gradient(64, 64, 7);
+        install(&doc, 0, &source);
+        let checks = Arc::new(AtomicUsize::new(0));
+        assert!(
+            engine
+                .shared_area(&doc, 0, source, 2., AREA, {
+                    let checks = Arc::clone(&checks);
+                    Arc::new(move || checks.fetch_add(1, Ordering::Relaxed) < 4)
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert!(checks.load(Ordering::Relaxed) > 4);
+        assert_eq!(doc.scenes.lock().unwrap().area.len(), 0);
     }
 
     #[test]

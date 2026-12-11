@@ -505,6 +505,9 @@ pub struct PdfSceneEngine {
     /// Whether documents share `image_cache` (D2b). `KITAB_PDF_IMAGE_CACHE_SHARED=0`
     /// restores the pre-D2b shape, where each document owned a whole budget, for A/B runs.
     share_image_cache: bool,
+    /// Pixel payloads shared across GPU encodings of the same scene (D1).
+    /// `KITAB_PDF_GPU_BLOB_CACHE=0` disables reuse for same-binary A/B runs.
+    gpu_blobs: kitab_render_gpu::image_blob_cache::ImageBlobCache,
 }
 
 /// Concurrent scene compilations across the engine. One compile is tens of
@@ -560,6 +563,7 @@ impl Default for PdfSceneEngine {
             draw_bytes: ByteAdmission::new(draw_budget()),
             image_cache: ImageCacheArena::from_env(),
             share_image_cache: share_image_cache(),
+            gpu_blobs: kitab_render_gpu::image_blob_cache::ImageBlobCache::from_env(),
         }
     }
 }
@@ -935,6 +939,12 @@ impl PdfSceneEngine {
         if !scene_check() {
             return GpuAttempt::Cancelled;
         }
+        // A zoom step inside one detail tier asks for the same source bytes at a
+        // new scale. Sharing the payload keeps that step from copying the whole
+        // image again (D1); entries die with the scene allocation.
+        let payload_source = self.gpu_blobs.for_scene(&scene);
+        let payloads: Option<&(dyn kitab_render_gpu::scene::ImagePayloads + Sync)> =
+            Some(&payload_source);
         let mut gpu = match timing.measure("gpu_render_lock_wait", || self.gpu.lock()) {
             Ok(gpu) => gpu,
             Err(_) => return GpuAttempt::Fallback,
@@ -989,13 +999,14 @@ impl PdfSceneEngine {
             match (tint, req.tile) {
                 (Some(tint), _) => {
                     let contrast = mask_key.expect("mask tint has a contrast snapshot");
-                    renderer.render_page_masked_with_contrast_check(
+                    renderer.render_page_masked_with_contrast_check_payloads(
                         &scene,
                         scale,
                         tint,
                         f32::from_bits(contrast.gamma),
                         f32::from_bits(contrast.gain),
                         &render_check,
+                        payloads,
                     )
                 }
                 (None, Some(tile)) => {
@@ -1007,13 +1018,14 @@ impl PdfSceneEngine {
                     if !render_check() {
                         return GpuAttempt::Cancelled;
                     }
-                    renderer.render_tile_with_check(
+                    renderer.render_tile_with_check_payloads(
                         &scene,
                         scale,
                         (tile.x, tile.y),
                         (tile.w, tile.h),
                         Some(&bounds),
                         &render_check,
+                        payloads,
                     )
                 }
                 (None, None) => {
@@ -1027,7 +1039,13 @@ impl PdfSceneEngine {
                     if !render_check() {
                         return GpuAttempt::Cancelled;
                     }
-                    renderer.render_page_with_check(&scene, scale, Some(&bounds), &render_check)
+                    renderer.render_page_with_check_payloads(
+                        &scene,
+                        scale,
+                        Some(&bounds),
+                        &render_check,
+                        payloads,
+                    )
                 }
             }
         };

@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Diagnostic only: allocation+copy CPU time, not GPU transfer time.
+copy-metrics = []
+
 [dependencies]
 kitab-pdf-scene = { workspace = true }
 # Only for `MaskTint`/`SharedPage`: the types the engine hands to the window.

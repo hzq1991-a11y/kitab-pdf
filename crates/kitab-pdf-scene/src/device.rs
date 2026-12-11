@@ -941,7 +941,12 @@ impl SceneDevice<'_> {
                     let decoded_at = decode_timer
                         .as_ref()
                         .map(crate::census::DecodeTimer::elapsed);
-                    let rgba = rgba_from_owned_bgra(decoded.pixels, decoded.width, decoded.height);
+                    let rgba = if decoded.format == jpeg::PixelFormat::Rgba {
+                        // TurboJPEG already wrote straight RGBA8, including opaque alpha.
+                        decoded.pixels
+                    } else {
+                        rgba_from_owned_bgra(decoded.pixels, decoded.width, decoded.height)
+                    };
                     let converted_at = decode_timer
                         .as_ref()
                         .map(crate::census::DecodeTimer::elapsed);

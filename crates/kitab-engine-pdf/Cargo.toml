@@ -6,6 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+gpu-copy-metrics = ["kitab-render-gpu/copy-metrics"]
+
+[[example]]
+name = "gpu_copy_probe"
+required-features = ["gpu-copy-metrics"]
+
 [dependencies]
 kitab-core = { path = "../../../spike/kitab/crates/kitab-core" }
 kitab-ui = { path = "../../../spike/kitab/crates/kitab-ui" }

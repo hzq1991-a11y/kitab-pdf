@@ -19,6 +19,9 @@
 //! with `kitab-render-cpu` instead — the page-level fallback of the plan.
 
 mod chunk;
+#[cfg(feature = "copy-metrics")]
+pub mod copy_metrics;
+pub mod image_blob_cache;
 pub mod interop;
 pub mod scene;
 
@@ -248,9 +251,10 @@ fn build_chunk(
     scale: f64,
     (x, y, w, h): (u32, u32, u32, u32),
     bounds: &[Option<Rect>],
+    payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
 ) -> Result<vello::Scene, Unsupported> {
     let root = Affine::translate((-f64::from(x), -f64::from(y))) * Affine::scale(scale);
-    scene::to_vello_tile_culled(page, root, chunk_area(scale, (x, y, w, h)), bounds)
+    scene::to_vello_tile_culled_payloads(page, root, chunk_area(scale, (x, y, w, h)), bounds, payloads)
 }
 
 /// Build independent rectangles on a reusable pool. Indexed collection preserves
@@ -262,6 +266,7 @@ fn build_chunks(
     bounds: &[Option<Rect>],
     stats: &mut ChunkRenderStats,
     check: &RenderCheck<'_>,
+    payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
 ) -> Result<Vec<Result<vello::Scene, Unsupported>>> {
     check_current(check)?;
     if rects.is_empty() {
@@ -272,7 +277,7 @@ fn build_chunks(
     let build = |&rect| -> Result<_> {
         check_current(check)?;
         let scene = kitab_pdf_scene::sampling::with_nearest(nearest, || {
-            build_chunk(page, scale, rect, bounds)
+            build_chunk(page, scale, rect, bounds, payloads)
         });
         check_current(check)?;
         Ok(scene)
@@ -432,11 +437,24 @@ impl GpuRenderer {
         bounds: Option<&[Option<Rect>]>,
         check: &RenderCheck<'_>,
     ) -> Result<PageImage> {
+        self.render_page_with_check_payloads(page, scale, bounds, check, None)
+    }
+
+    /// [`Self::render_page_with_check`], reusing image bytes the caller has
+    /// already copied once (see [`image_blob_cache`]).
+    pub fn render_page_with_check_payloads(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        bounds: Option<&[Option<Rect>]>,
+        check: &RenderCheck<'_>,
+        payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
+    ) -> Result<PageImage> {
         check_current(check)?;
         self.last_chunk_stats = ChunkRenderStats::default();
         let width = ((f64::from(page.width) * scale).round().max(1.0)) as u32;
         let height = ((f64::from(page.height) * scale).round().max(1.0)) as u32;
-        let prepared = scene::to_vello_with(page, Affine::scale(scale));
+        let prepared = scene::to_vello_with_payloads(page, Affine::scale(scale), payloads);
         check_current(check)?;
         match prepared {
             Err(Unsupported::TooComplex) if bounds.is_some() => self.render_page_chunked(
@@ -446,6 +464,7 @@ impl GpuRenderer {
                 height,
                 bounds.expect("checked"),
                 check,
+                payloads,
             ),
             Err(error) => Err(error.into()),
             Ok(vello_scene) => self.render_scene_into_checked(&vello_scene, width, height, check),
@@ -463,6 +482,7 @@ impl GpuRenderer {
         height: u32,
         bounds: &[Option<Rect>],
         check: &RenderCheck<'_>,
+        payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
     ) -> Result<PageImage> {
         check_current(check)?;
         let target = interop::create_shared_texture(&self.device, width, height)?;
@@ -483,6 +503,7 @@ impl GpuRenderer {
                 &mut scratch,
                 &mut batch,
                 check,
+                payloads,
             )?;
             check_current(check)?;
             self.flush_chunk_batch(&target.texture, &mut scratch, &mut batch)?;
@@ -566,6 +587,20 @@ impl GpuRenderer {
         bounds: Option<&[Option<Rect>]>,
         check: &RenderCheck<'_>,
     ) -> Result<PageImage> {
+        self.render_tile_with_check_payloads(page, scale, origin, size, bounds, check, None)
+    }
+
+    /// [`Self::render_tile_with_check`], reusing image bytes across tiles.
+    pub fn render_tile_with_check_payloads(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        origin: (u32, u32),
+        size: (u32, u32),
+        bounds: Option<&[Option<Rect>]>,
+        check: &RenderCheck<'_>,
+        payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
+    ) -> Result<PageImage> {
         check_current(check)?;
         let root = Affine::translate((-(f64::from(origin.0)), -(f64::from(origin.1))))
             * Affine::scale(scale);
@@ -581,7 +616,9 @@ impl GpuRenderer {
             f64::from(origin.1 + size.1) / scale + pad,
         );
         let vello_scene = match bounds {
-            Some(bounds) => scene::to_vello_tile_culled(page, root, area, bounds)?,
+            Some(bounds) => {
+                scene::to_vello_tile_culled_payloads(page, root, area, bounds, payloads)?
+            }
             None => scene::to_vello_tile(page, root, area)?,
         };
         check_current(check)?;
@@ -635,10 +672,27 @@ impl GpuRenderer {
         gain: f32,
         check: &RenderCheck<'_>,
     ) -> Result<PageImage> {
+        self.render_page_masked_with_contrast_check_payloads(
+            page, scale, tint, gamma, gain, check, None,
+        )
+    }
+
+    /// [`Self::render_page_masked_with_contrast_check`], reusing image bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page_masked_with_contrast_check_payloads(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        tint: kitab_core::MaskTint,
+        gamma: f32,
+        gain: f32,
+        check: &RenderCheck<'_>,
+        payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
+    ) -> Result<PageImage> {
         check_current(check)?;
         let width = ((f64::from(page.width) * scale).round().max(1.0)) as u32;
         let height = ((f64::from(page.height) * scale).round().max(1.0)) as u32;
-        let vello_scene = scene::to_vello_with(page, Affine::scale(scale))?;
+        let vello_scene = scene::to_vello_with_payloads(page, Affine::scale(scale), payloads)?;
         check_current(check)?;
         let scratch = match self.mask_scratch.take() {
             Some((w, h, texture)) if w == width && h == height => texture,
@@ -938,6 +992,7 @@ impl GpuRenderer {
         scratch: &mut chunk::ChunkTextures,
         batch: &mut Vec<ChunkBatchItem>,
         check: &RenderCheck<'_>,
+        payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
     ) -> Result<usize> {
         let mut leaves = 0usize;
         let mut frontier = vec![(0u32, 0u32, width, height)];
@@ -967,6 +1022,7 @@ impl GpuRenderer {
                 bounds,
                 &mut scratch.stats,
                 check,
+                payloads,
             )?) {
                 match product {
                     Ok(scene) => {
@@ -984,6 +1040,7 @@ impl GpuRenderer {
                 bounds,
                 &mut scratch.stats,
                 check,
+                payloads,
             )?) {
                 match product {
                     Ok(scene) => {
@@ -1005,6 +1062,7 @@ impl GpuRenderer {
                 bounds,
                 &mut scratch.stats,
                 check,
+                payloads,
             )?) {
                 let scene = product?;
                 self.render_chunk(&scene, rect, target, scratch, batch, check)?;

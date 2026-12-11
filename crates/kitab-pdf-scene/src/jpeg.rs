@@ -10,7 +10,11 @@
 //! `DeviceRGB`/`DeviceGray`, with no mask, `/Decode` array or `/DecodeParms`, and no embedded ICC
 //! profile (WIC would colour-manage it, hayro does not). Anything else keeps using hayro's
 //! decoder, which owns the full compatibility story. `KITAB_PDF_JPEG_SCALE=0` disables the fast
-//! path, `1` keeps full resolution through hayro, and `2|4|8` force a decode factor.
+//! path, `1` keeps full resolution, and `2|4|8` force a decode factor.
+//!
+//! Within that gate the decoder is whichever is available and fastest: TurboJPEG when its DLL is
+//! installed (see [`crate::jpeg_turbo`]; it scales and writes straight RGBA, so no channel swap),
+//! then WIC for a scaled decode, then hayro at source resolution.
 //!
 //! The scene scales the image matrix by `encoded size / decoded size`, so a scaled decode covers
 //! exactly the same page rectangle. Deep zoom therefore shows a softer image than a full decode;
@@ -22,11 +26,21 @@ use hayro::hayro_syntax::Filter;
 use hayro::hayro_syntax::object::Name;
 use hayro::hayro_syntax::object::stream::Stream;
 
-/// A JPEG decoded at a reduced resolution, as tightly packed BGRA rows.
+/// A JPEG decoded at a reduced resolution, as tightly packed rows.
 pub(crate) struct ScaledJpeg {
     pub pixels: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    pub format: PixelFormat,
+}
+
+/// Channel order of a decoded [`ScaledJpeg`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PixelFormat {
+    /// Windows Imaging Component output; needs the in-place BGRA to RGBA swap.
+    Bgra,
+    /// TurboJPEG output; already straight RGBA8.
+    Rgba,
 }
 
 /// Floor under the compile detail when scaling scanned JPEGs (`KITAB_PDF_JPEG_DETAIL_MIN`).
@@ -57,28 +71,33 @@ pub(crate) fn decode_scaled(
     matrix: &[f32; 6],
     detail: f32,
 ) -> Option<ScaledJpeg> {
-    // Infinite detail is the explicit source-resolution mode. It takes precedence
-    // over the diagnostic environment override as well as automatic DCT scaling.
-    if detail == f32::INFINITY {
-        return None;
-    }
     let setting = std::env::var("KITAB_PDF_JPEG_SCALE").ok();
     if setting.as_deref() == Some("0") || width == 0 || height == 0 || !plain_jpeg(stream) {
         return None;
     }
 
-    let divisor = match setting
-        .as_deref()
-        .and_then(|value| value.parse::<u32>().ok())
-    {
-        // Full resolution through hayro: faster than WIC's full decode and colour-identical.
-        Some(1) => return None,
-        Some(forced) if forced >= 2 => forced.min(8),
-        _ => {
-            let page_width = (matrix[0] * matrix[0] + matrix[1] * matrix[1]).sqrt() * width as f32;
-            let page_height =
-                (matrix[2] * matrix[2] + matrix[3] * matrix[3]).sqrt() * height as f32;
-            automatic_divisor(width, height, page_width, page_height, detail)?
+    let divisor = if detail == f32::INFINITY {
+        // Infinite detail is the explicit source-resolution mode. It takes precedence over the
+        // diagnostic environment override as well as automatic DCT scaling; only a decoder that
+        // can deliver exactly those pixels (TurboJPEG, checked below) may take it.
+        1
+    } else {
+        match setting
+            .as_deref()
+            .and_then(|value| value.parse::<u32>().ok())
+        {
+            // Source resolution: TurboJPEG when it is installed, else hayro (colour-identical and
+            // faster than a full WIC decode).
+            Some(1) => 1,
+            Some(forced) if forced >= 2 => forced.min(8),
+            _ => {
+                let page_width =
+                    (matrix[0] * matrix[0] + matrix[1] * matrix[1]).sqrt() * width as f32;
+                let page_height =
+                    (matrix[2] * matrix[2] + matrix[3] * matrix[3]).sqrt() * height as f32;
+                // `None` means the image is not oversampled: decode it in full.
+                automatic_divisor(width, height, page_width, page_height, detail).unwrap_or(1)
+            }
         }
     };
 
@@ -91,11 +110,27 @@ pub(crate) fn decode_scaled(
     {
         return None;
     }
+    if let Some((pixels, decoded_width, decoded_height)) = turbo_decode(
+        &encoded,
+        divisor,
+        (width.div_ceil(divisor), height.div_ceil(divisor)),
+    ) {
+        return Some(ScaledJpeg {
+            pixels,
+            width: decoded_width,
+            height: decoded_height,
+            format: PixelFormat::Rgba,
+        });
+    }
+    if divisor == 1 {
+        return None;
+    }
     let (pixels, decoded_width, decoded_height) = wic_decode(&encoded, divisor)?;
     Some(ScaledJpeg {
         pixels,
         width: decoded_width,
         height: decoded_height,
+        format: PixelFormat::Bgra,
     })
 }
 
@@ -150,6 +185,21 @@ fn plain_jpeg(stream: &Stream<'_>) -> bool {
         }
         None => false,
     }
+}
+
+#[cfg(windows)]
+fn turbo_decode(encoded: &[u8], divisor: u32, expected: (u32, u32)) -> Option<(Vec<u8>, u32, u32)> {
+    let decoded = crate::jpeg_turbo::decode(encoded, divisor, expected)?;
+    Some((decoded.pixels, decoded.width, decoded.height))
+}
+
+#[cfg(not(windows))]
+fn turbo_decode(
+    _encoded: &[u8],
+    _divisor: u32,
+    _expected: (u32, u32),
+) -> Option<(Vec<u8>, u32, u32)> {
+    None
 }
 
 #[cfg(windows)]
