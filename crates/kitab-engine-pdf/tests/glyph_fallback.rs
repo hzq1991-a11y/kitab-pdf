@@ -143,6 +143,51 @@ fn unsupported_shared_request_uses_the_same_complete_page() {
 }
 
 #[test]
+fn routed_shared_fallback_keeps_demand_checks_on_the_actual_worker() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let input = Fixture::unsupported_pattern();
+    let routed = RoutingEngine::new(PdfSceneEngine::new(), MupdfEngine::new(1));
+    let (doc, _) = routed.open(&input.0, None).unwrap();
+    // Diagnose the native scene before testing the same fallback path used by
+    // later requests on a page with a missing glyph outline.
+    assert!(routed.render_shared(doc, request()).unwrap().is_some());
+    for tile in [
+        None,
+        Some(TilePx {
+            x: 10,
+            y: 8,
+            w: 60,
+            h: 60,
+        }),
+    ] {
+        let caller = std::thread::current().id();
+        let checked_on_worker = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&checked_on_worker);
+        let result = routed
+            .render_shared_when(
+                doc,
+                RenderRequest { tile, ..request() },
+                Arc::new(move || {
+                    let on_caller = std::thread::current().id() == caller;
+                    if !on_caller {
+                        observed.store(true, Ordering::Release);
+                    }
+                    on_caller
+                }),
+            )
+            .unwrap();
+        assert!(
+            result.is_none(),
+            "the router must not leave obsolete fallback work running"
+        );
+        assert!(checked_on_worker.load(Ordering::Acquire));
+        assert!(!routed.rendering());
+    }
+    routed.close(doc);
+}
+
+#[test]
 fn native_rejects_an_incomplete_scene_and_remembers_why() {
     let input = Fixture::unsupported_pattern();
     let engine = PdfSceneEngine::new();

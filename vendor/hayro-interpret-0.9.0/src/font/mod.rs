@@ -16,7 +16,7 @@ mod type3;
 
 pub use hayro_font::{
     FallbackFontQuery, FontData, FontQuery, FontStretch, GlyphId, GlyphIdentifier, HintingCache,
-    OutlineFontData, OutlineGlyph, StandardFont,
+    OutlineError, OutlineFontData, OutlineGlyph, StandardFont,
 };
 pub(crate) use hayro_font::{Font, FontCache, FontGlyph, UNITS_PER_EM};
 
@@ -96,6 +96,7 @@ pub struct GlyphRun<'run, 'a> {
     pub(crate) glyphs: &'run [PositionedGlyph<'a>],
     pub(crate) writing_mode: WritingMode,
     pub(crate) text_extraction_pass: bool,
+    pub(crate) clips_text: bool,
 }
 
 impl<'run, 'a> GlyphRun<'run, 'a> {
@@ -107,6 +108,11 @@ impl<'run, 'a> GlyphRun<'run, 'a> {
     /// Return the writing mode of the font the run was shown with.
     pub fn writing_mode(&self) -> WritingMode {
         self.writing_mode
+    }
+
+    /// Whether these glyph outlines contribute to the PDF text clip.
+    pub fn clips_text(&self) -> bool {
+        self.clips_text
     }
 
     /// Whether this callback carries the text of the logical show operation.

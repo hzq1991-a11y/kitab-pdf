@@ -5,7 +5,7 @@
 //! cases separate so the router can reject a damaged scene without rejecting
 //! ordinary whitespace or PDFs that omit ToUnicode.
 
-use hayro::hayro_interpret::font::{GlyphId, OutlineGlyph};
+use hayro::hayro_interpret::font::{GlyphId, OutlineError, OutlineGlyph};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use kurbo::BezPath;
 
@@ -16,8 +16,11 @@ pub struct SceneDiagnostics {
     pub type3_glyphs: usize,
     /// A visible Unicode character mapped to the font's .notdef glyph.
     pub missing_glyphs: usize,
-    /// A visible Unicode character produced no outline geometry.
+    /// A visible Unicode mapping whose program successfully drew no geometry.
+    /// ClearScan OCR text can legitimately map to an empty embedded glyph.
     pub empty_visible_outlines: usize,
+    /// An outline source was unavailable or its program failed to draw.
+    pub failed_outlines: usize,
     /// Glyph selection consulted ambiguous embedded TrueType cmap ordering.
     pub ambiguous_cmap_glyphs: usize,
     /// No Unicode mapping is available; this does not imply a rendering failure.
@@ -43,7 +46,11 @@ impl SceneDiagnostics {
         }
     }
 
-    pub fn observe_outline(&mut self, glyph: &OutlineGlyph, outline: &BezPath) {
+    pub fn observe_outline(
+        &mut self,
+        glyph: &OutlineGlyph,
+        outline: &Result<Option<BezPath>, OutlineError>,
+    ) {
         self.outline_glyphs += 1;
         self.ambiguous_cmap_glyphs += usize::from(glyph.has_ambiguous_cmap());
         let visible = match glyph.as_unicode() {
@@ -57,14 +64,19 @@ impl SceneDiagnostics {
         if visible != Some(false) && glyph.glyph_id() == GlyphId::NOTDEF {
             self.missing_glyphs += 1;
         }
-        if visible == Some(true) {
-            self.empty_visible_outlines += usize::from(outline.elements().is_empty());
+        match outline {
+            Ok(Some(path)) if visible == Some(true) && path.elements().is_empty() => {
+                self.empty_visible_outlines += 1;
+            }
+            Err(_) => self.failed_outlines += 1,
+            _ => {}
         }
     }
 
-    /// A clipping-only show (Tr 7) paints nothing but still clips later
-    /// operations with these outlines. Only the cmap-ordering signal applies:
-    /// invisible text is not missing ink, so it must not fail that check.
+    /// Text that paints nothing at all (Tr 3), not clipping-only Tr 7: its
+    /// missing ink is by design, so no outline is decoded or required. Hidden
+    /// OCR text with a damaged mapping must not force a visible page to fall
+    /// back; only the cmap-ordering signal applies.
     pub fn observe_invisible_outline(&mut self, glyph: &OutlineGlyph) {
         self.ambiguous_cmap_glyphs += usize::from(glyph.has_ambiguous_cmap());
     }
@@ -74,6 +86,7 @@ impl SceneDiagnostics {
         self.type3_glyphs += other.type3_glyphs;
         self.missing_glyphs += other.missing_glyphs;
         self.empty_visible_outlines += other.empty_visible_outlines;
+        self.failed_outlines += other.failed_outlines;
         self.ambiguous_cmap_glyphs += other.ambiguous_cmap_glyphs;
         self.unmapped_glyphs += other.unmapped_glyphs;
         self.failed_type3_glyphs += other.failed_type3_glyphs;
@@ -89,7 +102,9 @@ impl SceneDiagnostics {
             Some("unavailable font")
         } else if self.ambiguous_cmap_glyphs != 0 {
             Some("ambiguous embedded font cmap")
-        } else if self.missing_glyphs != 0 || self.empty_visible_outlines != 0 {
+        } else if self.missing_glyphs != 0 || self.failed_outlines != 0 {
+            Some("missing glyph outline")
+        } else if self.empty_visible_outlines != 0 && legacy_empty_outline_fallback() {
             Some("missing glyph outline")
         } else if self.failed_type3_glyphs != 0 {
             Some("invalid Type3 glyph program")
@@ -103,6 +118,15 @@ impl SceneDiagnostics {
             None
         }
     }
+}
+
+// A process-wide rollback for real-window A/B: retain the old routing of
+// successfully decoded empty visible glyphs without changing outline decoding.
+fn legacy_empty_outline_fallback() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        std::env::var("KITAB_PDF_EMPTY_GLYPH_NATIVE").is_ok_and(|value| value == "0")
+    })
 }
 
 // Unicode whitespace and default-ignorable formatting characters may advance

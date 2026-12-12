@@ -736,7 +736,12 @@ impl<'a> Device<'a> for SceneDevice<'_> {
                     break;
                 }
                 if let Glyph::Outline(outline) = &**glyph {
-                    self.diagnostics.observe_invisible_outline(outline);
+                    if glyph_run.clips_text() {
+                        self.diagnostics
+                            .observe_outline(outline, &outline.try_outline());
+                    } else {
+                        self.diagnostics.observe_invisible_outline(outline);
+                    }
                 }
             }
             return;
@@ -790,9 +795,14 @@ impl<'a> Device<'a> for SceneDevice<'_> {
             }
             match &**glyph {
                 Glyph::Outline(outline) => {
-                    let path = outline.outline();
+                    let path = outline.try_outline();
                     self.diagnostics.observe_outline(outline, &path);
-                    let outline = path;
+                    let Ok(Some(outline)) = path else {
+                        continue;
+                    };
+                    if outline.elements().is_empty() {
+                        continue;
+                    }
                     if matches!(draw_mode, DrawMode::Fill(_)) {
                         let transform = props.transform * glyph.transform();
                         let bbox = transform.transform_rect_bbox(outline.bounding_box());

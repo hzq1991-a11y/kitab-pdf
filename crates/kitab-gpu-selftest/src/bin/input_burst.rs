@@ -45,6 +45,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(args.next().ok_or(usage())?);
     let mut mode: Option<(&str, i32)> = None;
     let mut interval_ms: Option<u64> = None;
+    let mut replay = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--scroll" | "--zoom-wheel" => {
@@ -72,6 +73,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 interval_ms = Some(value);
             }
+            "--replay" => replay = Some(PathBuf::from(args.next().ok_or(usage())?)),
             "--help" | "-h" => {
                 println!("{}", usage());
                 return Ok(());
@@ -79,30 +81,56 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(usage().into()),
         }
     }
-    let (kind, count) = mode.ok_or(usage())?;
-    let interval_ms = interval_ms.ok_or(usage())?;
+    let schedule: Vec<(String, i32, u64)> = if let Some(path) = &replay {
+        if mode.is_some() || interval_ms.is_some() {
+            return Err("--replay cannot be combined with generated input".into());
+        }
+        let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let rows = trace["events"].as_array().ok_or("trace needs events")?;
+        if rows.is_empty() || rows.len() > 1000 {
+            return Err("trace needs 1..=1000 events".into());
+        }
+        let first = rows[0]["mono_before_ns"].as_u64().ok_or("missing event clock")?;
+        let mut previous = 0;
+        let mut schedule = Vec::with_capacity(rows.len());
+        for row in rows {
+            let kind = row["kind"].as_str().ok_or("missing event kind")?;
+            let delta = row["delta"].as_i64().ok_or("missing event delta")?;
+            let offset = row["mono_before_ns"].as_u64().ok_or("missing event clock")?
+                .checked_sub(first).ok_or("event clock precedes origin")?;
+            if !matches!(kind, "scroll" | "zoom-wheel") || !matches!(delta, -1 | 1)
+                || offset < previous || offset > 30_000_000_000 {
+                return Err("invalid event kind, delta or clock (maximum 30 seconds)".into());
+            }
+            schedule.push((kind.to_string(), delta as i32, offset));
+            previous = offset;
+        }
+        schedule
+    } else {
+        let (kind, count) = mode.ok_or(usage())?;
+        let interval = interval_ms.ok_or(usage())?;
+        (0..count.unsigned_abs()).map(|index| {
+            (kind.to_string(), count.signum(), u64::from(index) * interval * 1_000_000)
+        }).collect()
+    };
     let window = capture::find_window_of(pid).ok_or_else(|| format!("no window for pid {pid}"))?;
-    println!(
-        "input_burst: pid={pid} events={} output={}",
-        count.abs(),
-        out.display()
-    );
+    println!("input_burst: pid={pid} events={} output={}", schedule.len(), out.display());
     std::io::stdout().flush()?;
 
     let origin = Instant::now();
-    let mut events = Vec::with_capacity(count.unsigned_abs() as usize);
-    let delta = count.signum();
-    for index in 0..count.unsigned_abs() {
-        if index != 0 && interval_ms != 0 {
-            std::thread::sleep(Duration::from_millis(interval_ms));
+    let mut events = Vec::with_capacity(schedule.len());
+    for (index, (kind, delta, scheduled_ns)) in schedule.iter().enumerate() {
+        let target = Duration::from_nanos(*scheduled_ns);
+        if let Some(wait) = target.checked_sub(origin.elapsed()) {
+            std::thread::sleep(wait);
         }
         let mono_before = origin.elapsed().as_nanos();
         let unix_before = unix_ns()?;
         let posted = unsafe {
             if kind == "scroll" {
-                capture::scroll_by(window, delta, 0)
+                capture::scroll_by(window, *delta, 0)
             } else {
-                capture::zoom_wheel_by(window, delta, 0)
+                capture::zoom_wheel_by(window, *delta, 0)
             }
         };
         let unix_after = unix_ns()?;
@@ -118,6 +146,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "mono_after_ns": mono_after,
             "elapsed_ns": mono_after.saturating_sub(mono_before),
             "interval_ms": interval_ms,
+            "scheduled_ns": scheduled_ns,
         }));
         if !posted {
             return Err(format!("input event {index} was not posted").into());
@@ -130,8 +159,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let document = json!({
         "pid": pid,
-        "kind": kind,
-        "count": count.unsigned_abs(),
+        "replay": replay,
+        "count": schedule.len(),
         "interval_ms": interval_ms,
         "events": events,
     });
@@ -147,5 +176,5 @@ fn unix_ns() -> Result<u128, Box<dyn std::error::Error>> {
 
 #[cfg(windows)]
 fn usage() -> &'static str {
-    "usage: input_burst <pid> <events.json> (--scroll N|--zoom-wheel N) --interval-ms N"
+    "usage: input_burst <pid> <events.json> ((--scroll N|--zoom-wheel N) --interval-ms N | --replay trace.json)"
 }

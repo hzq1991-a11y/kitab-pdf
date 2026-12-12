@@ -387,14 +387,32 @@ pub struct OutlineGlyph {
     byte_len: Option<usize>,
 }
 
+/// A glyph program could not provide a complete outline.
+#[derive(Clone, Debug)]
+pub enum OutlineError {
+    /// No outline source, invalid glyph index, or unreadable glyph metadata.
+    Unavailable,
+    /// The glyph program failed while drawing; no partial path is returned.
+    Decode(skrifa::ScaleError),
+}
+
 impl OutlineGlyph {
-    /// Return the outline of the glyph, assuming an upem value of 1000.
-    pub fn outline(&self) -> BezPath {
+    /// Decode a complete outline in 1000-unit font space.
+    ///
+    /// `Ok(None)` denotes an intentionally hidden glyph. `Ok(Some(path))`
+    /// denotes a successful draw, including a legitimate empty glyph program.
+    pub fn try_outline(&self) -> Result<Option<BezPath>, OutlineError> {
         if self.hidden {
-            BezPath::new()
+            Ok(None)
         } else {
-            self.program.outline(self.id)
+            self.program.try_outline(self.id).map(Some)
         }
+    }
+
+    /// Return the outline of the glyph, assuming an upem value of 1000.
+    /// Use `try_outline` to distinguish an empty glyph from a decoding failure.
+    pub fn outline(&self) -> BezPath {
+        self.try_outline().ok().flatten().unwrap_or_default()
     }
 
     /// Return the outline of the glyph hinted at `ppem`, or `None` if its font can't be hinted.

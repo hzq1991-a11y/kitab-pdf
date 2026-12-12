@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = BufWriter::new(std::fs::File::create(&report)?);
     writeln!(
         out,
-        "page\titems\toutline_glyphs\ttype3_glyphs\tunmapped_glyphs\tmissing_glyphs\tempty_visible_outlines\tfailed_type3\tunavailable_fonts\tfailed_images\tskipped\tfallback"
+        "page\titems\toutline_glyphs\ttype3_glyphs\tunmapped_glyphs\tmissing_glyphs\tempty_visible_outlines\tfailed_outlines\tfailed_type3\tunavailable_fonts\tfailed_images\tskipped\tfallback"
     )?;
     let mut totals = SceneDiagnostics::default();
     let mut skipped_total = 0;
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             page + 1,
             scene.items.len(),
             d.outline_glyphs,
@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             d.unmapped_glyphs,
             d.missing_glyphs,
             d.empty_visible_outlines,
+            d.failed_outlines,
             d.failed_type3_glyphs,
             d.unavailable_fonts,
             d.failed_images,

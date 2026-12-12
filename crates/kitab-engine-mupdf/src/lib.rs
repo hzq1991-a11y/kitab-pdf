@@ -120,6 +120,19 @@ impl DocEngine for MupdfEngine {
         self.inner.render_when(id, req, move || wanted())
     }
 
+    fn render_shared_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<kitab_core::Rendered>, String> {
+        // CPU bytes still take the shared-output entry point in the reader.
+        // Keep its demand callback through the queue and the MuPDF abort cookie;
+        // the trait default only checks at entry before calling plain render.
+        self.render_when(doc, req, wanted)
+            .map(|rendered| rendered.map(kitab_core::Rendered::Bytes))
+    }
+
     fn render_print_when(
         &self,
         doc: DocHandle,

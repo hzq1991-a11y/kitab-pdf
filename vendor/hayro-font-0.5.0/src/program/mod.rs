@@ -224,13 +224,19 @@ impl FontProgram {
         Some(Affine::scale(f64::from(UNITS_PER_EM / ppem)) * path.take())
     }
 
-    pub(crate) fn outline(&self, glyph: GlyphId) -> BezPath {
+    pub(crate) fn try_outline(&self, glyph: GlyphId) -> Result<BezPath, crate::OutlineError> {
+        let outline = self
+            .0
+            .scaler
+            .outline(glyph.to_skrifa())
+            .ok_or(crate::OutlineError::Unavailable)?;
         let mut path = OutlinePath::new();
-        if let Some(outline) = self.0.scaler.outline(glyph.to_skrifa()) {
-            let _ = outline.draw(DrawMemory::Scratch, &mut path);
-        }
-
-        path.take()
+        outline
+            .draw(DrawMemory::Scratch, &mut path)
+            .map_err(crate::OutlineError::Decode)?;
+        // A successful draw may intentionally contain no geometry. Never return
+        // a partially emitted path when the font program failed midway.
+        Ok(path.take())
     }
 
     fn font(&self) -> &Font {
