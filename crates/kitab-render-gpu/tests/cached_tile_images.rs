@@ -135,6 +135,32 @@ fn images(encoded: &vello::Scene) -> Vec<&ImageData> {
 }
 
 #[test]
+fn cached_image_survives_intervening_solid_only_renders() {
+    let page = page([1.0, 0.0, 0.0, 1.0, 32.0, 48.0]);
+    let payloads = Payloads::new(&page);
+    let solid = PageScene {
+        width: 256.0,
+        height: 256.0,
+        items: Vec::new(),
+    };
+    let mut renderer = GpuRenderer::new().expect("Direct3D 12 adapter");
+    let first = renderer
+        .render_page_with_check_payloads(&page, 1.0, None, &|| true, Some(&payloads))
+        .unwrap();
+    let reference = renderer.read_pixels(&first).unwrap();
+    for _ in 0..4 {
+        let empty = renderer.render_page(&solid, 1.0).unwrap();
+        let blank = renderer.read_pixels(&empty).unwrap();
+        assert_ne!(reference, blank, "the reference must contain visible image ink");
+        let next = renderer
+            .render_page_with_check_payloads(&page, 1.0, None, &|| true, Some(&payloads))
+            .unwrap();
+        assert!(renderer.read_pixels(&next).unwrap() == reference,
+            "a solid-only request must not erase cached image pixels");
+    }
+}
+
+#[test]
 fn a_cached_tile_keeps_the_original_blob_and_a_miss_keeps_a_small_crop() {
     let page = page([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     let payloads = Payloads::new(&page);

@@ -194,8 +194,13 @@ impl Resolver {
         let resources = &encoding.resources;
         if resources.patches.is_empty() {
             self.pending_images.clear();
+            // Keep the persistent GPU atlas at its real size even when this
+            // request uses no images. Reporting a default 0x0 atlas would free
+            // its texture while clean resident entries still claim its pixels.
+            // Begin a new pass so old uploads and eviction counts are not replayed.
+            self.image_cache.begin_resolve();
             let layout = resolve_solid_paths_only(encoding, packed);
-            return (layout, Ramps::default(), Images::default());
+            return (layout, Ramps::default(), self.image_cache.images());
         }
         let patch_sizes = self.resolve_patches(encoding);
         self.resolve_pending_images();
@@ -656,4 +661,52 @@ fn size_to_words(byte_size: usize) -> u32 {
 
 fn align_up(len: usize, alignment: u32) -> usize {
     len + (len.wrapping_neg() & (alignment as usize - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peniko::{Blob, ImageAlphaType, ImageBrush, ImageFormat};
+
+    #[test]
+    fn image_atlas_survives_resolves_without_resource_patches() {
+        let image = ImageData {
+            data: Blob::new(Arc::new(vec![255_u8; 8 * 8 * 4])),
+            format: ImageFormat::Rgba8,
+            width: 8,
+            height: 8,
+            alpha_type: ImageAlphaType::Alpha,
+        };
+        let mut encoding = Encoding::default();
+        encoding.encode_image(ImageBrush::new(image.clone()).as_ref(), 1.0);
+        let mut resolver = Resolver::new();
+        let mut packed = Vec::new();
+
+        let (_, _, images) = resolver.resolve(&encoding, &mut packed);
+        let atlas_size = (images.width, images.height);
+        assert!(atlas_size.0 >= image.width && atlas_size.1 >= image.height);
+        assert_eq!(images.images.len(), 1);
+        assert_eq!(images.images[0].0.data.id(), image.data.id());
+        let atlas_xy = (images.images[0].1, images.images[0].2);
+
+        // A no-patch resolve must neither resize the persistent GPU atlas nor
+        // replay the previous resolve's image uploads or eviction count.
+        let empty = Encoding::default();
+        assert!(empty.resources.patches.is_empty());
+        for _ in 0..2 {
+            let (_, _, images) = resolver.resolve(&empty, &mut packed);
+            assert_eq!((images.width, images.height), atlas_size);
+            assert!(images.images.is_empty());
+            assert_eq!(images.evicted, 0);
+            assert_eq!(resolver.missing_images(), 0);
+        }
+
+        // The same Blob is a clean cache hit, so its pixels must still be in
+        // the unchanged GPU atlas at the original coordinates.
+        let (_, _, images) = resolver.resolve(&encoding, &mut packed);
+        assert_eq!((images.width, images.height), atlas_size);
+        assert!(images.images.is_empty());
+        assert_eq!(resolver.pending_images[0].xy, Some(atlas_xy));
+        assert_eq!(resolver.missing_images(), 0);
+    }
 }
