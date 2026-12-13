@@ -43,6 +43,29 @@ fn trace(line: &str) {
     write_log(&std::env::var_os("KITAB_PDF_LOG"), line);
 }
 
+/// Append a panic to `<data dir>/crash.log`. A release build has no console, so
+/// without this an abort leaves nothing behind that a user can send us.
+fn install_crash_log(data_dir: Option<PathBuf>) {
+    let path = data_dir.map(|dir| dir.join("crash.log"));
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(path) = &path {
+            use std::io::Write as _;
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{info}");
+            }
+        }
+        previous(info);
+    }));
+}
+
 /// Write `text` to `path` through a temporary file, so a crash never leaves half a JSON.
 fn write_atomically(path: &Path, text: &str) {
     if let Some(dir) = path.parent() {
@@ -1558,6 +1581,7 @@ fn main() {
 
     let data_dir = kitab_os::data_dir();
     write_log(&log_path, &format!("data dir: {data_dir:?}"));
+    install_crash_log(data_dir.clone());
     let settings_path = data_dir.as_ref().map(|dir| dir.join("settings.json"));
     let settings = match settings_path
         .as_ref()
