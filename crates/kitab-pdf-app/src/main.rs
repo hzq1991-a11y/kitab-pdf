@@ -1246,6 +1246,23 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn file_open_forwards_only_with_single_instance_off() {
+        let open = Request::open(vec!["a.pdf".into()]);
+        assert!(!forward_file_open(&open, true));
+        assert!(forward_file_open(&open, false));
+        assert!(!forward_file_open(&Request::default(), false));
+        assert!(forward_file_open(&Request::default(), true));
+        let tool = kitab_os::instance::Request {
+            tool: Some(kitab_os::instance::Tool::Merge),
+            paths: vec!["a.pdf".into()],
+            print: false,
+        };
+        assert!(forward_file_open(&tool, true));
+        assert!(!forward_file_open(&tool, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
     #[ignore = "requires local Windows named pipes outside the build sandbox"]
     fn single_instance_handoff_and_isolation() {
         use kitab_os::instance::{Claim, claim_pdf};
@@ -1634,6 +1651,20 @@ fn launch_request(args: impl IntoIterator<Item = std::ffi::OsString>) -> Request
     request
 }
 
+/// With single-instance mode on, a file launch always becomes a fresh reader
+/// window showing only the requested files; the launcher must not hand files
+/// to a running window. With the mode off, a file open is forwarded to an
+/// already running reader and the window adds or activates the files. A
+/// launch with no file keeps the ordinary single-instance behavior.
+#[cfg(windows)]
+fn forward_file_open(request: &Request, single_instance: bool) -> bool {
+    if request.tool.is_none() && !request.paths.is_empty() {
+        !single_instance
+    } else {
+        single_instance
+    }
+}
+
 fn main() {
     declare_dpi_awareness();
     #[cfg(windows)]
@@ -1672,7 +1703,7 @@ fn main() {
     let listener = match kitab_os::instance::claim_pdf(
         &request,
         data_dir.as_deref().unwrap_or(Path::new(".")),
-        settings.single_instance,
+        forward_file_open(&request, settings.single_instance),
     ) {
         kitab_os::instance::Claim::Forwarded => {
             trace("instance: forwarded");
