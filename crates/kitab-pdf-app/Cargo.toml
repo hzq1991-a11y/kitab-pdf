@@ -24,6 +24,8 @@ serde_json.workspace = true
 embed-resource = "3.0.12"
 
 [target.'cfg(windows)'.dependencies]
+# Wake the GPUI task when Explorer hands another launch to this window.
+async-channel = "2"
 # `SetProcessDpiAwarenessContext` before the first window: gpui's Windows
 # backend never declares DPI awareness, so on a 125-200 % display Windows
 # renders the app at 96 dpi and scales the surface up (soft, grey text).

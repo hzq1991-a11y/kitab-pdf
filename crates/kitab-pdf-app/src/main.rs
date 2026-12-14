@@ -16,6 +16,7 @@ use gpui::{App, Application};
 use kitab_core::{DocInfo, Format, ReadingState, RenderRequest, ZoomMode};
 use kitab_engine_mupdf::MupdfEngine;
 use kitab_engine_pdf::{PdfSceneEngine, RoutingEngine};
+use kitab_os::instance::Request;
 use kitab_ui::library::{RecentItem, SessionTab};
 use kitab_ui::{DocEngine, Library, Settings};
 use serde_json::{Value, json};
@@ -71,7 +72,7 @@ fn write_atomically(path: &Path, text: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
@@ -1213,8 +1214,74 @@ mod tests {
         assert_eq!(saved["density"], "standard");
         assert_eq!(saved["open_zoom"], "actual-size");
         assert_eq!(saved["startup"], "last-file");
+        assert_eq!(saved["single_instance"], true);
         assert_eq!(saved["page_colour"], "dark");
         assert_eq!(Settings::from_json(&settings.to_json()), Ok(settings));
+    }
+
+    #[test]
+    fn single_instance_defaults_on_and_survives_style_changes() {
+        assert!(Settings::default().single_instance);
+        let settings = Settings::from_json(r#"{"single_instance":false}"#).unwrap();
+        let theme = kitab_theme::builtin(&settings.theme).unwrap();
+        let style = kitab_ui::Style::from_settings(theme, &settings);
+        assert!(
+            !Settings::from_json(&style.settings().to_json())
+                .unwrap()
+                .single_instance
+        );
+    }
+
+    #[test]
+    fn launch_keeps_all_files_and_print_verb() {
+        let args = ["--print-ui", "a.pdf", "中文 b.pdf", "--ignored", "c.pdf"];
+        let request = launch_request(args.into_iter().map(Into::into));
+        assert!(request.print);
+        assert_eq!(request.paths.len(), 3);
+        for (path, name) in request.paths.iter().zip(["a.pdf", "中文 b.pdf", "c.pdf"]) {
+            assert!(path.is_absolute() && path.ends_with(name));
+        }
+        assert_eq!(launch_request([]), Request::default());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires local Windows named pipes outside the build sandbox"]
+    fn single_instance_handoff_and_isolation() {
+        use kitab_os::instance::{Claim, claim_pdf};
+        let dir = std::env::temp_dir().join(format!("kitab-claim-test-{}", std::process::id()));
+        let request = launch_request(["a.pdf".into(), "中文 b.pdf".into(), "--print-ui".into()]);
+        let Claim::Primary(listener) = claim_pdf(&request, &dir, true) else {
+            panic!("another reader owns the test endpoint");
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        listener.run_checked(move |req| {
+            let accept = req.print;
+            tx.send(req).is_ok() && accept
+        });
+        assert!(matches!(
+            claim_pdf(&request, &dir, false),
+            Claim::Primary(_)
+        ));
+        assert!(matches!(
+            claim_pdf(&request, &dir.join("other"), true),
+            Claim::Primary(_)
+        ));
+        assert!(rx.try_recv().is_err());
+        for _ in 0..3 {
+            assert!(matches!(claim_pdf(&request, &dir, true), Claim::Forwarded));
+            assert_eq!(rx.try_recv().unwrap(), request);
+        }
+        // A rejected delivery must leave the caller in charge of opening its files.
+        let rejected = Request::open(request.paths.clone());
+        assert!(matches!(
+            claim_pdf(&rejected, &dir, true),
+            Claim::Primary(_)
+        ));
+        assert_eq!(rx.try_recv().unwrap(), rejected);
+        let large = Request::open(vec![dir.join("文".repeat(23_000))]);
+        assert!(matches!(claim_pdf(&large, &dir, true), Claim::Primary(_)));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -1551,8 +1618,26 @@ fn declare_dpi_awareness() {
 #[cfg(not(windows))]
 fn declare_dpi_awareness() {}
 
+fn launch_request(args: impl IntoIterator<Item = std::ffi::OsString>) -> Request {
+    let mut request = Request::default();
+    for arg in args {
+        if arg == "--print-ui" {
+            request.print = true;
+        } else if !arg.is_empty() && !arg.to_string_lossy().starts_with("--") {
+            // Resolve against the launching process's working directory before handoff.
+            let path = PathBuf::from(arg);
+            request
+                .paths
+                .push(std::path::absolute(&path).unwrap_or(path));
+        }
+    }
+    request
+}
+
 fn main() {
     declare_dpi_awareness();
+    #[cfg(windows)]
+    kitab_os::wait_for_predecessor();
     // A release build has no console (`windows_subsystem = "windows"`), so a
     // startup problem is otherwise silent. `KITAB_PDF_LOG=<file>` writes the
     // milestones there.
@@ -1561,23 +1646,9 @@ fn main() {
 
     // No arguments is a normal start: the shell shows its home screen (or the last session)
     // and the user opens a file from there. `--print-ui file` is Explorer's Print
-    // verb: open the file and its print sheet. Extra files are ignored because
-    // this build opens one document at a time.
-    let mut print_ui = false;
-    let mut files: Vec<PathBuf> = Vec::new();
-    for arg in std::env::args_os().skip(1) {
-        let text = arg.to_string_lossy();
-        if text == "--print-ui" {
-            print_ui = true;
-        } else if !text.starts_with("--") {
-            files.push(PathBuf::from(arg));
-        }
-    }
-    files.truncate(1);
-    write_log(
-        &log_path,
-        &format!("files: {files:?}, print_ui: {print_ui}"),
-    );
+    // verb: open the file and its print sheet.
+    let request = launch_request(std::env::args_os().skip(1));
+    write_log(&log_path, &format!("launch: {request:?}"));
 
     let data_dir = kitab_os::data_dir();
     write_log(&log_path, &format!("data dir: {data_dir:?}"));
@@ -1596,6 +1667,24 @@ fn main() {
         }),
         None => Settings::default(),
     };
+    // A secondary process never reads or writes the library, nor warms up a GPU.
+    #[cfg(windows)]
+    let listener = match kitab_os::instance::claim_pdf(
+        &request,
+        data_dir.as_deref().unwrap_or(Path::new(".")),
+        settings.single_instance,
+    ) {
+        kitab_os::instance::Claim::Forwarded => {
+            trace("instance: forwarded");
+            return;
+        }
+        kitab_os::instance::Claim::Primary(listener) => listener,
+    };
+    let Request {
+        paths: files,
+        print: print_ui,
+        ..
+    } = request;
     let library_path = data_dir
         .map(|dir| dir.join("library.json"))
         .unwrap_or_else(|| PathBuf::from("library.json"));
@@ -1613,7 +1702,10 @@ fn main() {
         write_log(&log_path, "run callback");
         // PDFs go through hayro's scene compiler; pages whose widget appearances it cannot
         // draw (form fields, annotations) are rendered by MuPDF instead (decisions D14).
-        let routing = RoutingEngine::new(PdfSceneEngine::new(), MupdfEngine::default_threads());
+        let routing = RoutingEngine::new(
+            PdfSceneEngine::for_window(gpui::kitab_adapter_luid()),
+            MupdfEngine::default_threads(),
+        );
         // Opening the Direct3D 12 device and vello's pipelines costs ~0.7 s
         // (decisions D20). Start it now, on its own thread, so the first document
         // opened after the shell appears is drawn by the GPU from its first page.
@@ -1628,16 +1720,14 @@ fn main() {
         // The shell hands the whole settings file back as JSON whenever a setting changes.
         let save_settings: Arc<dyn Fn(String) + Send + Sync> = {
             let path = settings_path.clone();
+            let writing = Mutex::new(());
             Arc::new(move |text: String| {
                 if let Some(path) = &path {
-                    if let Some(dir) = path.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
+                    let _guard = writing.lock().unwrap_or_else(|e| e.into_inner());
                     write_atomically(path, &text);
                 }
             })
         };
-        let files = files.clone();
         let opened =
             kitab_ui::open_main_window(cx, engine, library, theme, settings, save_settings, files);
         write_log(&log_path, &format!("open_main_window -> {opened}"));
@@ -1649,6 +1739,31 @@ fn main() {
         // reader has the page sizes (or immediately when it is already open).
         if print_ui {
             kitab_ui::print_active(cx);
+        }
+        #[cfg(windows)]
+        {
+            let (tx, rx) = async_channel::bounded(1);
+            listener.run_checked(move |request| {
+                let (done, response) = std::sync::mpsc::sync_channel(1);
+                let timeout = std::time::Duration::from_secs(8);
+                let deadline = std::time::Instant::now() + timeout;
+                tx.try_send((request, done, deadline)).is_ok()
+                    && response.recv_timeout(timeout).is_ok()
+            });
+            cx.spawn(async move |cx| {
+                while let Ok((request, done, deadline)) = rx.recv().await {
+                    if std::time::Instant::now() >= deadline {
+                        continue; // The launcher has fallen back to a local window.
+                    }
+                    let _ = cx.update(|cx| {
+                        trace(&format!("instance: received {request:?}"));
+                        if kitab_ui::handle_request(cx, request) {
+                            let _ = done.send(());
+                        }
+                    });
+                }
+            })
+            .detach();
         }
     });
 }

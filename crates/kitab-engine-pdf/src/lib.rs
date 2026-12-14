@@ -202,6 +202,7 @@ mod cancellation_tests;
 /// instead of retrying the device on each one.
 #[derive(Default)]
 struct Gpu {
+    window_luid: Option<u64>,
     renderer: Option<kitab_render_gpu::GpuRenderer>,
     results: GpuResultCache,
     cache_hits: u64,
@@ -254,7 +255,7 @@ impl Gpu {
 /// The thread owns its own reference to the state, which is why the state sits
 /// behind an `Arc`: the engine's `&self` cannot be handed to a thread.
 fn warm_in_background(gpu: &Arc<Mutex<Gpu>>) {
-    {
+    let luid = {
         let Ok(mut state) = gpu.lock() else {
             return;
         };
@@ -262,14 +263,15 @@ fn warm_in_background(gpu: &Arc<Mutex<Gpu>>) {
             return;
         }
         state.warming = true;
-    }
+        state.window_luid
+    };
     trace_gpu("gpu: opening the renderer in the background");
     let gpu_thread = Arc::clone(gpu);
     let spawned = std::thread::Builder::new()
         .name("kitab-gpu-warm".to_string())
         .spawn(move || {
             let started = std::time::Instant::now();
-            let opened = kitab_render_gpu::GpuRenderer::new();
+            let opened = kitab_render_gpu::GpuRenderer::for_adapter(luid);
             let Ok(mut state) = gpu_thread.lock() else {
                 return;
             };
@@ -574,6 +576,14 @@ impl PdfSceneEngine {
         Self::default()
     }
 
+    /// Bind all shared renders, including after idle teardown, to GPUI's GPU.
+    pub fn for_window(luid: u64) -> Self {
+        trace_gpu(&format!("gpu: window adapter LUID {luid:#x}"));
+        let engine = Self::new();
+        engine.gpu.lock().unwrap().window_luid = Some(luid);
+        engine
+    }
+
     /// Reuse counters and retained bytes of the engine-wide image cache.
     ///
     /// Diagnostics only: the counters say whether page draws actually reused image
@@ -614,16 +624,17 @@ impl PdfSceneEngine {
     /// [`warm_in_background`], which it uses instead). Tests call it so that
     /// their very first request is already served by the GPU.
     pub fn warm_gpu(&self) {
-        {
+        let luid = {
             let Ok(state) = self.gpu.lock() else {
                 return;
             };
             if state.renderer.is_some() || state.unavailable {
                 return;
             }
-        }
+            state.window_luid
+        };
         let started = std::time::Instant::now();
-        let opened = kitab_render_gpu::GpuRenderer::new();
+        let opened = kitab_render_gpu::GpuRenderer::for_adapter(luid);
         let Ok(mut state) = self.gpu.lock() else {
             return;
         };

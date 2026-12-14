@@ -343,16 +343,43 @@ impl GpuRenderer {
     ///
     /// Shader compilation is the slow part (a second or two); do it once.
     pub fn new() -> Result<Self> {
+        Self::for_adapter(None)
+    }
+
+    /// Only the window's adapter can import our ordinary D3D12 shared handles.
+    /// Headless renderers have no such constraint.
+    pub fn for_adapter(luid: Option<u64>) -> Result<Self> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::DX12;
         let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .context("no Direct3D 12 adapter for the GPU renderer")?;
+        let adapter = if let Some(luid) = luid {
+            #[cfg(windows)]
+            {
+                pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
+                    .into_iter()
+                    .find(|adapter| {
+                        // SAFETY: only read the descriptor while holding the HAL guard.
+                        let Some(hal) = (unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }) else {
+                            return false;
+                        };
+                        unsafe { hal.raw_adapter().GetDesc1() }.is_ok_and(|desc| {
+                            let id = desc.AdapterLuid;
+                            luid != 0 && (u64::from(id.LowPart) | ((id.HighPart as u64) << 32)) == luid
+                        })
+                    })
+                    .with_context(|| format!("no DX12 adapter matching window LUID {luid:#x}"))?
+            }
+            #[cfg(not(windows))]
+            anyhow::bail!("DXGI adapter {luid:#x} requires Windows")
+        } else {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+            .context("no Direct3D 12 adapter for the GPU renderer")?
+        };
         let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kitab-render-gpu"),
