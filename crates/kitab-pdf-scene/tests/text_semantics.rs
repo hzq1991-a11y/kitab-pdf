@@ -62,6 +62,42 @@ fn document(contents: &[String], font: &str, extra: &[Vec<u8>]) -> Pdf {
 
 const HELVETICA: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
 
+#[test]
+fn reading_order_uses_advances_and_baselines() {
+    let pdf = document(
+        &["BT /F1 12 Tf 20 130 Td [(me)20(rge,)-240(now.)] TJ 0 -15 Td (A B.) Tj ET".into()],
+        HELVETICA,
+        &[],
+    );
+    let result = kitab_pdf_scene::text::reading_chars(&pdf, 0).unwrap();
+    let lines: Vec<_> = result.chunk_by(|a, b| a.line == b.line).map(text).collect();
+    assert_eq!(lines, ["merge, now.", "A B."]);
+}
+
+#[test]
+fn real_document_reading_order() {
+    for (name, expected) in [
+        ("cpdfmanual.pdf", "cpdf -merge in.pdf in2.pdf"),
+        ("lshort-zh-cn.pdf", "参与此次修订的朋友包括："),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let pdf = Pdf::new(std::fs::read(path).unwrap()).unwrap();
+        let chars = kitab_pdf_scene::text::reading_chars(&pdf, 2).unwrap();
+        let s = chars
+            .chunk_by(|a, b| a.line == b.line)
+            .map(text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        eprintln!("{name}\n{}", s.chars().take(850).collect::<String>());
+        assert!(s.contains(expected), "{name} missing {expected}");
+    }
+}
+
 fn chars(pdf: &Pdf, page: usize) -> Vec<GlyphChar> {
     extract_text(pdf, page).expect("extract text")
 }

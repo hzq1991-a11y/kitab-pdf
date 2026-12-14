@@ -67,6 +67,16 @@ pub struct PageLink {
 
 /// Extract every glyph of `page_index`, with lines assigned in reading order.
 pub fn extract_text(pdf: &Pdf, page_index: usize) -> Result<Vec<GlyphChar>, SceneError> {
+    extract(pdf, page_index, false)
+}
+
+/// Reading order with inferred word separators for selection, search and copying.
+/// Raw extraction keeps stream order and the original glyph count for diagnostics.
+pub fn reading_chars(pdf: &Pdf, page_index: usize) -> Result<Vec<GlyphChar>, SceneError> {
+    extract(pdf, page_index, true)
+}
+
+fn extract(pdf: &Pdf, page_index: usize, reading: bool) -> Result<Vec<GlyphChar>, SceneError> {
     let page = pdf
         .pages()
         .get(page_index)
@@ -76,9 +86,7 @@ pub fn extract_text(pdf: &Pdf, page_index: usize) -> Result<Vec<GlyphChar>, Scen
         })?;
     let mut device = TextDevice::default();
     run_device(pdf, page, &mut device)?;
-    let mut chars = device.finish();
-    assign_lines(&mut chars);
-    Ok(chars)
+    Ok(device.finish(reading))
 }
 
 /// Collect the link annotations of `page_index`, resolving `/Dest` page references.
@@ -424,8 +432,21 @@ fn run_device<'a>(
 
 #[derive(Default)]
 struct TextDevice {
-    chars: Vec<GlyphChar>,
+    chars: Vec<PositionedChar>,
     marked_content: Vec<MarkedContent>,
+}
+
+#[derive(Clone, Copy)]
+struct Metrics {
+    baseline: f32,
+    start: f32,
+    end: f32,
+    em: f32,
+}
+
+struct PositionedChar {
+    glyph: GlyphChar,
+    metrics: Option<Metrics>,
 }
 
 struct MarkedContent {
@@ -435,12 +456,12 @@ struct MarkedContent {
 }
 
 impl TextDevice {
-    fn finish(mut self) -> Vec<GlyphChar> {
+    fn finish(mut self, reading: bool) -> Vec<GlyphChar> {
         // Retain replacement text even in a malformed stream missing its final EMC.
         while !self.marked_content.is_empty() {
             self.end_scope();
         }
-        self.chars
+        layout(self.chars, reading)
     }
 
     fn note_bounds(&mut self, bounds: kurbo::Rect) {
@@ -454,16 +475,19 @@ impl TextDevice {
         }
     }
 
-    fn append_text(&mut self, text: &str, bounds: kurbo::Rect) {
+    fn append_text(&mut self, text: &str, bounds: kurbo::Rect, metrics: Option<Metrics>) {
         // A Unicode sequence mapped from one glyph shares one geometry. Keep its
         // original order; assigning invented per-codepoint advances breaks clusters.
-        self.chars.extend(text.chars().map(|ch| GlyphChar {
-            ch,
-            x: bounds.x0 as f32,
-            y: bounds.y0 as f32,
-            w: bounds.width() as f32,
-            h: bounds.height() as f32,
-            line: 0,
+        self.chars.extend(text.chars().map(|ch| PositionedChar {
+            metrics,
+            glyph: GlyphChar {
+                ch,
+                x: bounds.x0 as f32,
+                y: bounds.y0 as f32,
+                w: bounds.width() as f32,
+                h: bounds.height() as f32,
+                line: 0,
+            },
         }));
     }
 
@@ -474,11 +498,19 @@ impl TextDevice {
         let Some(actual_text) = scope.actual_text else {
             return;
         };
+        let enclosed = &self.chars[scope.start..];
+        let metrics = enclosed.first().and_then(|c| c.metrics).and_then(|first| {
+            let last = enclosed.last()?.metrics?;
+            ((first.baseline - last.baseline).abs() < first.em * 0.25).then_some(Metrics {
+                end: last.end,
+                ..first
+            })
+        });
         self.chars.truncate(scope.start);
         // An empty ActualText deliberately removes the enclosed text. A replacement
         // over vector outlines can have bounds despite there being no glyph callbacks.
         let bounds = scope.bounds.unwrap_or(kurbo::Rect::ZERO);
-        self.append_text(&actual_text, bounds);
+        self.append_text(&actual_text, bounds, metrics);
     }
 }
 
@@ -560,7 +592,25 @@ impl<'a> Device<'a> for TextDevice {
             }
             previous = Some(rect);
             self.note_bounds(rect);
-            self.append_text(&text, rect);
+            let [a, b, _, d, x, y] = matrix.as_coeffs();
+            let metrics = if !vertical && a > 0.0 && b.abs() < a * 0.05 && d.abs() > 0.0 {
+                // Glyph outlines can be stretched to fit a PDF width. Undo that
+                // stretch before applying the PDF advance in 1000-unit space.
+                let width = match &**glyph {
+                    Glyph::Outline(g) => g.advance_width().map(|w| f64::from(w) / g.pdf_stretch()),
+                    Glyph::Type3(g) => g.advance_width().map(f64::from),
+                };
+                let end = width.map_or(rect.x1, |w| x + w * a);
+                Some(Metrics {
+                    baseline: y as f32,
+                    start: x as f32,
+                    end: end as f32,
+                    em: (1000.0 * d.abs()) as f32,
+                })
+            } else {
+                None
+            };
+            self.append_text(&text, rect, metrics);
         }
     }
 
@@ -806,35 +856,69 @@ impl<'a> Device<'a> for GlyphBounds {
     }
 }
 
-/// Assign reading-order line numbers by clustering glyph tops.
-///
-/// The tolerance adapts to the tallest glyph seen on the current line: a heading line has
-/// tall glyphs and tolerates more vertical jitter than a line of small body text, which
-/// keeps every glyph of one visual line on one index.
-fn assign_lines(chars: &mut [GlyphChar]) {
-    if chars.is_empty() {
-        return;
-    }
+/// A dot and a capital have radically different ink tops on the same baseline.
+/// Keep the original ink boxes for highlighting, and use pen positions for layout.
+fn layout(mut chars: Vec<PositionedChar>, reading: bool) -> Vec<GlyphChar> {
+    let baseline = |c: &PositionedChar| c.metrics.map_or(c.glyph.y + c.glyph.h, |m| m.baseline);
+    let start = |c: &PositionedChar| c.metrics.map_or(c.glyph.x, |m| m.start);
     let mut order: Vec<usize> = (0..chars.len()).collect();
-    order.sort_by(|a, b| {
-        let (a, b) = (&chars[*a], &chars[*b]);
-        a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
-    });
+    order.sort_by(|&a, &b| baseline(&chars[a]).total_cmp(&baseline(&chars[b])));
     let mut line = 0u32;
-    let mut line_top = chars[order[0]].y;
-    let mut line_height = chars[order[0]].h.max(2.0);
-    for index in order {
-        let glyph = &chars[index];
-        let tolerance = (line_height * 0.6).max(2.0);
-        if glyph.y - line_top > tolerance {
+    let mut anchor = None;
+    for &index in &order {
+        let c = &chars[index];
+        let y = baseline(c);
+        let em = c.metrics.map_or(c.glyph.h, |m| m.em);
+        let (base, size) = *anchor.get_or_insert((y, em));
+        if y - base > (size.min(em) * 0.25).max(0.75) {
             line += 1;
-            line_top = glyph.y;
-            line_height = glyph.h.max(2.0);
-        } else {
-            line_height = line_height.max(glyph.h);
+            anchor = Some((y, em));
         }
-        chars[index].line = line;
+        chars[index].glyph.line = line;
     }
+    if !reading {
+        return chars.into_iter().map(|c| c.glyph).collect();
+    }
+    chars.sort_by(|a, b| {
+        a.glyph
+            .line
+            .cmp(&b.glyph.line)
+            .then_with(|| start(a).total_cmp(&start(b)))
+    });
+    let mut out: Vec<GlyphChar> = Vec::with_capacity(chars.len());
+    let mut previous: Option<Metrics> = None;
+    let mut breaks = 0;
+    for mut c in chars {
+        c.glyph.line += breaks;
+        if let (Some(left), Some(right), Some(prev)) = (previous, c.metrics, out.last())
+            && prev.line == c.glyph.line
+            && !prev.ch.is_whitespace()
+            && !c.glyph.ch.is_whitespace()
+            && left.end > left.start
+            && right.start - left.end > 0.15 * left.em.min(right.em)
+        {
+            let em = left.em.min(right.em);
+            let gap = right.start - left.end;
+            // Never bridge a column gutter with a selectable space. Doing that
+            // also hides the physical break from geometry-based note detection.
+            if gap > 1.5 * em {
+                breaks += 1;
+                c.glyph.line += 1;
+            } else {
+                out.push(GlyphChar {
+                    ch: ' ',
+                    x: left.end,
+                    y: left.baseline - 0.65 * em,
+                    w: gap,
+                    h: 0.65 * em,
+                    line: prev.line,
+                });
+            }
+        }
+        previous = c.metrics;
+        out.push(c.glyph);
+    }
+    out
 }
 fn unicode_text(text: hayro::hayro_interpret::hayro_cmap::BfString) -> String {
     match text {

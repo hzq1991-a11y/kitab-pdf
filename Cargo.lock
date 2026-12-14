@@ -3636,6 +3636,7 @@ dependencies = [
  "kitab-render-gpu",
  "kitab-ui",
  "serde_json",
+ "unicode-normalization",
  "vello_cpu",
  "windows 0.61.3",
 ]

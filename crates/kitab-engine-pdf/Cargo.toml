@@ -23,6 +23,7 @@ kitab-render-cpu.workspace = true
 kitab-render-gpu.workspace = true
 hayro.workspace = true
 vello_cpu.workspace = true
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 serde_json.workspace = true

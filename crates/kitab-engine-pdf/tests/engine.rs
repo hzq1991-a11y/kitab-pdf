@@ -22,6 +22,89 @@ fn dark_pixels(bitmap: &kitab_core::Bitmap) -> usize {
 }
 
 #[test]
+fn routed_labels_selection_and_find_agree() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cpdfmanual.pdf");
+    if !path.is_file() {
+        return;
+    }
+    let engine = RoutingEngine::new(PdfSceneEngine::new(), MupdfEngine::new(1));
+    let (doc, info) = engine.open(&path, None).unwrap();
+    let labels = info.page_labels.as_ref().unwrap();
+    assert_eq!(labels.len(), info.page_count as usize);
+    assert_eq!(labels[0], "i");
+    assert_eq!(&labels[16..20], ["xvii", "xviii", "1", "2"]);
+    assert_eq!(
+        engine
+            .relayout(doc, Default::default())
+            .unwrap()
+            .page_labels,
+        info.page_labels
+    );
+    let chars = engine.page_chars(doc, 2);
+    let copied = chars
+        .chunk_by(|a, b| a.line == b.line)
+        .map(|s| s.iter().map(|c| c.ch).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(copied, engine.page_text(doc, 2).unwrap());
+    assert!(
+        copied
+            .contains("Read in.pdf, select pages 1, 2, 3 and 6, and write those pages to out.pdf.")
+    );
+    let hits = engine.find_page(doc, 2, "merge", Default::default());
+    let commands: Vec<_> = hits
+        .iter()
+        .filter(|h| h.context.starts_with("cpdf -merge in.pdf in2.pdf"))
+        .collect();
+    assert_eq!(commands.len(), 2, "{hits:?}");
+    let matched = chars
+        .windows(5)
+        .find(|s| s.iter().map(|c| c.ch).eq("merge".chars()))
+        .unwrap();
+    assert_eq!(
+        commands[0].quads,
+        matched.iter().map(|c| c.rect).collect::<Vec<_>>()
+    );
+    assert!(
+        engine
+            .find_page(doc, 2, "me rge", Default::default())
+            .is_empty()
+    );
+    assert_eq!(
+        engine
+            .find_page(doc, 2, "-merge in.pdf", Default::default())
+            .len(),
+        2
+    );
+    engine.close(doc);
+}
+
+#[test]
+fn embedded_cid_text_is_selectable_and_searchable() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../lshort-zh-cn.pdf");
+    if !path.is_file() {
+        return;
+    }
+    let engine = RoutingEngine::new(PdfSceneEngine::new(), MupdfEngine::new(1));
+    let (doc, _) = engine.open(&path, None).unwrap();
+    let chars = engine.page_chars(doc, 2);
+    assert!(
+        chars
+            .iter()
+            .map(|c| c.ch)
+            .collect::<String>()
+            .contains("参与此次修订的朋友包括：")
+    );
+    let hits = engine.find_page(doc, 2, "中文版致谢", Default::default());
+    assert!(hits.len() >= 2);
+    assert!(
+        hits.iter()
+            .all(|h| h.quads.len() == 5 && h.quads.iter().all(|q| q.w > 0.0 && q.h > 0.0))
+    );
+    engine.close(doc);
+}
+
+#[test]
 fn opens_and_reports_page_sizes() {
     let Some(path) = fixture() else { return };
     let engine = PdfSceneEngine::new();

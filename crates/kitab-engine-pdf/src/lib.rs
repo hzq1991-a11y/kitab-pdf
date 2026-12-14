@@ -6,9 +6,8 @@
 //!
 //! What works today: opening (with a password), page sizes, and rendering whole pages or
 //! tiles into the `Bitmap` layout the UI expects (BGRA, premultiplied, top-down, white
-//! paper). Text extraction, forms, annotations, writing and page tools are not implemented
-//! yet: they return empty results or a "not supported" error, which the UI already handles
-//! for engines that lack them.
+//! paper). Selection and search share the native text layer. The router supplements
+//! metadata and delegates forms, writing and page tools to the fallback engine.
 
 use kitab_core::{
     Bitmap, BookLayout, DocInfo, FindHit, FindOptions, Format, ImageDecodeQuality,
@@ -17,7 +16,7 @@ use kitab_core::{
 };
 use kitab_pdf_scene::device::{DEFAULT_DETAIL, SceneInfo, compile_page_at_when};
 use kitab_pdf_scene::hayro_syntax::Pdf;
-use kitab_pdf_scene::text::{GlyphChar, LinkRef, extract_text, page_links};
+use kitab_pdf_scene::text::{GlyphChar, LinkRef, page_links, reading_chars};
 use kitab_render_cpu::image_cache::{ImageCacheArena, ImagePixmapCache};
 use kitab_render_cpu::native::{SceneOptions, render_into_cached, render_with_transform_cached};
 use kitab_ui::engine::{
@@ -1452,7 +1451,14 @@ impl DocEngine for PdfSceneEngine {
         if chars.is_empty() {
             return None;
         }
-        Some(lines_of(&chars).join("\n"))
+        Some(
+            chars
+                .chunk_by(|a, b| a.line == b.line)
+                .map(line_text)
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
     }
 
     fn extract_pages(
@@ -1605,8 +1611,8 @@ fn into_bitmap(pixmap: vello_cpu::Pixmap) -> Bitmap {
 
 /// Which engine owns a document handle.
 enum Owner {
-    /// Rendered by [`PdfSceneEngine`].
-    Pdf,
+    /// Retain the metadata supplement across fixed-layout relayout requests.
+    Pdf { labels: Option<Vec<String>> },
     /// Everything else (EPUB, XPS, writing, forms, ...).
     Fallback,
 }
@@ -1791,7 +1797,11 @@ impl<F: DocEngine> RoutingEngine<F> {
         self.owners
             .lock()
             .ok()
-            .and_then(|owners| owners.get(&handle).map(|owner| matches!(owner, Owner::Pdf)))
+            .and_then(|owners| {
+                owners
+                    .get(&handle)
+                    .map(|owner| matches!(owner, Owner::Pdf { .. }))
+            })
             .unwrap_or(false)
     }
 
@@ -1839,16 +1849,25 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
     fn open(&self, path: &Path, password: Option<&str>) -> Result<(DocHandle, DocInfo), OpenError> {
         if is_pdf_path(path) {
             let (handle, mut info) = self.pdf.open(path, password)?;
-            // hayro doesn't read the document's outline yet. The original reader takes it
+            // hayro doesn't read outlines or page labels. The original reader takes them
             // from MuPDF: open the file once with the fallback engine, keep its outline
             // (targets clamped to our page count), and close the handle again — pages are
             // still drawn by hayro/GPU. A metadata failure never blocks the PDF itself.
             if let Ok((meta, meta_info)) = self.fallback.open(path, password) {
                 self.fallback.close(meta);
                 info.outline = clamp_outline(meta_info.outline, info.page_count);
+                info.page_labels = meta_info.page_labels.filter(|labels| {
+                    labels.len() == info.page_count as usize
+                        && meta_info.page_count == info.page_count
+                });
             }
             let handle = Self::pdf_handle(handle);
-            self.remember(handle, Owner::Pdf);
+            self.remember(
+                handle,
+                Owner::Pdf {
+                    labels: info.page_labels.clone(),
+                },
+            );
             Ok((handle, info))
         } else {
             let (handle, info) = self.fallback.open(path, password)?;
@@ -2143,7 +2162,13 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
 
     fn relayout(&self, doc: DocHandle, layout: BookLayout) -> Result<DocInfo, String> {
         if self.is_pdf(doc) {
-            self.pdf.relayout(Self::strip_pdf_bit(doc), layout)
+            let mut info = self.pdf.relayout(Self::strip_pdf_bit(doc), layout)?;
+            if let Ok(owners) = self.owners.lock()
+                && let Some(Owner::Pdf { labels }) = owners.get(&doc)
+            {
+                info.page_labels.clone_from(labels);
+            }
+            Ok(info)
         } else {
             self.fallback.relayout(doc, layout)
         }
@@ -2300,11 +2325,10 @@ fn page_chars(doc: &Doc, page: u32) -> Vec<TextChar> {
     {
         return chars.as_ref().clone();
     }
-    let mut chars: Vec<TextChar> = match extract_text(&doc.pdf, page as usize) {
+    let chars: Vec<TextChar> = match reading_chars(&doc.pdf, page as usize) {
         Ok(glyphs) => glyphs.iter().map(glyph_char).collect(),
         Err(_) => Vec::new(),
     };
-    chars.sort_by(|a, b| a.line.cmp(&b.line).then(a.rect.x.total_cmp(&b.rect.x)));
     let chars = Arc::new(chars);
     if let Ok(mut cache) = doc.text.lock() {
         cache.insert(page, chars.clone());
@@ -2325,179 +2349,76 @@ fn glyph_char(glyph: &GlyphChar) -> TextChar {
     }
 }
 
-/// Group characters into lines, inserting a space where the gap is wider than a quarter of
-/// the line height (fonts without a space glyph still read sensibly).
-fn lines_of(chars: &[TextChar]) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let mut current: Vec<&TextChar> = Vec::new();
-    let mut current_line = 0u32;
-    for ch in chars {
-        if ch.line != current_line && !current.is_empty() {
-            lines.push(join_line(&current));
-            current.clear();
-        }
-        current_line = ch.line;
-        current.push(ch);
-    }
-    if !current.is_empty() {
-        lines.push(join_line(&current));
-    }
-    lines.retain(|line| !line.trim().is_empty());
-    lines
+fn line_text(chars: &[TextChar]) -> String {
+    chars.iter().map(|c| c.ch).collect()
 }
 
-fn join_line(chars: &[&TextChar]) -> String {
-    let mut out = String::new();
-    let mut previous_right: Option<f32> = None;
-    for ch in chars {
-        if let Some(right) = previous_right {
-            let gap = ch.rect.x - right;
-            let height = chars
-                .iter()
-                .map(|c| c.rect.h)
-                .fold(0.0_f32, f32::max)
-                .max(1.0);
-            if gap > height * 0.25 && !out.ends_with(' ') {
+/// Normalize each source character separately so ligatures, accents and case
+/// expansion never shift the highlight to a neighbouring character.
+fn push_search_char(out: &mut String, ch: char, options: FindOptions) {
+    unicode_normalization::char::decompose_compatible(ch, |c| {
+        if c.is_whitespace() {
+            if !out.ends_with(' ') {
                 out.push(' ');
             }
+        } else if options.ignore_diacritics && ('\u{0300}'..='\u{036f}').contains(&c) {
+            return;
+        } else if options.match_case {
+            out.push(c);
+        } else {
+            out.extend(c.to_lowercase());
         }
-        out.push(ch.ch);
-        previous_right = Some(ch.rect.x + ch.rect.w);
-    }
-    out
+    });
 }
 
 fn find_on_page(doc: &Doc, page: u32, query: &str, options: FindOptions) -> Vec<FindHit> {
     if query.is_empty() {
         return Vec::new();
     }
-    let chars = page_chars(doc, page);
-    if chars.is_empty() {
-        return Vec::new();
+    let mut needle = String::new();
+    for ch in query.trim().chars() {
+        push_search_char(&mut needle, ch, options);
     }
-    let normalize = |text: &str| -> String {
-        let mutated = if options.match_case {
-            text.to_string()
-        } else {
-            text.to_lowercase()
-        };
-        if options.ignore_diacritics {
-            strip_diacritics(&mutated)
-        } else {
-            mutated
-        }
-    };
-    let needle = normalize(query);
     if needle.is_empty() {
         return Vec::new();
     }
-    let lines = lines_with_range(&chars);
+    let chars = page_chars(doc, page);
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
     let mut hits = Vec::new();
-    for (line_index, line) in lines.iter().enumerate() {
-        let haystack = normalize(&line.text);
-        let mut from = 0usize;
-        while let Some(offset) = haystack[from..].find(&needle) {
-            let start = from + offset;
+    let mut haystack = String::new();
+    let mut offsets = Vec::new();
+    for line in chars.chunk_by(|a, b| a.line == b.line) {
+        haystack.clear();
+        offsets.clear();
+        for c in line {
+            offsets.push(haystack.len());
+            push_search_char(&mut haystack, c.ch, options);
+        }
+        offsets.push(haystack.len());
+        for (start, _) in haystack.match_indices(&needle) {
             let end = start + needle.len();
-            let mut quads = Vec::new();
-            for ch in &chars {
-                if ch.line as usize == line_index {
-                    // Byte offsets within the line map back through the character boxes.
-                    let ordinal = chars
-                        .iter()
-                        .filter(|c| c.line as usize == line_index)
-                        .count();
-                    let _ = ordinal;
-                }
+            let first = offsets.partition_point(|&n| n <= start) - 1;
+            let after = offsets.partition_point(|&n| n <= end) - 1;
+            if offsets[first] != start
+                || offsets[after] != end
+                || haystack[end..].starts_with(|c: char| ('\u{0300}'..='\u{036f}').contains(&c))
+            {
+                continue;
             }
-            for ch in &line.chars {
-                quads.push(ch.rect);
-            }
-            // Refine to the matched characters when the line has a direct mapping.
-            if let Some(subset) = line.slice(start, end) {
-                quads = subset;
+            if options.whole_word
+                && ((word(line[first].ch) && first > 0 && word(line[first - 1].ch))
+                    || (word(line[after - 1].ch) && line.get(after).is_some_and(|c| word(c.ch))))
+            {
+                continue;
             }
             hits.push(FindHit {
                 page,
-                quads,
-                context: line.text.clone(),
+                quads: line[first..after].iter().map(|c| c.rect).collect(),
+                context: line_text(line),
             });
-            from = end;
-            if from >= haystack.len() {
-                break;
-            }
         }
     }
     hits
-}
-
-struct LineText {
-    text: String,
-    chars: Vec<TextChar>,
-    /// Byte offset of each character inside `text`.
-    offsets: Vec<usize>,
-}
-
-impl LineText {
-    fn slice(&self, start: usize, end: usize) -> Option<Vec<kitab_core::RectPt>> {
-        let mut out = Vec::new();
-        for (index, offset) in self.offsets.iter().enumerate() {
-            if *offset >= start && *offset < end {
-                out.push(self.chars[index].rect);
-            }
-        }
-        (!out.is_empty()).then_some(out)
-    }
-}
-
-fn lines_with_range(chars: &[TextChar]) -> Vec<LineText> {
-    let mut lines: Vec<LineText> = Vec::new();
-    let mut current: Vec<TextChar> = Vec::new();
-    let mut current_line = 0u32;
-    let push = |current: &mut Vec<TextChar>, lines: &mut Vec<LineText>| {
-        if current.is_empty() {
-            return;
-        }
-        let mut text = String::new();
-        let mut offsets = Vec::new();
-        let mut previous_right: Option<f32> = None;
-        for ch in current.iter() {
-            if let Some(right) = previous_right {
-                let height = current
-                    .iter()
-                    .map(|c| c.rect.h)
-                    .fold(0.0_f32, f32::max)
-                    .max(1.0);
-                if ch.rect.x - right > height * 0.25 && !text.ends_with(' ') {
-                    text.push(' ');
-                }
-            }
-            offsets.push(text.len());
-            text.push(ch.ch);
-            previous_right = Some(ch.rect.x + ch.rect.w);
-        }
-        lines.push(LineText {
-            text,
-            chars: current.clone(),
-            offsets,
-        });
-        current.clear();
-    };
-    for ch in chars {
-        if ch.line != current_line && !current.is_empty() {
-            push(&mut current, &mut lines);
-        }
-        current_line = ch.line;
-        current.push(*ch);
-    }
-    push(&mut current, &mut lines);
-    lines
-}
-
-fn strip_diacritics(text: &str) -> String {
-    text.chars()
-        .filter(|ch| !('\u{0300}'..='\u{036f}').contains(ch))
-        .collect()
 }
 
 /// A few compiled pages kept around, oldest evicted first.
