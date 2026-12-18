@@ -153,6 +153,16 @@ struct Db {
     next_id: i64,
 }
 
+/// Snapshot tickets already accepted, so detached saves that finish out of
+/// order cannot roll the library back to an older position or tab list.
+#[derive(Default)]
+struct SaveOrders {
+    /// The highest accepted ticket per canonical document path.
+    states: HashMap<PathBuf, u64>,
+    /// The highest accepted ticket for the session's tab list.
+    session: u64,
+}
+
 /// The library behind `library.json`: documents, recent order, session tabs and bookmarks.
 struct FileLibrary {
     path: PathBuf,
@@ -161,6 +171,8 @@ struct FileLibrary {
     problem: Option<String>,
     /// Renders Home's covers; set once at start-up, before any cover is asked for.
     cover_engine: OnceLock<Arc<MupdfEngine>>,
+    /// Guards the snapshot tickets; always locked after `db`.
+    orders: Mutex<SaveOrders>,
 }
 
 impl FileLibrary {
@@ -201,6 +213,7 @@ impl FileLibrary {
             db: Mutex::new(db),
             problem,
             cover_engine: OnceLock::new(),
+            orders: Mutex::new(SaveOrders::default()),
         }
     }
 
@@ -232,7 +245,7 @@ impl Library for FileLibrary {
         // shell is often handed `.\book.pdf` relative to wherever the user opened it).
         let path = &canonical(path);
         let now = now_ms();
-        let (state, title) = self.with_db(|db| {
+        let (state, title, progress) = self.with_db(|db| {
             let position = match db.docs.iter().position(|doc| doc.path == *path) {
                 Some(index) => index,
                 // A new document: keep a state slot, and list it first.
@@ -251,6 +264,9 @@ impl Library for FileLibrary {
             };
             let entry = db.docs.remove(position);
             let state = entry.state;
+            // Return the progress of this book, not whichever book happens to
+            // be first when we look again: several restored tabs open at once.
+            let progress = entry.progress;
             let mut entry = entry;
             entry.title = info.title.clone().unwrap_or_else(|| file_stem(path));
             entry.author = info.author.clone();
@@ -259,7 +275,7 @@ impl Library for FileLibrary {
             entry.modified_ms = mtime_ms(path).unwrap_or(entry.modified_ms);
             let title = entry.title.clone();
             db.docs.insert(0, entry);
-            (state, title)
+            (state, title, progress)
         });
         let _ = title;
         state.map(|state| ReadingState {
@@ -270,17 +286,19 @@ impl Library for FileLibrary {
             },
             zoom: state.zoom,
             rotation: state.rotation,
-            progress: self
-                .db
-                .lock()
-                .ok()
-                .and_then(|db| db.docs.first().map(|doc| doc.progress))
-                .unwrap_or(0.0),
+            progress,
         })
     }
 
     fn save_state(&self, path: &Path, state: ReadingState) {
-        let path = &canonical(path);
+        // Direct callers did not take a ticket when they made the snapshot.
+        // Background readers use `save_state_ordered` instead.
+        let order = kitab_ui::library::next_save_order();
+        self.save_state_ordered(path, state, order);
+    }
+
+    fn save_state_ordered(&self, path: &Path, state: ReadingState, order: u64) {
+        let path = canonical(path);
         let (page, x, y) = match state.locator {
             kitab_core::Locator::Fixed { page, x, y } => (page, x, y),
         };
@@ -291,32 +309,46 @@ impl Library for FileLibrary {
             zoom: state.zoom,
             rotation: state.rotation,
         };
-        self.with_db(|db| {
-            if let Some(entry) = db.docs.iter_mut().find(|doc| doc.path == *path) {
-                entry.state = Some(saved);
-                entry.progress = state.progress;
-                let last = entry.last_opened_ms;
-                entry.last_opened_ms = last.max(now_ms());
-            } else {
-                db.docs.insert(
-                    0,
-                    Entry {
-                        path: path.clone(),
-                        title: file_stem(path),
-                        format: Format::from_extension(
-                            path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
-                        )
-                        .unwrap_or(Format::Pdf),
-                        progress: state.progress,
-                        last_opened_ms: now_ms(),
-                        added_ms: now_ms(),
-                        modified_ms: mtime_ms(path).unwrap_or_else(now_ms),
-                        state: Some(saved),
-                        ..Entry::default()
-                    },
-                );
+        // Both locks in the same order as every other writer: `db`, then
+        // `orders`. Checking and applying under them makes the newest ticket
+        // win no matter which detached task runs first.
+        let mut db = self.db.lock().unwrap_or_else(|poison| poison.into_inner());
+        {
+            let mut orders = self.orders.lock().unwrap_or_else(|poison| poison.into_inner());
+            let latest = orders.states.entry(path.clone()).or_insert(0);
+            if order <= *latest {
+                trace(&format!(
+                    "library: ignored older reading state order={order} latest={latest} for {path:?}"
+                ));
+                return;
             }
-        });
+            *latest = order;
+        }
+        if let Some(entry) = db.docs.iter_mut().find(|doc| doc.path == *path) {
+            entry.state = Some(saved);
+            entry.progress = state.progress;
+            let last = entry.last_opened_ms;
+            entry.last_opened_ms = last.max(now_ms());
+        } else {
+            db.docs.insert(
+                0,
+                Entry {
+                    path: path.clone(),
+                    title: file_stem(&path),
+                    format: Format::from_extension(
+                        path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
+                    )
+                    .unwrap_or(Format::Pdf),
+                    progress: state.progress,
+                    last_opened_ms: now_ms(),
+                    added_ms: now_ms(),
+                    modified_ms: mtime_ms(&path).unwrap_or_else(now_ms),
+                    state: Some(saved),
+                    ..Entry::default()
+                },
+            );
+        }
+        self.persist(&db);
     }
 
     fn recent(&self, limit: usize) -> Vec<RecentItem> {
@@ -504,15 +536,45 @@ impl Library for FileLibrary {
     }
 
     fn save_session(&self, tabs: Vec<SessionTab>) {
-        self.with_db(|db| {
-            db.session = tabs
-                .into_iter()
-                .map(|tab| SessionTab {
-                    path: canonical(&tab.path),
-                    ..tab
-                })
-                .collect();
-        });
+        let order = kitab_ui::library::next_save_order();
+        self.save_session_ordered(tabs, order);
+    }
+
+    fn save_session_ordered(&self, tabs: Vec<SessionTab>, order: u64) {
+        let mut db = self.db.lock().unwrap_or_else(|poison| poison.into_inner());
+        {
+            let mut orders = self.orders.lock().unwrap_or_else(|poison| poison.into_inner());
+            if order <= orders.session {
+                trace(&format!(
+                    "library: ignored older session order={order} latest={}",
+                    orders.session
+                ));
+                return;
+            }
+            orders.session = order;
+        }
+        db.session = tabs
+            .into_iter()
+            .map(|tab| SessionTab {
+                path: canonical(&tab.path),
+                ..tab
+            })
+            .collect();
+        self.persist(&db);
+    }
+
+    fn save_on_quit(&self, states: Vec<(PathBuf, ReadingState)>, tabs: Option<Vec<SessionTab>>) {
+        // These snapshots are taken last, so they get tickets after every
+        // debounced save already in flight; those older tasks are ignored if
+        // they happen to finish after this synchronous final write.
+        for (path, state) in states {
+            let order = kitab_ui::library::next_save_order();
+            self.save_state_ordered(&path, state, order);
+        }
+        if let Some(tabs) = tabs {
+            let order = kitab_ui::library::next_save_order();
+            self.save_session_ordered(tabs, order);
+        }
     }
 
     fn end_session(&self) {
@@ -1154,6 +1216,100 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).expect("remove test directory");
     }
 
+    /// A save captured before another can run after it in a detached task.
+    /// The newest snapshot's ticket must win; a genuinely newer snapshot that
+    /// scrolls back must still be accepted.
+    #[test]
+    fn a_late_older_ticket_cannot_roll_back_state_or_session() {
+        let path = temp_library();
+        let library = FileLibrary::open(path.clone());
+        let doc = path.with_file_name("book.pdf");
+        let state = |page, progress| ReadingState {
+            locator: kitab_core::Locator::Fixed {
+                page,
+                x: 0.0,
+                y: 0.0,
+            },
+            zoom: ZoomMode::FitWidth,
+            rotation: 0,
+            progress,
+        };
+        let newer = state(40, 0.8);
+        let older = state(3, 0.06);
+        // Tickets are taken in snapshot order: the older snapshot gets 1, the
+        // newer one gets 2, and the detached task for 1 runs last here.
+        let older_ticket = kitab_ui::library::next_save_order();
+        let newer_ticket = kitab_ui::library::next_save_order();
+        let scrolled_back_ticket = kitab_ui::library::next_save_order();
+        library.save_state_ordered(&doc, newer, newer_ticket);
+        library.save_state_ordered(&doc, older, older_ticket); // late older snapshot
+        {
+            let db = library.db.lock().unwrap();
+            let entry = db.docs.iter().find(|entry| entry.path == canonical(&doc)).unwrap();
+            assert_eq!(entry.state.unwrap().page, 40);
+            assert_eq!(entry.progress, 0.8);
+        }
+        // The user really scrolled back: this is a new snapshot, so it wins.
+        library.save_state_ordered(&doc, older, scrolled_back_ticket);
+        {
+            let db = library.db.lock().unwrap();
+            let entry = db.docs.iter().find(|entry| entry.path == canonical(&doc)).unwrap();
+            assert_eq!(entry.state.unwrap().page, 3);
+            assert_eq!(entry.progress, 0.06);
+        }
+
+        let other = path.with_file_name("other.epub");
+        let tabs_new = vec![
+            SessionTab {
+                path: doc.clone(),
+                active: true,
+                pinned: false,
+            },
+            SessionTab {
+                path: other.clone(),
+                active: false,
+                pinned: false,
+            },
+        ];
+        let tabs_old = vec![SessionTab {
+            path: doc.clone(),
+            active: false,
+            pinned: false,
+        }];
+        let old_tabs_ticket = kitab_ui::library::next_save_order();
+        let new_tabs_ticket = kitab_ui::library::next_save_order();
+        let changed_tabs_ticket = kitab_ui::library::next_save_order();
+        library.save_session_ordered(tabs_new.clone(), new_tabs_ticket);
+        library.save_session_ordered(tabs_old.clone(), old_tabs_ticket); // late older snapshot
+        assert_eq!(library.last_session(), tabs_new);
+        // A genuine tab change gets a newer ticket and is accepted.
+        library.save_session_ordered(tabs_old.clone(), changed_tabs_ticket);
+        assert_eq!(library.last_session(), tabs_old);
+
+        // Quitting saves synchronously after taking the newest tickets; a
+        // debounced task that captured an older position and runs afterwards
+        // (before process exit) must not overwrite the final state.
+        let stale_state_ticket = kitab_ui::library::next_save_order();
+        let stale_session_ticket = kitab_ui::library::next_save_order();
+        let final_state = state(77, 0.95);
+        let final_tabs = tabs_new.clone();
+        library.save_on_quit(
+            vec![(doc.clone(), final_state)],
+            Some(final_tabs.clone()),
+        );
+        library.save_state_ordered(&doc, older, stale_state_ticket);
+        library.save_session_ordered(tabs_old, stale_session_ticket);
+        let reopened = FileLibrary::open(path.clone());
+        assert_eq!(reopened.last_session(), final_tabs);
+        {
+            let db = reopened.db.lock().unwrap();
+            let entry = db.docs.iter().find(|entry| entry.path == canonical(&doc)).unwrap();
+            assert_eq!(entry.state.unwrap().page, 77);
+            assert_eq!(entry.progress, 0.95);
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).expect("remove test directory");
+    }
+
     #[test]
     fn every_format_roundtrips_through_library_json() {
         let formats = [
@@ -1596,6 +1752,7 @@ mod tests {
             db: Mutex::new(Db::default()),
             problem: None,
             cover_engine: OnceLock::new(),
+            orders: Mutex::new(SaveOrders::default()),
         };
         library.set_cover_engine(MupdfEngine::new(1));
         let png = library.cover(&fixture, 128).expect("a cover");
