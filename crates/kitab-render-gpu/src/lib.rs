@@ -27,6 +27,16 @@ pub mod scene;
 
 pub use chunk::ChunkRenderStats;
 
+/// CPU page preparation, CPU encode/submission, and waiting for GPU completion
+/// for the last ordinary page/tile render. Chunked renders use their separate
+/// [`ChunkRenderStats`] and do not populate the single-scene split.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderTimings {
+    pub prepare_ns: u64,
+    pub encode_submit_ns: u64,
+    pub wait_ns: u64,
+}
+
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::collections::HashMap;
@@ -226,6 +236,7 @@ pub struct GpuRenderer {
     /// Per-request counters: scratch allocations must scale with unique chunk
     /// sizes rather than the number of chunks. Scratch itself is page-local.
     last_chunk_stats: ChunkRenderStats,
+    last_render_timings: RenderTimings,
     #[cfg(test)]
     checkpoint: Option<Box<dyn Fn(RenderStage) + Send + Sync>>,
     renderer: vello::Renderer,
@@ -302,6 +313,49 @@ impl Drop for GpuRenderer {
         // their raw `ID3D12Resource` handles) go before the device does.
         self.pages.clear();
     }
+}
+
+/// Clockwise quarter-turn in page coordinates, before the device scale.
+/// This is the same transform used by the CPU renderer; applying it at the
+/// Vello scene root keeps page-space geometry, clip bounds and masks intact.
+fn quarter_turn(width: f64, height: f64, rotation: u16) -> Result<Affine> {
+    match rotation % 360 {
+        0 => Ok(Affine::IDENTITY),
+        90 => Ok(Affine::new([0.0, 1.0, -1.0, 0.0, height, 0.0])),
+        180 => Ok(Affine::new([-1.0, 0.0, 0.0, -1.0, width, height])),
+        270 => Ok(Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, width])),
+        other => anyhow::bail!("GPU rotation must be a quarter turn, got {other} degrees"),
+    }
+}
+
+fn rotated_device_size(page: &PageScene, scale: f64, rotation: u16) -> Result<(u32, u32)> {
+    let swap = matches!(rotation % 360, 90 | 270);
+    let (width, height) = if swap {
+        (page.height, page.width)
+    } else {
+        (page.width, page.height)
+    };
+    Ok((
+        ((f64::from(width) * scale).round().max(1.0)) as u32,
+        ((f64::from(height) * scale).round().max(1.0)) as u32,
+    ))
+}
+
+/// Bounds of a device-pixel target in page space. The two-pixel margin keeps
+/// antialiasing from shapes just outside the tile, exactly as the CPU fallback.
+fn tile_page_area(root: Affine, size: (u32, u32)) -> Rect {
+    let inverse = root.inverse();
+    let right = f64::from(size.0);
+    let bottom = f64::from(size.1);
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for (x, y) in [(-2.0, -2.0), (right + 2.0, -2.0), (right + 2.0, bottom + 2.0), (-2.0, bottom + 2.0)] {
+        let point = inverse * vello::kurbo::Point::new(x, y);
+        bounds[0] = bounds[0].min(point.x);
+        bounds[1] = bounds[1].min(point.y);
+        bounds[2] = bounds[2].max(point.x);
+        bounds[3] = bounds[3].max(point.y);
+    }
+    Rect::new(bounds[0], bounds[1], bounds[2], bounds[3])
 }
 
 impl GpuRenderer {
@@ -409,6 +463,7 @@ impl GpuRenderer {
             mask: None,
             mask_scratch: None,
             last_chunk_stats: ChunkRenderStats::default(),
+            last_render_timings: RenderTimings::default(),
             #[cfg(test)]
             checkpoint: None,
             renderer,
@@ -477,22 +532,50 @@ impl GpuRenderer {
         check: &RenderCheck<'_>,
         payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
     ) -> Result<PageImage> {
+        self.render_page_with_rotation_check_payloads(page, scale, 0, bounds, check, payloads)
+    }
+
+    /// Render a page with a clockwise quarter-turn at the scene root. The
+    /// returned shared texture has rotated device dimensions; page-space image
+    /// bytes and the caller's tile coordinates do not change.
+    pub fn render_page_with_rotation_check_payloads(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        rotation: u16,
+        bounds: Option<&[Option<Rect>]>,
+        check: &RenderCheck<'_>,
+        payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
+    ) -> Result<PageImage> {
         check_current(check)?;
         self.last_chunk_stats = ChunkRenderStats::default();
-        let width = ((f64::from(page.width) * scale).round().max(1.0)) as u32;
-        let height = ((f64::from(page.height) * scale).round().max(1.0)) as u32;
-        let prepared = scene::to_vello_with_payloads(page, Affine::scale(scale), payloads);
+        self.last_render_timings = RenderTimings::default();
+        let rotate = quarter_turn(f64::from(page.width), f64::from(page.height), rotation)?;
+        let (width, height) = rotated_device_size(page, scale, rotation)?;
+        let prepare_started = std::time::Instant::now();
+        let prepared = scene::to_vello_with_payloads(page, Affine::scale(scale) * rotate, payloads);
+        self.last_render_timings.prepare_ns = prepare_started.elapsed().as_nanos() as u64;
         check_current(check)?;
         match prepared {
-            Err(Unsupported::TooComplex) if bounds.is_some() => self.render_page_chunked(
-                page,
-                scale,
-                width,
-                height,
-                bounds.expect("checked"),
-                check,
-                payloads,
-            ),
+            Err(Unsupported::TooComplex) if bounds.is_some() => {
+                if rotation % 360 != 0 {
+                    // The chunk assembler currently maps unrotated page
+                    // rectangles. Refuse it rather than producing an unrotated
+                    // stand-in with swapped dimensions; the engine falls back.
+                    return Err(Unsupported::TooComplex.into());
+                }
+                let result = self.render_page_chunked(
+                    page,
+                    scale,
+                    width,
+                    height,
+                    bounds.expect("checked"),
+                    check,
+                    payloads,
+                );
+                self.last_render_timings = RenderTimings::default();
+                result
+            }
             Err(error) => Err(error.into()),
             Ok(vello_scene) => self.render_scene_into_checked(&vello_scene, width, height, check),
         }
@@ -587,6 +670,13 @@ impl GpuRenderer {
         self.last_chunk_stats
     }
 
+    /// CPU preparation, Vello encode/submission, and completion wait for the
+    /// last ordinary single-scene page or tile render. The three fields sum to
+    /// the renderer-internal work, excluding target validation and publication.
+    pub fn last_render_timings(&self) -> RenderTimings {
+        self.last_render_timings
+    }
+
     /// Render one tile of `page`: the same pixels the full page would have in
     /// that rectangle, but only that many of them.
     ///
@@ -628,13 +718,64 @@ impl GpuRenderer {
         check: &RenderCheck<'_>,
         payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
     ) -> Result<PageImage> {
+        self.render_tile_with_rotation_check_payloads(
+            page, scale, 0, origin, size, bounds, check, payloads,
+        )
+    }
+
+    /// Render one device-pixel tile of a clockwise quarter-turned page.
+    /// `origin` stays in the rotated page's device coordinates. Culling works
+    /// through the inverse root transform, so rotated tiles select the same
+    /// page geometry as an unrotated page view of that rectangle.
+    pub fn render_tile_with_rotation_check_payloads(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        rotation: u16,
+        origin: (u32, u32),
+        size: (u32, u32),
+        bounds: Option<&[Option<Rect>]>,
+        check: &RenderCheck<'_>,
+        payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
+    ) -> Result<PageImage> {
+        check_current(check)?;
+        self.last_render_timings = RenderTimings::default();
+        let rotate = quarter_turn(f64::from(page.width), f64::from(page.height), rotation)?;
+        let root = Affine::translate((-(f64::from(origin.0)), -(f64::from(origin.1))))
+            * Affine::scale(scale)
+            * rotate;
+        // Only drawings intersecting this page-space area are encoded. Applying
+        // the inverse root handles all four quarter turns and fractional scale
+        // without maintaining a second, rotation-specific set of culling rules.
+        let area = tile_page_area(root, size);
+        let prepare_started = std::time::Instant::now();
+        let vello_scene = match bounds {
+            Some(bounds) => scene::to_vello_tile_culled_payloads(
+                page, root, area, bounds, payloads,
+            )?,
+            None => scene::to_vello_tile(page, root, area)?,
+        };
+        self.last_render_timings.prepare_ns = prepare_started.elapsed().as_nanos() as u64;
+        check_current(check)?;
+        self.render_scene_into_checked(&vello_scene, size.0.max(1), size.1.max(1), check)
+    }
+
+    /// Tile render using an immutable [`scene::SceneIndex`] built once for a
+    /// compiled page. Keeping this as an additional entry point leaves the
+    /// bounds-slice compatibility path and its callers unchanged.
+    pub fn render_tile_indexed_with_check_payloads(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        origin: (u32, u32),
+        size: (u32, u32),
+        index: &scene::SceneIndex,
+        check: &RenderCheck<'_>,
+        payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
+    ) -> Result<PageImage> {
         check_current(check)?;
         let root = Affine::translate((-(f64::from(origin.0)), -(f64::from(origin.1))))
             * Affine::scale(scale);
-        // The tile's rectangle in page units, a little wider than the pixels so
-        // a shape just outside still contributes its antialiasing. Only the
-        // drawings inside it are encoded (M02632: a page with a clip around
-        // every drawing is otherwise too much for vello).
         let pad = 2.0 / scale.max(f64::MIN_POSITIVE);
         let area = Rect::new(
             f64::from(origin.0) / scale - pad,
@@ -642,12 +783,8 @@ impl GpuRenderer {
             f64::from(origin.0 + size.0) / scale + pad,
             f64::from(origin.1 + size.1) / scale + pad,
         );
-        let vello_scene = match bounds {
-            Some(bounds) => {
-                scene::to_vello_tile_culled_payloads(page, root, area, bounds, payloads)?
-            }
-            None => scene::to_vello_tile(page, root, area)?,
-        };
+        let vello_scene =
+            scene::to_vello_tile_indexed_payloads(page, root, area, index, payloads)?;
         check_current(check)?;
         self.render_scene_into_checked(&vello_scene, size.0.max(1), size.1.max(1), check)
     }
@@ -717,6 +854,9 @@ impl GpuRenderer {
         payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
     ) -> Result<PageImage> {
         check_current(check)?;
+        // Mask creation has an extra conversion pass and a second completion
+        // wait. Its partial clocks must not survive into the next query.
+        self.last_render_timings = RenderTimings::default();
         let width = ((f64::from(page.width) * scale).round().max(1.0)) as u32;
         let height = ((f64::from(page.height) * scale).round().max(1.0)) as u32;
         let vello_scene = scene::to_vello_with_payloads(page, Affine::scale(scale), payloads)?;
@@ -760,6 +900,7 @@ impl GpuRenderer {
         }
         self.mask_scratch = Some((width, height, scratch));
         let mask = rendered?;
+        self.last_render_timings = RenderTimings::default();
         let handle = mask.handle;
         self.register_page(handle, mask, width, height, 1);
         Ok(PageImage {
@@ -973,6 +1114,7 @@ impl GpuRenderer {
         let view = shared
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let encode_started = std::time::Instant::now();
         let rendered = self
             .renderer
             .render_to_texture(
@@ -988,6 +1130,9 @@ impl GpuRenderer {
                 },
             )
             .context("vello render");
+        self.last_render_timings.encode_submit_ns +=
+            encode_started.elapsed().as_nanos() as u64;
+        let wait_started = std::time::Instant::now();
         let waited = self
             .device
             .poll(wgpu::PollType::Wait {
@@ -995,6 +1140,7 @@ impl GpuRenderer {
                 timeout: None,
             })
             .context("waiting for the rendered page");
+        self.last_render_timings.wait_ns += wait_started.elapsed().as_nanos() as u64;
         rendered?;
         waited?;
         Ok(())
@@ -1554,5 +1700,77 @@ mod texture_budget_tests {
         renderer.release_textures();
         assert_eq!(renderer.page_count(), 0);
         assert_eq!(renderer.texture_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod rotation_transform_tests {
+    use super::{quarter_turn, rotated_device_size, tile_page_area};
+    use vello::kurbo::{Affine, Point};
+
+    #[test]
+    fn clockwise_quarter_turns_map_page_corners_to_rotated_bounds() {
+        let (width, height) = (100.0, 200.0);
+        for (degrees, expected) in [
+            (0, [(0.0, 0.0), (100.0, 0.0), (100.0, 200.0), (0.0, 200.0)]),
+            (90, [(200.0, 0.0), (200.0, 100.0), (0.0, 100.0), (0.0, 0.0)]),
+            (180, [(100.0, 200.0), (0.0, 200.0), (0.0, 0.0), (100.0, 0.0)]),
+            (270, [(0.0, 100.0), (0.0, 0.0), (200.0, 0.0), (200.0, 100.0)]),
+        ] {
+            let transform = quarter_turn(width, height, degrees).unwrap();
+            for ((x, y), (ex, ey)) in [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)]
+                .into_iter()
+                .zip(expected)
+            {
+                let point = transform * Point::new(x, y);
+                assert!((point.x - ex).abs() < 1e-9 && (point.y - ey).abs() < 1e-9,
+                    "rotation={degrees} ({x},{y}) -> ({},{}) expected ({ex},{ey})", point.x, point.y);
+            }
+        }
+        assert!(quarter_turn(width, height, 45).is_err());
+    }
+
+    #[test]
+    fn rotated_target_dimensions_follow_quarter_turn() {
+        let page = kitab_pdf_scene::PageScene {
+            width: 101.0,
+            height: 203.0,
+            items: Vec::new(),
+        };
+        for (degrees, expected) in [
+            (0, (151, 303)),
+            (90, (303, 151)),
+            (180, (151, 303)),
+            (270, (303, 151)),
+            (450, (303, 151)),
+        ] {
+            assert_eq!(rotated_device_size(&page, 1.495, degrees).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn inverse_tile_bounds_cover_padded_device_corners_for_every_turn() {
+        let (page_w, page_h) = (300.0, 500.0);
+        let scale = 1.37;
+        let (origin_x, origin_y) = (40.0, 20.0);
+        let (width, height) = (192.0, 160.0);
+        for degrees in [0, 90, 180, 270] {
+            let root = Affine::translate((-origin_x, -origin_y))
+                * Affine::scale(scale)
+                * quarter_turn(page_w, page_h, degrees).unwrap();
+            let area = tile_page_area(root, (width as u32, height as u32));
+            for (x, y) in [
+                (-2.0, -2.0),
+                (width + 2.0, -2.0),
+                (width + 2.0, height + 2.0),
+                (-2.0, height + 2.0),
+                (width / 2.0, height / 2.0),
+            ] {
+                let page = root.inverse() * Point::new(x, y);
+                assert!(page.x >= area.x0 - 1e-9 && page.x <= area.x1 + 1e-9
+                    && page.y >= area.y0 - 1e-9 && page.y <= area.y1 + 1e-9,
+                    "rotation={degrees} point=({x},{y}) page=({},{}) area={area:?}", page.x, page.y);
+            }
+        }
     }
 }

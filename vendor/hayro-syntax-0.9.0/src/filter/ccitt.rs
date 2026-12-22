@@ -111,14 +111,18 @@ pub(crate) fn decode(
         let result = hayro_ccitt::decode(data, &mut decoder, &mut context);
 
         // If we decoded at least one row, let's be lenient and return what we got.
-        // See also 0001763.pdf.
+        // Keep the prefilled rows when the image height is known: they contain
+        // the fax-white sample selected by /BlackIs1 and must survive until the
+        // image /Decode array is applied by the interpreter. See also 0001763.pdf.
         if result.is_err() && decoder.decoded_rows == 0 {
             return None;
         }
 
-        decoder
-            .output
-            .truncate(decoder.decoded_rows as usize * stride);
+        if rows == 0 {
+            decoder
+                .output
+                .truncate(decoder.decoded_rows as usize * stride);
+        }
 
         (decoder.output, 1, decoder.decoded_rows)
     } else {
@@ -162,7 +166,7 @@ pub(crate) fn decode(
             return None;
         }
 
-        if result.is_err() || rows == 0 {
+        if rows == 0 {
             decoder
                 .output
                 .truncate(decoder.decoded_rows as usize * columns as usize);
@@ -252,5 +256,24 @@ mod tests {
         let decoded = decode(&[0x35, 0x14], &params, &image_params).unwrap();
         assert_eq!(decoded.data.as_ref(), &[0]);
         assert_eq!(decoded.image_data.unwrap().height, 1);
+    }
+
+    #[test]
+    fn incomplete_known_height_keeps_polarity_aware_white_padding() {
+        for (black_is_1, expected_white) in [(false, 0xFF), (true, 0x00)] {
+            let params = Dict::from_bytes(
+                format!(
+                    "<< /K 0 /Columns 8 /Rows 2 /EndOfBlock false /BlackIs1 {black_is_1} >>"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+            let decoded = decode(&[0x35, 0x14], &params, &ImageDecodeParams::default()).unwrap();
+
+            assert_eq!(decoded.data.len(), 16);
+            assert_eq!(decoded.data[8..], [expected_white; 8]);
+            assert_eq!(decoded.image_data.unwrap().height, 2);
+        }
     }
 }

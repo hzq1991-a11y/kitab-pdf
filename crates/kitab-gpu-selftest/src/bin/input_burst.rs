@@ -45,10 +45,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(args.next().ok_or(usage())?);
     let mut mode: Option<(&str, i32)> = None;
     let mut interval_ms: Option<u64> = None;
+    let mut wheel_units: Option<i32> = None;
     let mut replay = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--scroll" | "--zoom-wheel" => {
+            "--scroll" | "--zoom-wheel" | "--zoom-wheel-units" => {
                 if mode.is_some() {
                     return Err("choose exactly one of --scroll or --zoom-wheel".into());
                 }
@@ -60,6 +61,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 mode = Some((
                     if arg == "--scroll" {
                         "scroll"
+                    } else if arg == "--zoom-wheel-units" {
+                        "zoom-wheel-units"
                     } else {
                         "zoom-wheel"
                     },
@@ -73,6 +76,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 interval_ms = Some(value);
             }
+            "--wheel-units" => {
+                wheel_units = Some(args.next().ok_or(usage())?.parse()?);
+            }
             "--replay" => replay = Some(PathBuf::from(args.next().ok_or(usage())?)),
             "--help" | "-h" => {
                 println!("{}", usage());
@@ -82,7 +88,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let schedule: Vec<(String, i32, u64)> = if let Some(path) = &replay {
-        if mode.is_some() || interval_ms.is_some() {
+        if mode.is_some() || interval_ms.is_some() || wheel_units.is_some() {
             return Err("--replay cannot be combined with generated input".into());
         }
         let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -98,7 +104,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let delta = row["delta"].as_i64().ok_or("missing event delta")?;
             let offset = row["mono_before_ns"].as_u64().ok_or("missing event clock")?
                 .checked_sub(first).ok_or("event clock precedes origin")?;
-            if !matches!(kind, "scroll" | "zoom-wheel") || !matches!(delta, -1 | 1)
+            let valid_delta = match kind {
+                "scroll" | "zoom-wheel" => matches!(delta, -1 | 1),
+                "zoom-wheel-units" => (-1200..=1200).contains(&delta) && delta != 0,
+                _ => false,
+            };
+            if !valid_delta
                 || offset < previous || offset > 30_000_000_000 {
                 return Err("invalid event kind, delta or clock (maximum 30 seconds)".into());
             }
@@ -109,8 +120,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let (kind, count) = mode.ok_or(usage())?;
         let interval = interval_ms.ok_or(usage())?;
+        if kind == "zoom-wheel-units"
+            && !wheel_units.is_some_and(|units| (-1200..=1200).contains(&units) && units != 0)
+        {
+            return Err("--zoom-wheel-units needs --wheel-units in -1200..=1200, nonzero".into());
+        }
         (0..count.unsigned_abs()).map(|index| {
-            (kind.to_string(), count.signum(), u64::from(index) * interval * 1_000_000)
+            let delta = if kind == "zoom-wheel-units" {
+                wheel_units.unwrap_or(0)
+            } else {
+                count.signum()
+            };
+            (kind.to_string(), delta, u64::from(index) * interval * 1_000_000)
         }).collect()
     };
     let window = capture::find_window_of(pid).ok_or_else(|| format!("no window for pid {pid}"))?;
@@ -129,8 +150,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let posted = unsafe {
             if kind == "scroll" {
                 capture::scroll_by(window, *delta, 0)
-            } else {
+            } else if kind == "zoom-wheel" {
                 capture::zoom_wheel_by(window, *delta, 0)
+            } else {
+                capture::zoom_wheel_units_by(window, *delta, 0)
             }
         };
         let unix_after = unix_ns()?;
@@ -176,5 +199,5 @@ fn unix_ns() -> Result<u128, Box<dyn std::error::Error>> {
 
 #[cfg(windows)]
 fn usage() -> &'static str {
-    "usage: input_burst <pid> <events.json> ((--scroll N|--zoom-wheel N) --interval-ms N | --replay trace.json)"
+    "usage: input_burst <pid> <events.json> ((--scroll N|--zoom-wheel N|--zoom-wheel-units N --wheel-units U) --interval-ms N | --replay trace.json)"
 }

@@ -240,7 +240,7 @@ impl FileLibrary {
 }
 
 impl Library for FileLibrary {
-    fn opened(&self, path: &Path, info: &DocInfo) -> Option<ReadingState> {
+    fn opened(&self, path: &Path, info: &DocInfo, mark: bool) -> Option<ReadingState> {
         // Stored paths are absolute: the next launch may start in another directory (the
         // shell is often handed `.\book.pdf` relative to wherever the user opened it).
         let path = &canonical(path);
@@ -271,10 +271,12 @@ impl Library for FileLibrary {
             entry.title = info.title.clone().unwrap_or_else(|| file_stem(path));
             entry.author = info.author.clone();
             entry.format = info.format;
-            entry.last_opened_ms = now;
+            if mark {
+                entry.last_opened_ms = now;
+            }
             entry.modified_ms = mtime_ms(path).unwrap_or(entry.modified_ms);
             let title = entry.title.clone();
-            db.docs.insert(0, entry);
+            db.docs.insert(if mark { 0 } else { position }, entry);
             (state, title, progress)
         });
         let _ = title;
@@ -288,6 +290,18 @@ impl Library for FileLibrary {
             rotation: state.rotation,
             progress,
         })
+    }
+
+    fn mark_opened(&self, path: &Path) {
+        let path = canonical(path);
+        self.with_db(|db| {
+            let Some(position) = db.docs.iter().position(|doc| doc.path == path) else {
+                return;
+            };
+            let mut entry = db.docs.remove(position);
+            entry.last_opened_ms = now_ms();
+            db.docs.insert(0, entry);
+        });
     }
 
     fn save_state(&self, path: &Path, state: ReadingState) {
@@ -327,8 +341,8 @@ impl Library for FileLibrary {
         if let Some(entry) = db.docs.iter_mut().find(|doc| doc.path == *path) {
             entry.state = Some(saved);
             entry.progress = state.progress;
-            let last = entry.last_opened_ms;
-            entry.last_opened_ms = last.max(now_ms());
+            // Saving progress does not count as opening a document. Restored
+            // tabs must stay out of Recent until the user turns to them.
         } else {
             db.docs.insert(
                 0,
@@ -1292,9 +1306,11 @@ mod tests {
         let stale_state_ticket = kitab_ui::library::next_save_order();
         let stale_session_ticket = kitab_ui::library::next_save_order();
         let final_state = state(77, 0.95);
+        let closed_doc = path.with_file_name("closed-before-quit.pdf");
+        let closed_state = state(31, 0.39);
         let final_tabs = tabs_new.clone();
         library.save_on_quit(
-            vec![(doc.clone(), final_state)],
+            vec![(closed_doc.clone(), closed_state), (doc.clone(), final_state)],
             Some(final_tabs.clone()),
         );
         library.save_state_ordered(&doc, older, stale_state_ticket);
@@ -1306,6 +1322,9 @@ mod tests {
             let entry = db.docs.iter().find(|entry| entry.path == canonical(&doc)).unwrap();
             assert_eq!(entry.state.unwrap().page, 77);
             assert_eq!(entry.progress, 0.95);
+            let entry = db.docs.iter().find(|entry| entry.path == canonical(&closed_doc)).unwrap();
+            assert_eq!(entry.state.unwrap().page, 31);
+            assert_eq!(entry.progress, 0.39);
         }
         std::fs::remove_dir_all(path.parent().unwrap()).expect("remove test directory");
     }
@@ -1680,6 +1699,55 @@ mod tests {
         assert_eq!(reopened.bookmarks(&book).len(), 1);
         assert_eq!(reopened.last_session().len(), 1);
         assert!(reopened.db.lock().unwrap().docs[0].state.is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_restored_document_stays_out_of_recent_until_activated() {
+        let path = temp_library();
+        let library = FileLibrary::open(path.clone());
+        let book = PathBuf::from("restored-history-book.pdf");
+        let info = DocInfo {
+            format: Format::Pdf,
+            title: Some("Restored book".into()),
+            author: None,
+            page_count: 1,
+            page_sizes: vec![],
+            outline: vec![],
+            permissions: Default::default(),
+            encryption: None,
+            repaired: false,
+            reflowable: false,
+            right_to_left: false,
+            page_labels: None,
+        };
+        assert!(library.opened(&book, &info, true).is_none());
+        assert_eq!(library.recent(10).len(), 1);
+        assert!(library.clear_history());
+        assert!(library.recent(10).is_empty());
+
+        assert!(library.opened(&book, &info, false).is_none());
+        assert!(library.recent(10).is_empty());
+        library.save_state(
+            &book,
+            kitab_core::ReadingState {
+                locator: kitab_core::Locator::Fixed {
+                    page: 3,
+                    x: 0.0,
+                    y: 12.0,
+                },
+                zoom: kitab_core::ZoomMode::FitWidth,
+                rotation: 0,
+                progress: 0.25,
+            },
+        );
+        assert!(
+            library.recent(10).is_empty(),
+            "a restored tab's progress save must not put it back in Recent"
+        );
+        library.mark_opened(&book);
+        assert_eq!(library.recent(10).len(), 1);
+        assert_eq!(library.recent(10)[0].progress, 0.25);
         let _ = std::fs::remove_file(path);
     }
 

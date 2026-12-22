@@ -30,6 +30,19 @@ original parse-per-decode path.
 Both features are byte-exact: the probe validates every decoded stream against the
 previous pixel sink, and the product A/B shows identical page hashes.
 
+## CCITT incomplete known-height rows (local correctness fix)
+
+`src/filter/ccitt.rs` keeps the prefilled fax-white samples when a non-empty
+decode ends early with a known positive `/Rows`: `/BlackIs1` selects the white
+sample (0xFF when false, 0x00 when true), and the interpreter must still be able
+to apply `/Decode` to the full polarity-correct rows. The older code truncated
+the output to `decoded_rows` for every error; the fix truncates on error only
+when `rows == 0`. The success path for known height is unchanged. Regression
+`incomplete_known_height_keeps_polarity_aware_white_padding` checks both
+polarities. This was already present in the product vendor source, and is now
+listed here explicitly for upgrade/replay (R6, 2026-12-22). Do not replace this
+directory with a registry archive.
+
 ## Tests
 
 The production `jbig2_output.rs` and `jbig2_globals_cache.rs` modules are included

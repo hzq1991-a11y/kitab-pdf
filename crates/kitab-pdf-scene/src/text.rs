@@ -36,6 +36,8 @@ pub struct GlyphChar {
     pub h: f32,
     /// Reading-order line index.
     pub line: u32,
+    /// The glyph advances vertically within its line/column.
+    pub vertical: bool,
 }
 
 /// Where a link goes.
@@ -442,6 +444,7 @@ struct Metrics {
     start: f32,
     end: f32,
     em: f32,
+    vertical: bool,
 }
 
 struct PositionedChar {
@@ -487,6 +490,7 @@ impl TextDevice {
                 w: bounds.width() as f32,
                 h: bounds.height() as f32,
                 line: 0,
+                vertical: metrics.is_some_and(|m| m.vertical),
             },
         }));
     }
@@ -558,10 +562,16 @@ impl<'a> Device<'a> for TextDevice {
             .iter()
             .map(|glyph| (props.transform * glyph.transform()) * kurbo::Point::ORIGIN)
             .collect::<Vec<_>>();
-        let vertical = run.writing_mode() == WritingMode::Vertical;
+        let vertical_writing = run.writing_mode() == WritingMode::Vertical;
         let mut previous: Option<kurbo::Rect> = None;
         for (index, glyph) in glyphs.iter().enumerate() {
             let matrix = props.transform * glyph.transform();
+            let [a, b, c, d, x, y] = matrix.as_coeffs();
+            // Some PDFs render upright columns by rotating a horizontal text
+            // matrix 90 degrees instead of using a vertical CMap/WMode. The
+            // text advance is the transformed x axis (a,b); when it points
+            // mostly along page y, selection must use vertical hit geometry.
+            let vertical = vertical_writing || b.abs() > a.abs() * 2.0;
             let text = glyph
                 .as_unicode()
                 .map(unicode_text)
@@ -592,7 +602,6 @@ impl<'a> Device<'a> for TextDevice {
             }
             previous = Some(rect);
             self.note_bounds(rect);
-            let [a, b, _, d, x, y] = matrix.as_coeffs();
             let metrics = if !vertical && a > 0.0 && b.abs() < a * 0.05 && d.abs() > 0.0 {
                 // Glyph outlines can be stretched to fit a PDF width. Undo that
                 // stretch before applying the PDF advance in 1000-unit space.
@@ -606,6 +615,15 @@ impl<'a> Device<'a> for TextDevice {
                     start: x as f32,
                     end: end as f32,
                     em: (1000.0 * d.abs()) as f32,
+                    vertical: false,
+                })
+            } else if vertical {
+                vertical.then(|| Metrics {
+                    baseline: x as f32,
+                    start: y as f32,
+                    end: y as f32 + rect.height() as f32,
+                    em: (1000.0 * kurbo::Vec2::new(c, d).length()) as f32,
+                    vertical: true,
                 })
             } else {
                 None
@@ -683,14 +701,6 @@ fn advance_box(
     if !em.is_finite() || em <= 0.0 {
         return None;
     }
-    // The other axis is the one the baseline does not run along: up is the way
-    // the run's transform takes it, so flipped and rotated text still gets its
-    // box on the ascent side of the baseline. The same axis, taken as the line,
-    // answers for a glyph that stands alone in its run.
-    let across = if vertical { x_axis } else { y_axis };
-    let across = across / across.length().max(1e-9);
-    let along = if vertical { y_axis } else { x_axis };
-    let along = along / along.length().max(1e-9);
     // The advance reaches the next glyph of the run; the last glyph borrows the
     // one behind it. A lone glyph takes an em, which is right for the CJK OCR
     // layers this exists for, and overprinting duplicates keep their cell.
@@ -698,7 +708,7 @@ fn advance_box(
         Some(next) => (origin.distance(*next), *next - origin),
         None => match index.checked_sub(1).and_then(|prior| origins.get(prior)) {
             Some(prior) => (prior.distance(origin), origin - *prior),
-            None => (em, along),
+            None => (em, x_axis / x_axis.length().max(1e-9)),
         },
     };
     // A joiner or mark sharing its origin with the next glyph has no width of
@@ -707,6 +717,10 @@ fn advance_box(
         return None;
     }
     let direction = direction / advance;
+    // The transformed y axis carries the font's ascent sign (including the
+    // PDF top-left flip), so preserve it instead of choosing an arbitrary
+    // perpendicular sign.
+    let across = y_axis / y_axis.length().max(1e-9);
     let start = origin;
     let end = origin + direction * advance;
     let (above, below) = if vertical {
@@ -859,18 +873,59 @@ impl<'a> Device<'a> for GlyphBounds {
 /// A dot and a capital have radically different ink tops on the same baseline.
 /// Keep the original ink boxes for highlighting, and use pen positions for layout.
 fn layout(mut chars: Vec<PositionedChar>, reading: bool) -> Vec<GlyphChar> {
-    let baseline = |c: &PositionedChar| c.metrics.map_or(c.glyph.y + c.glyph.h, |m| m.baseline);
-    let start = |c: &PositionedChar| c.metrics.map_or(c.glyph.x, |m| m.start);
+    let baseline = |c: &PositionedChar| {
+        c.metrics.map_or_else(
+            || {
+                if c.glyph.vertical {
+                    c.glyph.x + c.glyph.w * 0.5
+                } else {
+                    c.glyph.y + c.glyph.h
+                }
+            },
+            |m| m.baseline,
+        )
+    };
+    let start = |c: &PositionedChar| {
+        c.metrics.map_or_else(
+            || {
+                if c.glyph.vertical {
+                    c.glyph.y
+                } else {
+                    c.glyph.x
+                }
+            },
+            |m| m.start,
+        )
+    };
     let mut order: Vec<usize> = (0..chars.len()).collect();
-    order.sort_by(|&a, &b| baseline(&chars[a]).total_cmp(&baseline(&chars[b])));
+    order.sort_by(|&a, &b| {
+        let av = chars[a].glyph.vertical;
+        let bv = chars[b].glyph.vertical;
+        av.cmp(&bv).then_with(|| {
+            if av {
+                baseline(&chars[b]).total_cmp(&baseline(&chars[a]))
+            } else {
+                baseline(&chars[a]).total_cmp(&baseline(&chars[b]))
+            }
+        })
+    });
     let mut line = 0u32;
     let mut anchor = None;
     for &index in &order {
         let c = &chars[index];
         let y = baseline(c);
-        let em = c.metrics.map_or(c.glyph.h, |m| m.em);
+        let em = c.metrics.map_or_else(
+            || {
+                if c.glyph.vertical {
+                    c.glyph.w
+                } else {
+                    c.glyph.h
+                }
+            },
+            |m| m.em,
+        );
         let (base, size) = *anchor.get_or_insert((y, em));
-        if y - base > (size.min(em) * 0.25).max(0.75) {
+        if (y - base).abs() > (size.min(em) * 0.25).max(0.75) {
             line += 1;
             anchor = Some((y, em));
         }
@@ -881,8 +936,9 @@ fn layout(mut chars: Vec<PositionedChar>, reading: bool) -> Vec<GlyphChar> {
     }
     chars.sort_by(|a, b| {
         a.glyph
-            .line
-            .cmp(&b.glyph.line)
+            .vertical
+            .cmp(&b.glyph.vertical)
+            .then_with(|| a.glyph.line.cmp(&b.glyph.line))
             .then_with(|| start(a).total_cmp(&start(b)))
     });
     let mut out: Vec<GlyphChar> = Vec::with_capacity(chars.len());
@@ -892,6 +948,8 @@ fn layout(mut chars: Vec<PositionedChar>, reading: bool) -> Vec<GlyphChar> {
         c.glyph.line += breaks;
         if let (Some(left), Some(right), Some(prev)) = (previous, c.metrics, out.last())
             && prev.line == c.glyph.line
+            && !prev.vertical
+            && !c.glyph.vertical
             && !prev.ch.is_whitespace()
             && !c.glyph.ch.is_whitespace()
             && left.end > left.start
@@ -912,6 +970,7 @@ fn layout(mut chars: Vec<PositionedChar>, reading: bool) -> Vec<GlyphChar> {
                     w: gap,
                     h: 0.65 * em,
                     line: prev.line,
+                    vertical: false,
                 });
             }
         }

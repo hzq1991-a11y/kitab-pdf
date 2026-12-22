@@ -285,7 +285,7 @@ fn area_scan_tiles_match_whole_page_and_preserve_the_mean() {
         (18, 0, 14, 16),
         (3, 5, 19, 7),
     ] {
-        let tile = render_tile_bitmap(&filtered, 0.25, 0, TilePx { x, y, w, h }, &cache).unwrap();
+        let tile = render_tile_bitmap(&filtered, 0.25, 0, TilePx { x, y, w, h }, &cache, None).unwrap();
         for row in 0..h {
             for col in 0..w {
                 assert_eq!(pixel(&tile, col, row), pixel(&whole, x + col, y + row));
@@ -416,7 +416,7 @@ fn rotated_tiles_return_exact_dimensions_and_match_the_rotated_page_at_their_off
             (whole.width - 19, whole.height - 13),
         ] {
             let rect = TilePx { x, y, w: 11, h: 7 };
-            let tile = render_tile_bitmap(&page, 1.25, rotation, rect, &cache).unwrap();
+            let tile = render_tile_bitmap(&page, 1.25, rotation, rect, &cache, None).unwrap();
             assert_eq!((tile.width, tile.height), (rect.w, rect.h));
             assert_eq!(tile.bgra.len(), (rect.w * rect.h * 4) as usize);
             for row in 0..rect.h {

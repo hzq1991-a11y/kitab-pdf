@@ -366,9 +366,11 @@ fn quality_predicate_and_source_bounds_are_identity_safe() {
     };
     let a = make(0.);
     let b = make(30.);
-    let ba = tile_bounds(&doc, 0, &a);
-    let bb = tile_bounds(&doc, 0, &b);
+    let ba = tile_index(&doc, 0, &a).unwrap();
+    let bb = tile_index(&doc, 0, &b).unwrap();
     assert!(!Arc::ptr_eq(&ba, &bb));
-    assert_ne!(ba[0], bb[0]);
-    assert!(Arc::ptr_eq(&bb, &tile_bounds(&doc, 0, &b)));
+    let probe = Rect::new(0.5, 0.5, 1.5, 1.5);
+    assert!(!ba.plan(&a, probe).unwrap().is_empty());
+    assert!(bb.plan(&b, probe).unwrap().is_empty());
+    assert!(Arc::ptr_eq(&bb, &tile_index(&doc, 0, &b).unwrap()));
 }

@@ -6,6 +6,7 @@ use hayro::hayro_interpret::hayro_cmap::{BfString, CMap, CidFamily, load_embedde
 use kitab_pdf_scene::hayro_syntax::Pdf;
 use kitab_pdf_scene::kurbo::{BezPath, Shape};
 use kitab_pdf_scene::text::extract_text;
+use kitab_pdf_scene::text::reading_chars;
 use kitab_pdf_scene::{Item, PageScene};
 
 fn stream(text: &str) -> Vec<u8> {
@@ -238,6 +239,7 @@ fn vertical_cjk_retains_outlines_and_vertical_positions() {
     let pdf = document("STSong-Light", "GB1", "中文", &[1, 2], true, true);
     assert_ink_and_text(&pdf, "中文");
     let chars = extract_text(&pdf, 0).unwrap();
+    let reading = kitab_pdf_scene::text::reading_chars(&pdf, 0).unwrap();
     assert!(
         chars[1].y > chars[0].y + 20.0,
         "vertical advance must move down the page"
@@ -246,5 +248,30 @@ fn vertical_cjk_retains_outlines_and_vertical_positions() {
         (chars[1].x - chars[0].x).abs() < 15.0,
         "same vertical column"
     );
+    assert!(reading.iter().all(|ch| ch.vertical));
+    assert_eq!(reading.len(), 2);
+    assert!(
+        reading[0].y < reading[1].y,
+        "characters follow vertical advance"
+    );
+    assert_eq!(
+        reading[0].line, reading[1].line,
+        "one vertical column is one line"
+    );
     assert_eq!(PageScene::compile(&pdf, 0).unwrap().width, 360.0);
+}
+
+#[test]
+fn supplied_vertical_fixture_has_rotated_text_axes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../061e75b55d36b6084c8c5f5b75b87786ee7ad9f7.pdf");
+    if !path.is_file() {
+        return;
+    }
+    let pdf = Pdf::new(std::fs::read(path).unwrap()).unwrap();
+    let chars = reading_chars(&pdf, 0).unwrap();
+    let vertical = chars.iter().filter(|ch| ch.vertical).count();
+    assert!(vertical > 500, "rotated columns were not detected: {vertical}");
+    let first_line = chars.iter().filter(|ch| ch.line == chars[0].line).collect::<Vec<_>>();
+    assert!(first_line.windows(2).all(|pair| pair[0].y <= pair[1].y));
 }

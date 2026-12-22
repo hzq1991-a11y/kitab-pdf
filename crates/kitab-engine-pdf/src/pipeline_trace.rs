@@ -88,6 +88,13 @@ impl Trace {
         enabled.stages.push((stage, started.elapsed().as_nanos()));
         result
     }
+    /// Record already-measured work without adding another clock read on the
+    /// hot path. With tracing disabled this only inspects the None variant.
+    pub(super) fn record(&mut self, stage: &'static str, ns: u128) {
+        if let Some(enabled) = &mut self.0 {
+            enabled.stages.push((stage, ns));
+        }
+    }
 }
 impl Drop for Trace {
     fn drop(&mut self) {

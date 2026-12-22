@@ -21,6 +21,8 @@ mod fonts;
 mod jpeg;
 #[cfg(windows)]
 mod jpeg_turbo;
+mod tile_index;
+pub use tile_index::SceneIndex;
 pub mod sampling;
 pub mod text;
 

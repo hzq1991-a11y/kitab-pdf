@@ -436,10 +436,21 @@ struct Doc {
     compile_hook: Option<Arc<dyn Fn(u32, f32) + Send + Sync>>,
     #[cfg(test)]
     area_hook: Option<Arc<dyn Fn(u32, f64) + Send + Sync>>,
-    /// Per-item bounds, keyed by page: a tile needs them to drop the drawings
-    /// that cannot reach it, and computing them for a 233k-item page costs one
-    /// pass (M02632). Only filled for pages big enough to need it.
+    /// Immutable spatial index, keyed by page: a tile needs it to find the
+    /// drawings that can reach it without scanning a 233k-item page every time
+    /// (M02632). Only filled for pages big enough to need it.
     tile_bounds: Mutex<
+        HashMap<
+            u32,
+            (
+                std::sync::Weak<kitab_pdf_scene::PageScene>,
+                Arc<kitab_render_gpu::scene::SceneIndex>,
+            ),
+        >,
+    >,
+    /// Legacy per-item bounds used by the GPU tile/chunk path. Kept separate
+    /// from the CPU spatial index while the GPU candidate is evaluated.
+    gpu_bounds: Mutex<
         HashMap<
             u32,
             (
@@ -786,7 +797,17 @@ impl PdfSceneEngine {
         // Tiles use device pixels of the rotated page. Render directly into that
         // rectangle so a rotated tile never returns a whole-page stand-in.
         let bitmap = match req.tile {
-            Some(tile) => render_tile_bitmap(&scene, scale, req.rotation, tile, &doc.image_cache)?,
+            Some(tile) => {
+                let index = tile_index(&doc, req.page, &scene);
+                render_tile_bitmap(
+                    &scene,
+                    scale,
+                    req.rotation,
+                    tile,
+                    &doc.image_cache,
+                    index.as_deref(),
+                )?
+            }
             None => render_page_bitmap(&scene, scale, req.rotation, &doc.image_cache),
         };
         if request_is_current(&doc, &req, check.as_ref()) {
@@ -813,6 +834,8 @@ impl PdfSceneEngine {
             return self.note_fallback("KITAB_PDF_NO_GPU", check);
         }
         // Quarter-turn requests use the CPU's explicit page-to-tile transform.
+        // The experimental root-affine GPU route did not pass the R5 resource
+        // and multi-tile acceptance gates (see the R5 rotation probe/report).
         if req.rotation % 360 != 0 {
             return self.note_fallback("rotation", check);
         }
@@ -955,16 +978,6 @@ impl PdfSceneEngine {
         let payload_source = self.gpu_blobs.for_scene(&scene);
         let payloads: Option<&(dyn kitab_render_gpu::scene::ImagePayloads + Sync)> =
             Some(&payload_source);
-        let mut gpu = match timing.measure("gpu_render_lock_wait", || self.gpu.lock()) {
-            Ok(gpu) => gpu,
-            Err(_) => return GpuAttempt::Fallback,
-        };
-        if !request_is_current(doc, req, check.as_ref()) {
-            return GpuAttempt::Cancelled;
-        }
-        // A tile is asked for in device pixels and must come back exactly that
-        // size, at the offset it would have had in the whole page: the same
-        // geometry rule the CPU tile path follows.
         // A page of ink on paper only needs one byte per pixel: the mask says
         // how much of the ink is there, and the window tints it (D23). Tiles
         // stay colour — they are small and few.
@@ -976,6 +989,16 @@ impl PdfSceneEngine {
         } else {
             None
         };
+        let mut gpu = match timing.measure("gpu_render_lock_wait", || self.gpu.lock()) {
+            Ok(gpu) => gpu,
+            Err(_) => return GpuAttempt::Fallback,
+        };
+        if !request_is_current(doc, req, check.as_ref()) {
+            return GpuAttempt::Cancelled;
+        }
+        // A tile is asked for in device pixels and must come back exactly that
+        // size, at the offset it would have had in the whole page: the same
+        // geometry rule the CPU tile path follows.
         let cache_enabled = !gpu.cache_disabled && cache_allowed;
         // Another queued request may have completed while this one compiled.
 
@@ -1066,6 +1089,20 @@ impl PdfSceneEngine {
             .as_ref()
             .map(|renderer| (renderer.texture_bytes(), renderer.page_count()))
             .unwrap_or((0, 0));
+        // These clocks already exist in the renderer; forwarding them only
+        // when the opt-in pipeline trace is enabled adds no I/O on the paint
+        // path. Chunked and masked renders have separate submission rules and
+        // are deliberately not reported as this single-scene split.
+        if timing.enabled()
+            && let Some(renderer) = gpu.renderer.as_ref()
+        {
+            let stages = renderer.last_render_timings();
+            if stages.prepare_ns != 0 {
+                timing.record("gpu_renderer_prepare", u128::from(stages.prepare_ns));
+                timing.record("gpu_renderer_encode_submit", u128::from(stages.encode_submit_ns));
+                timing.record("gpu_renderer_wait", u128::from(stages.wait_ns));
+            }
+        }
         match rendered {
             Ok(image) => {
                 gpu.last_use = Some(std::time::Instant::now());
@@ -1274,6 +1311,7 @@ impl DocEngine for PdfSceneEngine {
             #[cfg(test)]
             area_hook: None,
             tile_bounds: Mutex::new(HashMap::new()),
+            gpu_bounds: Mutex::new(HashMap::new()),
         });
         // The GPU renderer is not warmed here: opening it costs ~0.7 s and
         // every caller of `open` would pay for it (tests included). The app
@@ -1533,6 +1571,7 @@ fn render_tile_bitmap(
     rotation: u16,
     tile: kitab_core::TilePx,
     image_cache: &ImagePixmapCache,
+    index: Option<&kitab_pdf_scene::SceneIndex>,
 ) -> Result<Bitmap, String> {
     use kitab_pdf_scene::kurbo::Affine;
     let width = u16::try_from(tile.w).ok().filter(|width| *width > 0);
@@ -1543,17 +1582,30 @@ fn render_tile_bitmap(
     let (_, _, rotate) = rotated_page(scene, rotation);
     let base =
         Affine::translate((-f64::from(tile.x), -f64::from(tile.y))) * Affine::scale(scale) * rotate;
-    Ok(into_bitmap(render_with_transform_cached(
-        scene,
-        &SceneOptions {
-            scale,
-            white_background: true,
-        },
-        width,
-        height,
-        base,
-        Some(image_cache),
-    )))
+    let options = SceneOptions {
+        scale,
+        white_background: true,
+    };
+    Ok(into_bitmap(if let Some(index) = index {
+        kitab_render_cpu::native::render_with_transform_indexed_cached(
+            scene,
+            &options,
+            width,
+            height,
+            base,
+            Some(image_cache),
+            index,
+        )
+    } else {
+        render_with_transform_cached(
+            scene,
+            &options,
+            width,
+            height,
+            base,
+            Some(image_cache),
+        )
+    }))
 }
 
 /// Whether a page carries annotations whose appearance hayro does not draw.
@@ -2346,6 +2398,7 @@ fn glyph_char(glyph: &GlyphChar) -> TextChar {
             h: glyph.h,
         },
         line: glyph.line,
+        vertical: glyph.vertical,
     }
 }
 
@@ -2476,10 +2529,7 @@ impl SceneCache {
     }
 }
 
-/// Per-item bounds of one page, computed on the first tile request.
-///
-/// Below [`TILE_BOUNDS_MIN_ITEMS`] the pass is not worth it (and the tile path
-/// already fits), so an empty slice is returned, which culls nothing.
+/// Per-item bounds of one page for the unchanged GPU tile/chunk path.
 fn tile_bounds(
     doc: &Doc,
     page: u32,
@@ -2489,7 +2539,7 @@ fn tile_bounds(
     if scene.items.len() < TILE_BOUNDS_MIN_ITEMS {
         return Arc::new(Vec::new());
     }
-    if let Ok(cache) = doc.tile_bounds.lock()
+    if let Ok(cache) = doc.gpu_bounds.lock()
         && let Some((source, bounds)) = cache.get(&page)
         && source.ptr_eq(&Arc::downgrade(scene))
     {
@@ -2502,13 +2552,46 @@ fn tile_bounds(
         bounds.len(),
         started.elapsed().as_millis()
     ));
-    if let Ok(mut cache) = doc.tile_bounds.lock() {
+    if let Ok(mut cache) = doc.gpu_bounds.lock() {
         if cache.len() > SCENE_CACHE_PAGES {
             cache.clear();
         }
         cache.insert(page, (Arc::downgrade(scene), Arc::clone(&bounds)));
     }
     bounds
+}
+
+/// Spatial index of one page for CPU fallback tiles, computed on the first
+/// tile request and reused while its compiled scene is alive.
+fn tile_index(
+    doc: &Doc,
+    page: u32,
+    scene: &Arc<kitab_pdf_scene::PageScene>,
+) -> Option<Arc<kitab_render_gpu::scene::SceneIndex>> {
+    const TILE_BOUNDS_MIN_ITEMS: usize = 20_000;
+    if scene.items.len() < TILE_BOUNDS_MIN_ITEMS {
+        return None;
+    }
+    if let Ok(cache) = doc.tile_bounds.lock()
+        && let Some((source, bounds)) = cache.get(&page)
+        && source.ptr_eq(&Arc::downgrade(scene))
+    {
+        return Some(Arc::clone(bounds));
+    }
+    let started = std::time::Instant::now();
+    let index = Arc::new(kitab_render_gpu::scene::SceneIndex::new(scene));
+    trace_gpu(&format!(
+        "gpu: page {page} spatial index of {} items in {} ms",
+        scene.items.len(),
+        started.elapsed().as_millis()
+    ));
+    if let Ok(mut cache) = doc.tile_bounds.lock() {
+        if cache.len() > SCENE_CACHE_PAGES {
+            cache.clear();
+        }
+        cache.insert(page, (Arc::downgrade(scene), Arc::clone(&index)));
+    }
+    Some(index)
 }
 
 fn image_options(settings: ImageRenderSettings) -> u64 {

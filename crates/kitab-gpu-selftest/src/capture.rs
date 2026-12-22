@@ -173,6 +173,18 @@ pub unsafe fn zoom_wheel(window: HWND, notches: i32) -> bool {
 /// As [`zoom_wheel`], with the pause between notches chosen by the caller: a
 /// short pause is the continuous zoom a trackpad or a held key produces.
 pub unsafe fn zoom_wheel_by(window: HWND, notches: i32, delay_ms: u64) -> bool {
+    for _ in 0..notches.abs() {
+        if !unsafe { zoom_wheel_units_by(window, notches.signum() * 120, delay_ms) } {
+            return false;
+        }
+    }
+    true
+}
+
+/// Like [`zoom_wheel_by`], but with the wheel delta in Windows units instead of
+/// whole notches. Allows replaying slow wheel/touchpad zoom without changing
+/// the application's input handling.
+pub unsafe fn zoom_wheel_units_by(window: HWND, units: i32, delay_ms: u64) -> bool {
     let mut rect = RECT::default();
     if unsafe { GetClientRect(window, &mut rect) }.is_err() {
         return false;
@@ -185,24 +197,22 @@ pub unsafe fn zoom_wheel_by(window: HWND, notches: i32, delay_ms: u64) -> bool {
         return false;
     }
     let lparam = ((point.y as u32 & 0xFFFF) << 16) | (point.x as u32 & 0xFFFF);
-    for _ in 0..notches.abs() {
-        let delta: u16 = if notches > 0 { 120 } else { 0xFF88 };
-        // Low word: MK_CONTROL.
-        let wparam = ((u32::from(delta) << 16) | 0x0008) as usize;
-        let posted = unsafe {
-            PostMessageW(
-                Some(window),
-                WM_MOUSEWHEEL,
-                WPARAM(wparam),
-                LPARAM(lparam as isize),
-            )
-        };
-        if posted.is_err() {
-            return false;
-        }
-        if delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        }
+    let delta = units as i16 as u16;
+    // Low word: MK_CONTROL.
+    let wparam = ((u32::from(delta) << 16) | 0x0008) as usize;
+    let posted = unsafe {
+        PostMessageW(
+            Some(window),
+            WM_MOUSEWHEEL,
+            WPARAM(wparam),
+            LPARAM(lparam as isize),
+        )
+    };
+    if posted.is_err() {
+        return false;
+    }
+    if delay_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
     }
     true
 }

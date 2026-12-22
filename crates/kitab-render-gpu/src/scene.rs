@@ -202,6 +202,8 @@ fn draws(item: &Item) -> bool {
     )
 }
 
+pub use kitab_pdf_scene::SceneIndex;
+
 /// Drop clip pairs whose body has no surviving drawing.
 ///
 /// `items` must be balanced (every `PushClip` has its `PopClip` later), which is
@@ -440,10 +442,38 @@ fn build(
     if bounds.is_some() {
         items = drop_empty_clips(items);
     }
+    build_filtered(page, root, mode, tile, items, payloads)
+}
+
+/// Compatibility entry for [`SceneIndex`] tiles. Keeping this separate from
+/// the legacy bounds slice lets existing callers retain their exact path while
+/// the engine opts into the logarithmically queried index.
+pub fn to_vello_tile_indexed_payloads(
+    page: &PageScene,
+    root: Affine,
+    tile: Rect,
+    index: &SceneIndex,
+    payloads: Option<&(dyn ImagePayloads + Sync)>,
+) -> Result<Scene, Unsupported> {
+    let Some(items) = index.plan(page, tile) else {
+        let bounds = page.item_bounds();
+        return build(page, root, MaskMode::Native, Some(tile), Some(&bounds), payloads);
+    };
+    build_filtered(page, root, MaskMode::Native, Some(tile), items, payloads)
+}
+
+fn build_filtered(
+    page: &PageScene,
+    root: Affine,
+    mode: MaskMode,
+    tile: Option<Rect>,
+    items: Vec<&Item>,
+    payloads: Option<&(dyn ImagePayloads + Sync)>,
+) -> Result<Scene, Unsupported> {
     // Masks become additional drawings when their scopes close. Include their
     // nested content and generated layers in the same encoder safety budget.
     let (item_count, layers) = requirements(&items, mode, 0, 0)?;
-    let limit = if kept.is_some() {
+    let limit = if tile.is_some() {
         max_tile_items()
     } else {
         max_items()
@@ -996,4 +1026,225 @@ fn affine(matrix: [f32; 6]) -> Affine {
         f64::from(matrix[4]),
         f64::from(matrix[5]),
     ])
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use kitab_pdf_scene::{Color, MaskKind, MaskScene, Paint};
+
+    fn path(rect: Rect) -> BezPath {
+        BezPath::from_vec(rect.path_elements(0.1).collect())
+    }
+
+    fn fill(rect: Rect) -> Item {
+        Item::Fill {
+            path: path(rect),
+            paint: Paint::Solid(Color::BLACK),
+            rule: FillRule::NonZero,
+        }
+    }
+
+    fn clip(rect: Rect) -> Item {
+        Item::PushClip {
+            path: path(rect),
+            rule: FillRule::NonZero,
+        }
+    }
+
+    fn page(items: Vec<Item>) -> PageScene {
+        PageScene {
+            width: 400.0,
+            height: 400.0,
+            items,
+        }
+    }
+
+    fn legacy<'a>(page: &'a PageScene, tile: Rect, bounds: &[Option<Rect>]) -> Vec<&'a Item> {
+        let kept = keep_mask(&page.items, tile);
+        let items = page
+            .items
+            .iter()
+            .zip(kept)
+            .enumerate()
+            .filter(|(index, (item, keep))| {
+                *keep
+                    && (!draws(item)
+                        || bounds[*index].is_none_or(|bbox| !bbox.intersect(tile).is_zero_area()))
+            })
+            .map(|(_, (item, _))| item)
+            .collect();
+        drop_empty_clips(items)
+    }
+
+    fn draws_only<'a>(items: Vec<&'a Item>) -> Vec<&'a Item> {
+        items.into_iter().filter(|item| draws(item)).collect()
+    }
+
+    #[test]
+    fn indexed_plan_matches_bounds_path_on_mixed_scopes() {
+        let bounds = [
+            Rect::new(0.0, 0.0, 400.0, 400.0),
+            Rect::new(0.0, 0.0, 400.0, 400.0),
+            Rect::new(95.0, 95.0, 130.0, 130.0),
+            Rect::new(99.0, 99.0, 125.0, 125.0),
+            Rect::new(100.0, 100.0, 120.0, 120.0),
+            Rect::new(110.0, 110.0, 115.0, 115.0),
+            Rect::new(10.0, 10.0, 20.0, 20.0),
+            Rect::new(10.0, 10.0, 20.0, 20.0),
+            Rect::new(292.0, 292.0, 312.0, 312.0),
+            Rect::new(300.0, 300.0, 310.0, 310.0),
+            Rect::new(350.0, 350.0, 360.0, 360.0),
+        ];
+        let b = |i| Some(bounds[i]);
+        let expected_bounds = [
+            b(0),
+            b(1),
+            None,
+            b(2),
+            None,
+            b(3),
+            b(4),
+            None,
+            b(5),
+            None,
+            None,
+            b(6),
+            b(7),
+            None,
+            b(8),
+            b(9),
+            None,
+            b(10),
+        ];
+        let items = vec![
+            clip(Rect::new(0.0, 0.0, 400.0, 400.0)),
+            fill(Rect::new(0.0, 0.0, 400.0, 400.0)),
+            Item::PopClip,
+            clip(Rect::new(95.0, 95.0, 130.0, 130.0)),
+            Item::PushGroup {
+                alpha: 0.5,
+                blend_mode: kitab_pdf_scene::BlendMode::Normal,
+            },
+            clip(Rect::new(99.0, 99.0, 125.0, 125.0)),
+            fill(Rect::new(100.0, 100.0, 120.0, 120.0)),
+            Item::PopClip,
+            fill(Rect::new(110.0, 110.0, 115.0, 115.0)),
+            Item::PopGroup,
+            Item::PopClip,
+            clip(Rect::new(10.0, 10.0, 20.0, 20.0)),
+            fill(Rect::new(10.0, 10.0, 20.0, 20.0)),
+            Item::PopClip,
+            clip(Rect::new(292.0, 292.0, 312.0, 312.0)),
+            fill(Rect::new(300.0, 300.0, 310.0, 310.0)),
+            Item::PopClip,
+            fill(Rect::new(350.0, 350.0, 360.0, 360.0)),
+        ];
+        let page = page(items);
+        assert_eq!(
+            page.items
+                .iter()
+                .map(kitab_pdf_scene::item_bounds)
+                .collect::<Vec<_>>(),
+            expected_bounds
+        );
+        let index = SceneIndex::new(&page);
+        assert!(index.is_valid());
+        for tile in [
+            Rect::new(0.0, 0.0, 400.0, 400.0),
+            Rect::new(98.0, 98.0, 121.0, 121.0),
+            Rect::new(5.0, 5.0, 25.0, 25.0),
+            Rect::new(295.0, 295.0, 315.0, 315.0),
+            Rect::new(345.0, 345.0, 365.0, 365.0),
+            Rect::new(180.0, 180.0, 220.0, 220.0),
+        ] {
+            let got = index.plan(&page, tile).expect("valid index has a plan");
+            let expected = legacy(&page, tile, &expected_bounds);
+            assert_eq!(
+                draws_only(got.clone()),
+                draws_only(expected.clone()),
+                "drawing order at {tile:?}"
+            );
+            // Our plan can omit wholly empty scopes, so it can never ask for
+            // more encoder items than the compatibility path.
+            assert!(got.len() <= expected.len(), "scope budget at {tile:?}");
+        }
+    }
+
+    #[test]
+    fn sparse_plan_keeps_unbounded_and_masks_with_content() {
+        let hairline = Item::Stroke {
+            path: BezPath::new(),
+            paint: Paint::Solid(Color::BLACK),
+            stroke: Stroke::new(0.0),
+            transform: Affine::IDENTITY,
+        };
+        let mask = MaskScene {
+            kind: MaskKind::Alpha,
+            items: vec![fill(Rect::new(0.0, 0.0, 10.0, 10.0))],
+            background: None,
+            transfer: None,
+        };
+        let items = vec![
+            fill(Rect::new(1.0, 1.0, 2.0, 2.0)),
+            fill(Rect::new(300.0, 300.0, 301.0, 301.0)),
+            hairline,
+            Item::PushMask(Box::new(mask)),
+            fill(Rect::new(150.0, 150.0, 160.0, 160.0)),
+            Item::PopMask,
+        ];
+        let page = page(items);
+        let index = SceneIndex::new(&page);
+        let tile = Rect::new(140.0, 140.0, 170.0, 170.0);
+        let got = index.plan(&page, tile).unwrap();
+        let expected = legacy(&page, tile, &page.item_bounds());
+        assert_eq!(draws_only(got), draws_only(expected));
+        assert_eq!(draws_only(index.plan(&page, tile).unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn dense_random_points_match_bounds_path_and_cut_scan_items() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut items = vec![fill(Rect::new(0.0, 0.0, 400.0, 400.0))];
+        for i in 0..1800 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let x = ((seed >> 20) % 390) as f64;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let y = ((seed >> 20) % 390) as f64;
+            let rect = Rect::new(x, y, x + 3.0, y + 3.0);
+            if i % 3 == 0 {
+                items.push(clip(rect));
+                items.push(fill(rect));
+                items.push(Item::PopClip);
+            } else {
+                items.push(fill(rect));
+            }
+        }
+        let page = page(items);
+        let bounds = page.item_bounds();
+        let index = SceneIndex::new(&page);
+        assert_eq!(bounds.len(), page.items.len());
+        for tile in [
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Rect::new(56.0, 78.0, 180.0, 120.0),
+            Rect::new(140.0, 150.0, 175.0, 222.0),
+            Rect::new(320.0, 30.0, 395.0, 370.0),
+        ] {
+            let got = index.plan(&page, tile).unwrap();
+            let expected = legacy(&page, tile, &bounds);
+            assert_eq!(draws_only(got.clone()), draws_only(expected.clone()));
+            assert!(got.len() < page.items.len() / 2, "indexed tile still keeps whole page: {tile:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_scope_uses_compatibility_path() {
+        let page = page(vec![
+            clip(Rect::new(1.0, 1.0, 2.0, 2.0)),
+            fill(Rect::new(1.0, 1.0, 2.0, 2.0)),
+        ]);
+        let index = SceneIndex::new(&page);
+        assert!(!index.is_valid());
+        assert!(index.plan(&page, Rect::new(0.0, 0.0, 400.0, 400.0)).is_none());
+    }
 }

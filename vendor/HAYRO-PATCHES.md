@@ -6,6 +6,16 @@ upgrading the upstream crates. The bridge and downstream regression fixtures are
 part of the contract; replacing the vendor directories alone can restore missing
 text or incorrect compositing while still compiling.
 
+The separately patched `hayro-syntax-0.9.0` (CCITT padding, D81/D82 JBIG2 output
+and globals reuse) and `hayro-jbig2-0.4.0` (D81 packed-row callback plus opt-in
+replay/timing hooks) each have their own `PATCHES.md`. The R6 audit found that
+the CCITT fix and some probe hooks were absent from the older summaries; they
+are now recorded explicitly. R6 (2026-12-22) audited clean 0.10.0/0.6.0 etc.
+sources under `pdf/spike/results/r6-upgrade-20261221/clean-sources`; the upgrade
+was not adopted because it requires the rejected CPU 0.4 line and a large
+correctness patch replay. This file continues to describe the production 0.9
+line retained in the release.
+
 ## Ambiguous embedded TrueType cmap ordering (D49)
 
 - `hayro-font/src/program/cmap.rs` checks format-4 start/end ordering for each

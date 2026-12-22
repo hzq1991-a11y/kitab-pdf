@@ -6,9 +6,9 @@
 //! when rendering a tile).
 
 use crate::image_cache::{ImageCacheContext, ImagePixmapCache};
-use kitab_pdf_scene::{FillRule, GradientKind, Item, PageScene, Paint};
+use kitab_pdf_scene::{FillRule, GradientKind, Item, PageScene, Paint, SceneIndex};
 use std::sync::Arc;
-use vello_cpu::kurbo::{Affine, BezPath};
+use vello_cpu::kurbo::{Affine, BezPath, Rect};
 use vello_cpu::peniko::Color;
 use vello_cpu::{Pixmap, RenderContext, RenderSettings};
 
@@ -100,6 +100,42 @@ pub fn render_with_transform_cached(
     pixmap
 }
 
+/// CPU tile fallback using the same immutable spatial index as the GPU path.
+/// `base` may include a quarter-turn; the query maps two pixels of output
+/// antialias padding back into page space, so rotated and fractional tiles are
+/// bounded conservatively. Unknown/malformed indexes use the old full path.
+pub fn render_with_transform_indexed_cached(
+    page: &Arc<PageScene>,
+    options: &SceneOptions,
+    width: u16,
+    height: u16,
+    base: Affine,
+    cache: Option<&ImagePixmapCache>,
+    index: &SceneIndex,
+) -> Pixmap {
+    let mut pixmap = Pixmap::new(width.max(1), height.max(1));
+    let inverse = base.inverse();
+    let device = Rect::new(-2.0, -2.0, f64::from(width) + 2.0, f64::from(height) + 2.0);
+    let area = inverse.transform_rect_bbox(device);
+    let finite = [area.x0, area.y0, area.x1, area.y1]
+        .iter()
+        .all(|value| value.is_finite());
+    let planned = finite.then(|| index.plan(page, area)).flatten();
+    let scope = cache.map(|cache| ImageCacheContext::new(cache, page));
+    draw_into_with_settings(
+        page,
+        options,
+        width,
+        height,
+        base,
+        pixmap.data_as_u8_slice_mut(),
+        render_settings(page, width, height),
+        scope.as_ref(),
+        planned.as_deref(),
+    );
+    pixmap
+}
+
 /// Pick workers from the work on this render, rather than starting a pool for every tile.
 /// `KITAB_PDF_CPU_THREADS=1` keeps the serial reference path available for profiling.
 fn render_settings(page: &PageScene, width: u16, height: u16) -> RenderSettings {
@@ -133,12 +169,114 @@ fn render_settings(page: &PageScene, width: u16, height: u16) -> RenderSettings 
 struct CachedRenderer {
     context: RenderContext,
     resources: vello_cpu::Resources,
+    idle_since: std::time::Instant,
 }
 
-// vello owns a private pool per context. Reusing one context bounds the process to one
-// full-size pool, even when several UI workers request a large CPU fallback at once.
-// Small pages and tiles bypass this lock entirely. Masks use an explicit serial context.
-static PARALLEL_RENDERER: std::sync::Mutex<Option<CachedRenderer>> = std::sync::Mutex::new(None);
+// vello owns a private worker pool per context. A small fallback pool allows two
+// bounded medium CPU draws to overlap without creating a pool per request. Large
+// output still runs one at a time. Serial and mask contexts stay outside this pool;
+// mask contents are drawn synchronously inside their owning page context.
+const MAX_FALLBACK_CONTEXTS: usize = 2;
+const SECOND_CONTEXT_MAX_PIXELS: u64 = 1_000_000;
+const SECOND_CONTEXT_IDLE_RETENTION: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Default)]
+struct ParallelRenderers {
+    idle: Vec<CachedRenderer>,
+    active: usize,
+}
+
+static PARALLEL_RENDERERS: std::sync::Mutex<ParallelRenderers> =
+    std::sync::Mutex::new(ParallelRenderers {
+        idle: Vec::new(),
+        active: 0,
+    });
+static PARALLEL_RENDERERS_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+struct ActiveRenderer;
+
+impl Drop for ActiveRenderer {
+    fn drop(&mut self) {
+        let mut pool = PARALLEL_RENDERERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.active -= 1;
+        PARALLEL_RENDERERS_CHANGED.notify_all();
+    }
+}
+
+fn renderer_matches(renderer: &CachedRenderer, settings: &RenderSettings) -> bool {
+    let current = renderer.context.render_settings();
+    current.num_threads == settings.num_threads
+        && std::mem::discriminant(&current.level) == std::mem::discriminant(&settings.level)
+}
+
+fn shrink_idle_renderers(pool: &mut ParallelRenderers) {
+    // Keep one hot primary as before. A second context is a burst resource, not
+    // a permanent increase in the process's thread-pool footprint.
+    if pool.idle.len() <= 1 {
+        return;
+    }
+    let newest = pool
+        .idle
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, renderer)| renderer.idle_since)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let mut index = 0;
+    pool.idle.retain(|renderer| {
+        let keep = index == newest
+            || renderer.idle_since.elapsed() < SECOND_CONTEXT_IDLE_RETENTION;
+        index += 1;
+        keep
+    });
+}
+
+fn take_parallel_renderer(
+    width: u16,
+    height: u16,
+    settings: RenderSettings,
+) -> (CachedRenderer, ActiveRenderer) {
+    let pixels = u64::from(width) * u64::from(height);
+    let limit = if pixels <= SECOND_CONTEXT_MAX_PIXELS {
+        MAX_FALLBACK_CONTEXTS
+    } else {
+        1
+    };
+    let mut pool = PARALLEL_RENDERERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        shrink_idle_renderers(&mut pool);
+        if let Some(position) = pool
+            .idle
+            .iter()
+            .position(|renderer| renderer_matches(renderer, &settings))
+        {
+            let renderer = pool.idle.swap_remove(position);
+            pool.active += 1;
+            return (renderer, ActiveRenderer);
+        }
+        if pool.active < limit {
+            // Creating a context can allocate its vello thread pool. Hold the
+            // admission lock so two cold callers cannot create an unbounded set.
+            // Only an incompatible idle context could be present here; drop it
+            // rather than retaining capacity for more than one configuration.
+            pool.idle.clear();
+            let renderer = CachedRenderer {
+                context: RenderContext::new_with(width, height, settings),
+                resources: vello_cpu::Resources::new(),
+                idle_since: std::time::Instant::now(),
+            };
+            pool.active += 1;
+            return (renderer, ActiveRenderer);
+        }
+        pool = PARALLEL_RENDERERS_CHANGED
+            .wait(pool)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
 
 fn with_context(
     width: u16,
@@ -152,21 +290,9 @@ fn with_context(
         paint(&mut context, &mut vello_cpu::Resources::new());
         return;
     }
-    let mut cache = PARALLEL_RENDERER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Take it out while rendering: an unwinding draw cannot leave half-finished state cached.
-    let mut renderer = cache
-        .take()
-        .filter(|renderer| {
-            let current = renderer.context.render_settings();
-            current.num_threads == settings.num_threads
-                && std::mem::discriminant(&current.level) == std::mem::discriminant(&settings.level)
-        })
-        .unwrap_or_else(|| CachedRenderer {
-            context: RenderContext::new_with(width, height, settings),
-            resources: vello_cpu::Resources::new(),
-        });
+    // A context is checked out while rendering: an unwinding draw drops it and
+    // releases its active slot instead of leaving half-finished state cached.
+    let (mut renderer, active) = take_parallel_renderer(width, height, settings);
     renderer.context.reset_and_resize(width, height);
     paint(&mut renderer.context, &mut renderer.resources);
     // The upstream bucketer resets lazily on rasterization and can retain an
@@ -183,7 +309,18 @@ fn with_context(
         renderer.context.reset();
     }
     renderer.resources.clear_images();
-    *cache = Some(renderer);
+    renderer.idle_since = std::time::Instant::now();
+    {
+        let mut pool = PARALLEL_RENDERERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The releasing thread can outlive a waiting caller which created a new
+        // context. Retain at most one configurable idle primary plus one burst.
+        if pool.idle.len() < MAX_FALLBACK_CONTEXTS {
+            pool.idle.push(renderer);
+        }
+    }
+    drop(active);
 }
 
 /// Render with explicit worker/SIMD settings, for reproducible performance and pixel checks.
@@ -209,6 +346,7 @@ pub fn render_into_with_settings(
         buffer,
         settings,
         None,
+        None,
     );
     (width, height)
 }
@@ -223,6 +361,7 @@ fn paint_scene(
     base: Affine,
     resources: &mut vello_cpu::Resources,
     cache: Option<&ImageCacheContext<'_>>,
+    planned: Option<&[&Item]>,
 ) {
     let _ = &resources;
 
@@ -235,14 +374,18 @@ fn paint_scene(
             f64::from(height),
         ));
     }
-    paint_items(ctx, &page.items, width, height, base, cache);
+    if let Some(items) = planned {
+        paint_items(ctx, items.iter().copied(), width, height, base, cache);
+    } else {
+        paint_items(ctx, &page.items, width, height, base, cache);
+    }
 }
 
 /// Paint page-space items without initializing a background. Soft masks use the same
 /// drawing semantics as the page, including clips, images and transparency groups.
-fn paint_items(
+fn paint_items<'a>(
     ctx: &mut RenderContext,
-    items: &[Item],
+    items: impl IntoIterator<Item = &'a Item>,
     width: u16,
     height: u16,
     base: Affine,
@@ -428,6 +571,7 @@ fn draw_into(
         buffer,
         render_settings(page, width, height),
         cache,
+        None,
     );
 }
 
@@ -441,6 +585,7 @@ fn draw_into_with_settings(
     buffer: &mut [u8],
     settings: RenderSettings,
     cache: Option<&ImageCacheContext<'_>>,
+    planned: Option<&[&Item]>,
 ) {
     let needed = usize::from(width) * usize::from(height) * 4;
     assert!(
@@ -453,7 +598,9 @@ fn draw_into_with_settings(
             .iter()
             .any(|item| matches!(item, Item::PushMask(_)));
     with_context(width, height, settings, release_masks, |ctx, resources| {
-        paint_scene(ctx, page, options, width, height, base, resources, cache);
+        paint_scene(
+            ctx, page, options, width, height, base, resources, cache, planned,
+        );
         let pixmap = vello_cpu::PixmapMut::new(width, height, &mut buffer[..needed])
             .expect("validated render target size");
         ctx.render(pixmap, resources);
@@ -692,4 +839,82 @@ fn draw_image(
     set_fill_rule(ctx, FillRule::NonZero);
     ctx.fill_path(&quad);
     ctx.reset_paint_transform();
+}
+
+#[cfg(test)]
+mod fallback_pool_tests {
+    use super::*;
+    use std::sync::mpsc;
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn settings() -> RenderSettings {
+        RenderSettings {
+            num_threads: 4,
+            ..RenderSettings::default()
+        }
+    }
+
+    fn paint(_: &mut RenderContext, _: &mut vello_cpu::Resources) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn two_medium_contexts_overlap_then_expire_the_burst_slot() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (entered, arrivals) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let entered = entered.clone();
+                scope.spawn(move || {
+                    with_context(800, 1000, settings(), false, |ctx, resources| {
+                        entered.send(()).unwrap();
+                        paint(ctx, resources);
+                    });
+                });
+            }
+            drop(entered);
+            for index in 0..2 {
+                arrivals
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap_or_else(|_| panic!("context {index} did not enter concurrently"));
+            }
+        });
+        {
+            let pool = PARALLEL_RENDERERS.lock().unwrap();
+            assert_eq!(pool.active, 0);
+            assert_eq!(pool.idle.len(), 2, "burst high-water is two contexts");
+        }
+        std::thread::sleep(SECOND_CONTEXT_IDLE_RETENTION + std::time::Duration::from_millis(100));
+        with_context(800, 1000, settings(), false, |_, _| {
+            let pool = PARALLEL_RENDERERS.lock().unwrap();
+            assert_eq!(pool.active, 1);
+            assert_eq!(pool.idle.len(), 0, "expired idle burst context was dropped");
+        });
+        {
+            let pool = PARALLEL_RENDERERS.lock().unwrap();
+            assert_eq!(pool.active, 0);
+            assert_eq!(pool.idle.len(), 1, "one hot context remains reusable");
+        }
+    }
+
+    #[test]
+    fn large_output_stays_exclusive_even_with_an_idle_primary() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (entered, arrivals) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let entered = entered.clone();
+                scope.spawn(move || {
+                    with_context(1600, 1200, settings(), false, |ctx, resources| {
+                        entered.send(()).unwrap();
+                        paint(ctx, resources);
+                    });
+                });
+            }
+            drop(entered);
+            assert!(arrivals.recv_timeout(std::time::Duration::from_millis(400)).is_ok());
+            assert!(arrivals.recv_timeout(std::time::Duration::from_millis(40)).is_err(),
+                "the second large context must wait for the first to finish");
+        });
+    }
 }
