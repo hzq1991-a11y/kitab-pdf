@@ -22,7 +22,7 @@ use kitab_render_cpu::native::{SceneOptions, render_into_cached, render_with_tra
 use kitab_ui::engine::{
     DocEngine, DocHandle, ExportKind, Exported, PageOp, SignRequest, TrustedCert, Wanted,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1685,6 +1685,9 @@ pub struct RoutingEngine<F: DocEngine> {
     owners: Mutex<HashMap<DocHandle, Owner>>,
     /// Fallback handles, opened on demand the first time a PDF page needs them.
     fallback_docs: Mutex<HashMap<DocHandle, FallbackDoc>>,
+    /// PDFs opened with "keep files unlocked": their on-demand fallback handles
+    /// must also parse a released byte snapshot rather than hold the file.
+    released_docs: Mutex<HashSet<DocHandle>>,
 }
 
 impl<F: DocEngine> RoutingEngine<F> {
@@ -1695,6 +1698,7 @@ impl<F: DocEngine> RoutingEngine<F> {
             fallback,
             owners: Mutex::new(HashMap::new()),
             fallback_docs: Mutex::new(HashMap::new()),
+            released_docs: Mutex::new(HashSet::new()),
         }
     }
 
@@ -1720,10 +1724,22 @@ impl<F: DocEngine> RoutingEngine<F> {
         if let Some(entry) = docs.get(&doc) {
             return Some(entry.handle);
         }
-        let (handle, _info) = self
-            .fallback
-            .open(&document.path, document.password.as_deref())
-            .ok()?;
+        let released = self
+            .released_docs
+            .lock()
+            .ok()
+            .is_some_and(|docs| docs.contains(&doc));
+        let opened = if released {
+            self.fallback.open_styled_released(
+                &document.path,
+                document.password.as_deref(),
+                kitab_core::BookStyle::DEFAULT,
+                true,
+            )
+        } else {
+            self.fallback.open(&document.path, document.password.as_deref())
+        };
+        let (handle, _info) = opened.ok()?;
         if document.closed.load(Ordering::Acquire) {
             drop(docs);
             self.fallback.close(handle);
@@ -2249,6 +2265,33 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
         Ok((handle, info))
     }
 
+    fn open_styled_released(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        style: kitab_core::BookStyle,
+        release_file: bool,
+    ) -> Result<(DocHandle, DocInfo), OpenError> {
+        if is_pdf_path(path) {
+            // The scene engine already reads a PDF into memory. Remember the
+            // choice so a lazily opened MuPDF fallback uses a released snapshot
+            // for form pages while the rest of the document stays on hayro/GPU.
+            let result = self.open(path, password)?;
+            if release_file && let Ok(mut docs) = self.released_docs.lock() {
+                docs.insert(result.0);
+            }
+            return Ok(result);
+        }
+        let (handle, info) = self.fallback.open_styled_released(
+            path,
+            password,
+            style,
+            release_file,
+        )?;
+        self.remember(handle, Owner::Fallback);
+        Ok((handle, info))
+    }
+
     fn page_tool(
         &self,
         src: &Path,
@@ -2361,6 +2404,9 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
             let pdf_handle = Self::strip_pdf_bit(doc);
             self.pdf.close(pdf_handle);
             self.close_fallback_doc(pdf_handle);
+            if let Ok(mut docs) = self.released_docs.lock() {
+                docs.remove(&doc);
+            }
         } else {
             self.fallback.close(doc);
         }

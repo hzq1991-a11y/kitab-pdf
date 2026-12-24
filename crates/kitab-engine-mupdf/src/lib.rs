@@ -104,6 +104,26 @@ impl DocEngine for MupdfEngine {
         Ok((handle, info))
     }
 
+    fn open_styled_released(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        style: kitab_core::BookStyle,
+        release_file: bool,
+    ) -> Result<(DocHandle, DocInfo), OpenError> {
+        let layout = BookLayout {
+            style,
+            ..BookLayout::DEFAULT
+        };
+        let (doc, info) = if release_file {
+            self.inner.open_released(path, password, layout)?
+        } else {
+            self.inner.open_with(path, password, layout)?
+        };
+        let handle = self.handle_for(doc);
+        Ok((handle, info))
+    }
+
     fn render(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String> {
         self.render_page(doc, req)
     }
