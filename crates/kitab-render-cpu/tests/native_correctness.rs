@@ -72,7 +72,7 @@ fn glyphs_use_nonzero_winding_on_pages_and_inside_masks() {
         let items = vec![
             dirty_fill_rule(FillRule::EvenOdd),
             Item::Glyph {
-                outline: outline.clone(),
+                outline: std::sync::Arc::new(outline.clone()),
                 transform: Affine::translate((24.0, 24.0)) * Affine::scale(2.0),
                 paint: black(),
             },
@@ -216,7 +216,7 @@ fn glyph_and_stroke_paints_stay_in_page_coordinates() {
             (
                 glyph.clone(),
                 Item::Glyph {
-                    outline: glyph.clone(),
+                    outline: std::sync::Arc::new(glyph.clone()),
                     transform,
                     paint: paint.clone(),
                 },

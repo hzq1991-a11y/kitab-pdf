@@ -13,6 +13,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
 static RESOLVER: LazyLock<FontResolverFn> = LazyLock::new(|| Arc::new(resolve_font));
+/// One shared resolver identity per process: a fresh `Arc` per page would defeat
+/// the parsed-font cache's resolver-identity component and re-parse every font.
+static CMAP_RESOLVER: LazyLock<hayro::hayro_interpret::CMapResolverFn> =
+    LazyLock::new(|| Arc::new(hayro::hayro_interpret::hayro_cmap::load_embedded));
 static SYSTEM_FONTS: LazyLock<SystemFonts> = LazyLock::new(SystemFonts::new);
 
 type ResolvedFont = (FontData, u32);
@@ -21,6 +25,7 @@ type ResolvedFont = (FontData, u32);
 pub(crate) fn interpreter_settings() -> InterpreterSettings {
     InterpreterSettings {
         font_resolver: RESOLVER.clone(),
+        cmap_resolver: CMAP_RESOLVER.clone(),
         ..InterpreterSettings::default()
     }
 }

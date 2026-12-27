@@ -64,8 +64,8 @@ impl ImageBlobCache {
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .map_or(DEFAULT_BUDGET, |mib| mib.saturating_mul(1024 * 1024));
-        let reuse_tiles = std::env::var("KITAB_PDF_GPU_TILE_BLOB_REUSE")
-            .map_or(true, |value| value != "0");
+        let reuse_tiles =
+            std::env::var("KITAB_PDF_GPU_TILE_BLOB_REUSE").map_or(true, |value| value != "0");
         Self {
             budget: if enabled { budget } else { 0 },
             reuse_tiles: reuse_tiles && enabled,
@@ -80,12 +80,24 @@ impl ImageBlobCache {
 
     /// Retained bytes and entries, for probes.
     pub fn stats(&self) -> (usize, usize) {
-        let state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         (state.bytes, state.entries.len())
     }
 
-    fn lookup(&self, key: Key, scene: &Arc<PageScene>, width: u32, height: u32) -> Option<Blob<u8>> {
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+    fn lookup(
+        &self,
+        key: Key,
+        scene: &Arc<PageScene>,
+        width: u32,
+        height: u32,
+    ) -> Option<Blob<u8>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let entry = state.entries.get(&key)?;
         let alive = entry
             .scene
@@ -100,7 +112,10 @@ impl ImageBlobCache {
     }
 
     fn store(&self, key: Key, scene: &Arc<PageScene>, width: u32, height: u32, blob: Blob<u8>) {
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let bytes = blob.len();
         if bytes > self.budget {
             return;
@@ -110,13 +125,25 @@ impl ImageBlobCache {
         }
         state.order.push_back(key);
         state.bytes += bytes;
-        state.entries.insert(key, Entry { scene: Arc::downgrade(scene), width, height, blob });
+        state.entries.insert(
+            key,
+            Entry {
+                scene: Arc::downgrade(scene),
+                width,
+                height,
+                blob,
+            },
+        );
         // Dead scenes hold bytes the budget must not keep.
-        state.entries.retain(|_, entry| entry.scene.strong_count() > 0);
+        state
+            .entries
+            .retain(|_, entry| entry.scene.strong_count() > 0);
         state.prune_order();
         state.bytes = state.entries.values().map(|entry| entry.blob.len()).sum();
         while state.bytes > self.budget {
-            let Some(oldest) = state.order.pop_front() else { break };
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
             if let Some(entry) = state.entries.remove(&oldest) {
                 state.bytes = state.bytes.saturating_sub(entry.blob.len());
             }
@@ -146,7 +173,12 @@ pub struct ScenePayloads<'a> {
 
 impl ImagePayloads for ScenePayloads<'_> {
     fn cached_blob(&self, width: u32, height: u32, rgba: &[u8]) -> Option<Blob<u8>> {
-        if !self.cache.reuse_tiles || self.cache.budget == 0 || rgba.is_empty() || width == 0 || height == 0 {
+        if !self.cache.reuse_tiles
+            || self.cache.budget == 0
+            || rgba.is_empty()
+            || width == 0
+            || height == 0
+        {
             return None;
         }
         let key = Key {
@@ -185,7 +217,8 @@ impl ImagePayloads for ScenePayloads<'_> {
         let blob = Blob::from(rgba.to_vec());
         #[cfg(feature = "copy-metrics")]
         crate::copy_metrics::copied(started, blob.len(), false, true);
-        self.cache.store(key, self.scene, width, height, blob.clone());
+        self.cache
+            .store(key, self.scene, width, height, blob.clone());
         blob
     }
 }
@@ -200,7 +233,12 @@ mod tests {
         Arc::new(PageScene {
             width: width as f32,
             height: height as f32,
-            items: vec![Item::Image { width, height, rgba, matrix: [1., 0., 0., 1., 0., 0.] }],
+            items: vec![Item::Image {
+                width,
+                height,
+                rgba,
+                matrix: [1., 0., 0., 1., 0., 0.],
+            }],
         })
     }
 
@@ -212,7 +250,11 @@ mod tests {
     }
 
     fn cache_with(budget: usize) -> ImageBlobCache {
-        ImageBlobCache { budget, reuse_tiles: true, state: Mutex::new(State::default()) }
+        ImageBlobCache {
+            budget,
+            reuse_tiles: true,
+            state: Mutex::new(State::default()),
+        }
     }
 
     #[test]
@@ -223,12 +265,20 @@ mod tests {
         let source = cache.for_scene(&scene);
         let first = source.blob(16, 16, rgba);
         let second = source.blob(16, 16, rgba);
-        assert_eq!(first.id(), second.id(), "the same image must share one blob");
+        assert_eq!(
+            first.id(),
+            second.id(),
+            "the same image must share one blob"
+        );
         drop(scene);
         let replacement = page(16, 16);
         let source = cache.for_scene(&replacement);
         let third = source.blob(16, 16, bytes_of(&replacement));
-        assert_ne!(first.id(), third.id(), "a new scene must copy its own bytes");
+        assert_ne!(
+            first.id(),
+            third.id(),
+            "a new scene must copy its own bytes"
+        );
     }
 
     #[test]
@@ -244,7 +294,11 @@ mod tests {
         let source = cache.for_scene(&big);
         let oversized = source.blob(64, 64, bytes_of(&big));
         assert!(oversized.len() > 4096);
-        assert_eq!(cache.stats(), (1024, 1), "an entry over budget is not retained");
+        assert_eq!(
+            cache.stats(),
+            (1024, 1),
+            "an entry over budget is not retained"
+        );
     }
 
     #[test]
@@ -255,10 +309,18 @@ mod tests {
         assert!(source.cached_blob(16, 16, bytes_of(&scene)).is_none());
         assert_eq!(cache.stats(), (0, 0));
         let blob = source.blob(16, 16, bytes_of(&scene));
-        assert_eq!(source.cached_blob(16, 16, bytes_of(&scene)).unwrap().id(), blob.id());
+        assert_eq!(
+            source.cached_blob(16, 16, bytes_of(&scene)).unwrap().id(),
+            blob.id()
+        );
         assert!(source.cached_blob(8, 32, bytes_of(&scene)).is_none());
         let replacement = page(16, 16);
-        assert!(cache.for_scene(&replacement).cached_blob(16, 16, bytes_of(&replacement)).is_none());
+        assert!(
+            cache
+                .for_scene(&replacement)
+                .cached_blob(16, 16, bytes_of(&replacement))
+                .is_none()
+        );
         assert_eq!(cache.stats(), (1024, 1));
     }
 

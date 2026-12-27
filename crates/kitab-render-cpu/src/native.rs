@@ -100,6 +100,37 @@ pub fn render_with_transform_cached(
     pixmap
 }
 
+/// Cooperative form of [`render_with_transform_cached`]: the request can leave
+/// while waiting for a vello render context, before allocating or painting a tile.
+pub fn render_with_transform_cached_when(
+    page: &Arc<PageScene>,
+    options: &SceneOptions,
+    width: u16,
+    height: u16,
+    base: Affine,
+    cache: Option<&ImagePixmapCache>,
+    wanted: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Option<Pixmap> {
+    if wanted.is_some_and(|wanted| !wanted()) {
+        return None;
+    }
+    let mut pixmap = Pixmap::new(width.max(1), height.max(1));
+    let scope = cache.map(|cache| ImageCacheContext::new(cache, page));
+    if !draw_into_when(
+        page,
+        options,
+        width,
+        height,
+        base,
+        pixmap.data_as_u8_slice_mut(),
+        scope.as_ref(),
+        wanted,
+    ) {
+        return None;
+    }
+    Some(pixmap)
+}
+
 /// CPU tile fallback using the same immutable spatial index as the GPU path.
 /// `base` may include a quarter-turn; the query maps two pixels of output
 /// antialias padding back into page space, so rotated and fractional tiles are
@@ -113,6 +144,28 @@ pub fn render_with_transform_indexed_cached(
     cache: Option<&ImagePixmapCache>,
     index: &SceneIndex,
 ) -> Pixmap {
+    render_with_transform_indexed_cached_when(
+        page, options, width, height, base, cache, index, None,
+    )
+    .expect("an uncancelled render always produces a pixmap")
+}
+
+/// Indexed tile entry point with cooperative cancellation while waiting for a
+/// render context. Once admitted, the vello draw still completes normally.
+#[allow(clippy::too_many_arguments)]
+pub fn render_with_transform_indexed_cached_when(
+    page: &Arc<PageScene>,
+    options: &SceneOptions,
+    width: u16,
+    height: u16,
+    base: Affine,
+    cache: Option<&ImagePixmapCache>,
+    index: &SceneIndex,
+    wanted: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Option<Pixmap> {
+    if wanted.is_some_and(|wanted| !wanted()) {
+        return None;
+    }
     let mut pixmap = Pixmap::new(width.max(1), height.max(1));
     let inverse = base.inverse();
     let device = Rect::new(-2.0, -2.0, f64::from(width) + 2.0, f64::from(height) + 2.0);
@@ -121,24 +174,41 @@ pub fn render_with_transform_indexed_cached(
         .iter()
         .all(|value| value.is_finite());
     let planned = finite.then(|| index.plan(page, area)).flatten();
+    // The page can contain >100,000 items while an indexed 512px tile plans
+    // only the subset that intersects it. Pick workers from the work this
+    // tile will actually paint, not from the whole page.
+    let effective_items = planned
+        .as_ref()
+        .map_or(page.items.len(), |items| items.len());
+    let settings = render_settings_for_work(effective_items, width, height, true);
     let scope = cache.map(|cache| ImageCacheContext::new(cache, page));
-    draw_into_with_settings(
+    let painted = draw_into_with_settings(
         page,
         options,
         width,
         height,
         base,
         pixmap.data_as_u8_slice_mut(),
-        render_settings(page, width, height),
+        settings,
         scope.as_ref(),
         planned.as_deref(),
+        wanted,
     );
-    pixmap
+    painted.then_some(pixmap)
 }
 
 /// Pick workers from the work on this render, rather than starting a pool for every tile.
 /// `KITAB_PDF_CPU_THREADS=1` keeps the serial reference path available for profiling.
 fn render_settings(page: &PageScene, width: u16, height: u16) -> RenderSettings {
+    render_settings_for_work(page.items.len(), width, height, false)
+}
+
+fn render_settings_for_work(
+    items: usize,
+    width: u16,
+    height: u16,
+    indexed_tile: bool,
+) -> RenderSettings {
     let available = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(255);
@@ -146,10 +216,19 @@ fn render_settings(page: &PageScene, width: u16, height: u16) -> RenderSettings 
         .ok()
         .and_then(|value| value.parse::<usize>().ok());
     let pixels = u64::from(width) * u64::from(height);
-    // Four workers beat 8/12/24 on the measured 8P+16E host. Huge item lists
-    // with few output pixels are scene-bound and became slower with a pool.
-    let useful_parallelism = page.items.len() < 100_000
-        && (pixels >= 1_000_000 || (pixels >= 400_000 && page.items.len() >= 512));
+    // Four workers beat 8/12/24 on the measured 8P+16E host. Very large item
+    // lists with few output pixels are scene-bound and became slower with a
+    // pool: the historical 232,951-item ZZZ4 page at 484,704 pixels was 282 ms
+    // serial vs 358 ms with four workers (2.08 px/item). The current 101,149-
+    // item page at the same resolution is 210 ms serial vs about 170 ms with
+    // four workers at 1.0x (4.79 px/item), and about 27-29 ms at scales >= 1.31.
+    // Keep the guard only below four output pixels per item instead of
+    // rejecting every list with 100,000 items.
+    let useful_parallelism = if indexed_tile {
+        useful_tile_parallelism(items, pixels)
+    } else {
+        useful_parallelism(items, pixels)
+    };
     let workers = requested.map_or_else(
         || {
             if useful_parallelism {
@@ -163,6 +242,61 @@ fn render_settings(page: &PageScene, width: u16, height: u16) -> RenderSettings 
     RenderSettings {
         num_threads: if workers > 1 { workers as u16 } else { 0 },
         ..RenderSettings::default()
+    }
+}
+
+fn useful_parallelism(items: usize, pixels: u64) -> bool {
+    let enough_work = pixels >= 1_000_000 || (pixels >= 400_000 && items >= 512);
+    enough_work && (items < 100_000 || pixels >= (items as u64).saturating_mul(4))
+}
+
+/// Indexed 512px tiles have 262,144 pixels, below the whole-page work floor,
+/// but their planned item list is usually much smaller than the page. Measured
+/// on ZZZ4 p7: a 96,736-item tile was 69.5 ms serial vs 27.1 ms with four
+/// workers; 932 items 1.39 vs 1.09 ms; 365 items regressed 0.80 -> 0.90 ms,
+/// and tiles under 100 items regressed 0.65 -> 0.96 ms. Keep the same
+/// 512-item and 200k-pixel floors, and cap at 100k effective items.
+fn useful_tile_parallelism(items: usize, pixels: u64) -> bool {
+    pixels >= 200_000 && items >= 512 && items < 100_000
+}
+
+#[cfg(test)]
+mod thread_policy_tests {
+    use super::{useful_parallelism, useful_tile_parallelism};
+
+    #[test]
+    fn huge_item_lists_need_enough_pixels_per_item() {
+        // Historical dense list (232,951 items / 484,704 pixels): serial won.
+        assert!(!useful_parallelism(232_951, 484_704));
+        // Current ZZZ4 page 7 (101,149 items): parallel pays from 1x upward.
+        assert!(useful_parallelism(101_149, 484_704));
+        assert!(useful_parallelism(101_149, 832_476));
+        assert!(useful_parallelism(101_149, 1_938_816));
+        assert!(!useful_parallelism(101_149, 399_999));
+    }
+
+    #[test]
+    fn smaller_and_sparse_pages_keep_the_existing_rules() {
+        assert!(useful_parallelism(1_825, 500_990));
+        assert!(!useful_parallelism(500, 400_000));
+        assert!(useful_parallelism(50, 8_034_080));
+        assert!(useful_parallelism(100_000, 400_000));
+        assert!(!useful_parallelism(100_000, 399_999));
+        assert!(useful_parallelism(99_999, 400_000));
+        assert!(!useful_parallelism(250_000, 999_999));
+        assert!(useful_parallelism(250_000, 1_000_000));
+    }
+
+    #[test]
+    fn indexed_tiles_use_their_effective_item_count() {
+        // ZZZ4 p7 512px tiles at 262,144 output pixels.
+        assert!(useful_tile_parallelism(96_736, 262_144));
+        assert!(useful_tile_parallelism(932, 262_144));
+        assert!(!useful_tile_parallelism(365, 262_144));
+        assert!(!useful_tile_parallelism(64, 262_144));
+        assert!(!useful_tile_parallelism(512, 199_999));
+        assert!(useful_tile_parallelism(512, 200_000));
+        assert!(!useful_tile_parallelism(100_000, 262_144));
     }
 }
 
@@ -226,8 +360,7 @@ fn shrink_idle_renderers(pool: &mut ParallelRenderers) {
         .unwrap_or(0);
     let mut index = 0;
     pool.idle.retain(|renderer| {
-        let keep = index == newest
-            || renderer.idle_since.elapsed() < SECOND_CONTEXT_IDLE_RETENTION;
+        let keep = index == newest || renderer.idle_since.elapsed() < SECOND_CONTEXT_IDLE_RETENTION;
         index += 1;
         keep
     });
@@ -237,7 +370,8 @@ fn take_parallel_renderer(
     width: u16,
     height: u16,
     settings: RenderSettings,
-) -> (CachedRenderer, ActiveRenderer) {
+    wanted: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Option<(CachedRenderer, ActiveRenderer)> {
     let pixels = u64::from(width) * u64::from(height);
     let limit = if pixels <= SECOND_CONTEXT_MAX_PIXELS {
         MAX_FALLBACK_CONTEXTS
@@ -248,6 +382,9 @@ fn take_parallel_renderer(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
+        if wanted.is_some_and(|wanted| !wanted()) {
+            return None;
+        }
         shrink_idle_renderers(&mut pool);
         if let Some(position) = pool
             .idle
@@ -256,7 +393,7 @@ fn take_parallel_renderer(
         {
             let renderer = pool.idle.swap_remove(position);
             pool.active += 1;
-            return (renderer, ActiveRenderer);
+            return Some((renderer, ActiveRenderer));
         }
         if pool.active < limit {
             // Creating a context can allocate its vello thread pool. Hold the
@@ -270,7 +407,21 @@ fn take_parallel_renderer(
                 idle_since: std::time::Instant::now(),
             };
             pool.active += 1;
-            return (renderer, ActiveRenderer);
+            return Some((renderer, ActiveRenderer));
+        }
+        if let Some(wanted) = wanted {
+            // A cancelled request must not sit in this queue ahead of a visible
+            // fallback. Vello has no cancellation token once painting starts, so
+            // the useful boundary is admission: poll, leave immediately, and let
+            // the next live request take the slot.
+            pool = PARALLEL_RENDERERS_CHANGED
+                .wait_timeout(pool, std::time::Duration::from_millis(2))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+            if !wanted() {
+                return None;
+            }
+            continue;
         }
         pool = PARALLEL_RENDERERS_CHANGED
             .wait(pool)
@@ -283,16 +434,23 @@ fn with_context(
     height: u16,
     settings: RenderSettings,
     release_masks: bool,
+    wanted: Option<&(dyn Fn() -> bool + Sync)>,
     paint: impl FnOnce(&mut RenderContext, &mut vello_cpu::Resources),
-) {
+) -> bool {
+    if wanted.is_some_and(|wanted| !wanted()) {
+        return false;
+    }
     if settings.num_threads == 0 {
         let mut context = RenderContext::new_with(width, height, settings);
         paint(&mut context, &mut vello_cpu::Resources::new());
-        return;
+        return true;
     }
     // A context is checked out while rendering: an unwinding draw drops it and
     // releases its active slot instead of leaving half-finished state cached.
-    let (mut renderer, active) = take_parallel_renderer(width, height, settings);
+    let Some((mut renderer, active)) = take_parallel_renderer(width, height, settings, wanted)
+    else {
+        return false;
+    };
     renderer.context.reset_and_resize(width, height);
     paint(&mut renderer.context, &mut renderer.resources);
     // The upstream bucketer resets lazily on rasterization and can retain an
@@ -321,6 +479,7 @@ fn with_context(
         }
     }
     drop(active);
+    true
 }
 
 /// Render with explicit worker/SIMD settings, for reproducible performance and pixel checks.
@@ -345,6 +504,7 @@ pub fn render_into_with_settings(
         Affine::scale(options.scale),
         buffer,
         settings,
+        None,
         None,
         None,
     );
@@ -518,6 +678,23 @@ pub fn render_into_cached(
     buffer: &mut [u8],
     cache: &ImagePixmapCache,
 ) -> (u16, u16) {
+    render_into_cached_when(page, options, buffer, cache, None)
+        .expect("an uncancelled render always produces a bitmap")
+}
+
+/// Whole-page entry point with cooperative cancellation while waiting for a
+/// parallel vello context. Returns `None` if the request was cancelled before
+/// painting started; the caller must discard the buffer.
+pub fn render_into_cached_when(
+    page: &Arc<PageScene>,
+    options: &SceneOptions,
+    buffer: &mut [u8],
+    cache: &ImagePixmapCache,
+    wanted: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Option<(u16, u16)> {
+    if wanted.is_some_and(|wanted| !wanted()) {
+        return None;
+    }
     let width = (f64::from(page.width) * options.scale)
         .round()
         .clamp(1.0, 65_535.0) as u16;
@@ -525,7 +702,7 @@ pub fn render_into_cached(
         .round()
         .clamp(1.0, 65_535.0) as u16;
     let scope = ImageCacheContext::new(cache, page);
-    draw_into(
+    if !draw_into_when(
         page,
         options,
         width,
@@ -533,8 +710,11 @@ pub fn render_into_cached(
         Affine::scale(options.scale),
         buffer,
         Some(&scope),
-    );
-    (width, height)
+        wanted,
+    ) {
+        return None;
+    }
+    Some((width, height))
 }
 
 /// Render a region (a tile) into a caller-owned buffer of the region's size.
@@ -562,6 +742,19 @@ fn draw_into(
     buffer: &mut [u8],
     cache: Option<&ImageCacheContext<'_>>,
 ) {
+    let _ = draw_into_when(page, options, width, height, base, buffer, cache, None);
+}
+
+fn draw_into_when(
+    page: &PageScene,
+    options: &SceneOptions,
+    width: u16,
+    height: u16,
+    base: Affine,
+    buffer: &mut [u8],
+    cache: Option<&ImageCacheContext<'_>>,
+    wanted: Option<&(dyn Fn() -> bool + Sync)>,
+) -> bool {
     draw_into_with_settings(
         page,
         options,
@@ -572,7 +765,8 @@ fn draw_into(
         render_settings(page, width, height),
         cache,
         None,
-    );
+        wanted,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -586,7 +780,8 @@ fn draw_into_with_settings(
     settings: RenderSettings,
     cache: Option<&ImageCacheContext<'_>>,
     planned: Option<&[&Item]>,
-) {
+    wanted: Option<&(dyn Fn() -> bool + Sync)>,
+) -> bool {
     let needed = usize::from(width) * usize::from(height) * 4;
     assert!(
         buffer.len() >= needed,
@@ -597,14 +792,21 @@ fn draw_into_with_settings(
             .items
             .iter()
             .any(|item| matches!(item, Item::PushMask(_)));
-    with_context(width, height, settings, release_masks, |ctx, resources| {
-        paint_scene(
-            ctx, page, options, width, height, base, resources, cache, planned,
-        );
-        let pixmap = vello_cpu::PixmapMut::new(width, height, &mut buffer[..needed])
-            .expect("validated render target size");
-        ctx.render(pixmap, resources);
-    });
+    with_context(
+        width,
+        height,
+        settings,
+        release_masks,
+        wanted,
+        |ctx, resources| {
+            paint_scene(
+                ctx, page, options, width, height, base, resources, cache, planned,
+            );
+            let pixmap = vello_cpu::PixmapMut::new(width, height, &mut buffer[..needed])
+                .expect("validated render target size");
+            ctx.render(pixmap, resources);
+        },
+    )
 }
 
 /// Rasterize a soft mask into device-space coverage.
@@ -860,13 +1062,15 @@ mod fallback_pool_tests {
 
     #[test]
     fn two_medium_contexts_overlap_then_expire_the_burst_slot() {
-        let _serial = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serial = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (entered, arrivals) = mpsc::channel();
         std::thread::scope(|scope| {
             for _ in 0..2 {
                 let entered = entered.clone();
                 scope.spawn(move || {
-                    with_context(800, 1000, settings(), false, |ctx, resources| {
+                    with_context(800, 1000, settings(), false, None, |ctx, resources| {
                         entered.send(()).unwrap();
                         paint(ctx, resources);
                     });
@@ -885,7 +1089,7 @@ mod fallback_pool_tests {
             assert_eq!(pool.idle.len(), 2, "burst high-water is two contexts");
         }
         std::thread::sleep(SECOND_CONTEXT_IDLE_RETENTION + std::time::Duration::from_millis(100));
-        with_context(800, 1000, settings(), false, |_, _| {
+        with_context(800, 1000, settings(), false, None, |_, _| {
             let pool = PARALLEL_RENDERERS.lock().unwrap();
             assert_eq!(pool.active, 1);
             assert_eq!(pool.idle.len(), 0, "expired idle burst context was dropped");
@@ -899,22 +1103,72 @@ mod fallback_pool_tests {
 
     #[test]
     fn large_output_stays_exclusive_even_with_an_idle_primary() {
-        let _serial = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serial = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (entered, arrivals) = mpsc::channel();
         std::thread::scope(|scope| {
             for _ in 0..2 {
                 let entered = entered.clone();
                 scope.spawn(move || {
-                    with_context(1600, 1200, settings(), false, |ctx, resources| {
+                    with_context(1600, 1200, settings(), false, None, |ctx, resources| {
                         entered.send(()).unwrap();
                         paint(ctx, resources);
                     });
                 });
             }
             drop(entered);
-            assert!(arrivals.recv_timeout(std::time::Duration::from_millis(400)).is_ok());
-            assert!(arrivals.recv_timeout(std::time::Duration::from_millis(40)).is_err(),
-                "the second large context must wait for the first to finish");
+            assert!(
+                arrivals
+                    .recv_timeout(std::time::Duration::from_millis(400))
+                    .is_ok()
+            );
+            assert!(
+                arrivals
+                    .recv_timeout(std::time::Duration::from_millis(40))
+                    .is_err(),
+                "the second large context must wait for the first to finish"
+            );
         });
+    }
+
+    #[test]
+    fn cancelled_waiter_leaves_the_pool_queue_without_painting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _serial = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A >1M-pixel draw has a single slot. Hold it so the next caller must wait.
+        let held = take_parallel_renderer(1600, 1200, settings(), None)
+            .expect("the exclusive slot is available");
+        let admitted = Arc::new(AtomicBool::new(true));
+        let wanted = Arc::clone(&admitted);
+        let (entered, arrivals) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let check = move || wanted.load(Ordering::Relaxed);
+            let painted = with_context(1600, 1200, settings(), false, Some(&check), |_, _| {
+                entered.send(()).unwrap();
+            });
+            painted
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(arrivals.try_recv().is_err(), "the waiter must stay queued");
+        let cancelled_at = std::time::Instant::now();
+        admitted.store(false, Ordering::Relaxed);
+        let painted = waiter.join().unwrap();
+        assert!(
+            cancelled_at.elapsed() < std::time::Duration::from_millis(250),
+            "a cancelled waiter should leave the pool queue promptly"
+        );
+        assert!(
+            !painted,
+            "a cancelled waiter must not enter the paint closure"
+        );
+        assert!(
+            arrivals.try_recv().is_err(),
+            "the cancelled waiter must not paint after admission was withdrawn"
+        );
+        drop(held);
     }
 }

@@ -285,7 +285,8 @@ fn area_scan_tiles_match_whole_page_and_preserve_the_mean() {
         (18, 0, 14, 16),
         (3, 5, 19, 7),
     ] {
-        let tile = render_tile_bitmap(&filtered, 0.25, 0, TilePx { x, y, w, h }, &cache, None).unwrap();
+        let tile =
+            render_tile_bitmap(&filtered, 0.25, 0, TilePx { x, y, w, h }, &cache, None).unwrap();
         for row in 0..h {
             for col in 0..w {
                 assert_eq!(pixel(&tile, col, row), pixel(&whole, x + col, y + row));

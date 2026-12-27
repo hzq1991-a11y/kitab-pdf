@@ -111,3 +111,33 @@ fallbacks cannot hide an incorrect PageScene.
 
 `spike/validate_d46.mjs` in the parent PDF project captures the full product,
 UI/core, HEP, tool, and example gates, then builds the portable application.
+
+## Cross-page decoded streams and parsed outline fonts (D114)
+
+- `hayro-syntax/src/xref.rs` owns a document-scoped decoded-stream LRU
+  (`DecodedStreamCache`, 16 MiB budget, 4096 entries, 4 MiB maximum entry). Keys include the
+  object number and generation. `Stream::decoded_data` consults it after the
+  existing image-filter rejection and only when decoding owns its bytes; empty
+  results are not cached. A hit returns the same bytes as a new decode. The LRU
+  order is refreshed on hits; stale queue records are compacted once they
+  outnumber live entries and discarded during eviction. `Pdf::new_with_password`
+  assigns a process-unique `instance_id`.
+- `hayro-font` caches fully parsed Type1/TrueType/Type0 outline fonts in a
+  process-wide LRU (`ParsedFontCache`, 48 MiB and 512 entries, 24 MiB maximum
+  entry). The key is the document instance id plus the font dict's identity,
+  font-resolver pointer, and CMap-resolver pointer. Type3 fonts are never cached
+  because they borrow their parent interpreter context. Owned font internals use
+  `Arc`/`Mutex` rather than `Rc`/`RefCell`; fallback lookups never hold a lock
+  across a resolver call. `FontCache::new` keeps the local-only behavior;
+  `new_for_document` enables sharing across interpreter instances. The use
+  queue is bounded/compacted on heavy hits and releasing a closed document drops
+  both its entries and stale queue records.
+- `kitab-pdf-scene` creates interpreter caches with the PDF document id and uses
+  process-static font/CMap resolvers in `interpreter_settings` so resolver
+  identity stays stable across pages. `kitab-engine-pdf::Doc::drop` releases that
+  document's parsed fonts. `parsed_font_cache_stats`, `glyph_cache_stats`, and
+  their clear/release helpers back the D114 probe and regression tests.
+- Both caches are performance-only: scene items, skipped operators, and
+  diagnostics must match cold compiles. The GPU probe and scene tests
+  `glyph_outline_cache` and `parsed_font_cache` cover hit reuse, eviction bounds,
+  document isolation, and exact scene equality.

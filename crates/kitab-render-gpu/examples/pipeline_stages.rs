@@ -1,6 +1,6 @@
 //! R3 stage profile on real PDF scenes: CPU scene selection/encoding,
 //! Vello encode+submission, and waiting for GPU completion.
-use kitab_pdf_scene::{device::compile_page, hayro_syntax::Pdf, PageScene};
+use kitab_pdf_scene::{PageScene, device::compile_page, hayro_syntax::Pdf};
 use kitab_render_gpu::{GpuRenderer, RenderTimings};
 use std::path::Path;
 
@@ -27,7 +27,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (text, _) = compile_page(&text_pdf, 0).map_err(|e| format!("{e:?}"))?;
     let mut renderer = GpuRenderer::new()?;
     println!("adapter={}", renderer.adapter().name);
-    let mut measure = |label: &str, page: &PageScene, scale: f64, tile: Option<(u32, u32, u32, u32)>| -> Result<(), Box<dyn std::error::Error>> {
+    let mut measure = |label: &str,
+                       page: &PageScene,
+                       scale: f64,
+                       tile: Option<(u32, u32, u32, u32)>|
+     -> Result<(), Box<dyn std::error::Error>> {
         let bounds = page.item_bounds();
         let run = |renderer: &mut GpuRenderer| -> Result<(f64, RenderTimings), Box<dyn std::error::Error>> {
             let started = std::time::Instant::now();
@@ -42,25 +46,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok((started.elapsed().as_secs_f64() * 1000.0, renderer.last_render_timings()))
         };
         // First calls may build pipelines/atlases; samples are after warm-up.
-        for _ in 0..3 { let _ = run(&mut renderer)?; }
+        for _ in 0..3 {
+            let _ = run(&mut renderer)?;
+        }
         let mut samples = Vec::new();
         for _ in 0..15 {
             let (total_ms, stages) = run(&mut renderer)?;
             samples.push(Sample { total_ms, stages });
         }
         let mut total: Vec<_> = samples.iter().map(|s| s.total_ms).collect();
-        let mut prepare: Vec<_> = samples.iter().map(|s| s.stages.prepare_ns as f64 / 1e6).collect();
-        let mut encode: Vec<_> = samples.iter().map(|s| s.stages.encode_submit_ns as f64 / 1e6).collect();
-        let mut wait: Vec<_> = samples.iter().map(|s| s.stages.wait_ns as f64 / 1e6).collect();
-        let (total_m, prepare_m, encode_m, wait_m) = (median(&mut total), median(&mut prepare), median(&mut encode), median(&mut wait));
+        let mut prepare: Vec<_> = samples
+            .iter()
+            .map(|s| s.stages.prepare_ns as f64 / 1e6)
+            .collect();
+        let mut encode: Vec<_> = samples
+            .iter()
+            .map(|s| s.stages.encode_submit_ns as f64 / 1e6)
+            .collect();
+        let mut wait: Vec<_> = samples
+            .iter()
+            .map(|s| s.stages.wait_ns as f64 / 1e6)
+            .collect();
+        let (total_m, prepare_m, encode_m, wait_m) = (
+            median(&mut total),
+            median(&mut prepare),
+            median(&mut encode),
+            median(&mut wait),
+        );
         let sum = prepare_m + encode_m + wait_m;
         let percent = |part: f64| if sum > 0.0 { part * 100.0 / sum } else { 0.0 };
-        println!("{label}: items={} total_med_ms={total_m:.3} prepare_ms={prepare_m:.3} ({:.1}%) encode_submit_ms={encode_m:.3} ({:.1}%) wait_ms={wait_m:.3} ({:.1}%) stage_sum={sum:.3} unaccounted_ms={:.3}",
-            page.items.len(), percent(prepare_m), percent(encode_m), percent(wait_m), total_m - sum);
+        println!(
+            "{label}: items={} total_med_ms={total_m:.3} prepare_ms={prepare_m:.3} ({:.1}%) encode_submit_ms={encode_m:.3} ({:.1}%) wait_ms={wait_m:.3} ({:.1}%) stage_sum={sum:.3} unaccounted_ms={:.3}",
+            page.items.len(),
+            percent(prepare_m),
+            percent(encode_m),
+            percent(wait_m),
+            total_m - sum
+        );
         Ok(())
     };
-    measure("vertical-page-800w", &vertical, 800.0 / f64::from(vertical.width), None)?;
-    measure("vertical-tile-512-s3", &vertical, 3.0, Some((512, 256, 512, 512)))?;
+    measure(
+        "vertical-page-800w",
+        &vertical,
+        800.0 / f64::from(vertical.width),
+        None,
+    )?;
+    measure(
+        "vertical-tile-512-s3",
+        &vertical,
+        3.0,
+        Some((512, 256, 512, 512)),
+    )?;
     measure("text-page-1.37", &text, 1.37, None)?;
     measure("text-tile-512-s2.5", &text, 2.5, Some((512, 384, 512, 512)))?;
     measure("dense-tile-512-s3", &dense, 3.0, Some((0, 512, 512, 512)))?;

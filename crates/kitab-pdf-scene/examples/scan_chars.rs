@@ -34,7 +34,11 @@ fn main() {
             .count();
         if flat_w * 2 > chars.len() || flat_h * 2 > chars.len() || outside * 2 > chars.len() {
             flagged += 1;
-            let sample = chars.iter().take(5).map(|c| (c.ch, c.w, c.h)).collect::<Vec<_>>();
+            let sample = chars
+                .iter()
+                .take(5)
+                .map(|c| (c.ch, c.w, c.h))
+                .collect::<Vec<_>>();
             println!(
                 "FLAG page={page} chars={} flat_w={flat_w} flat_h={flat_h} outside={outside} size={w:.0}x{h:.0} sample={sample:?}",
                 chars.len()

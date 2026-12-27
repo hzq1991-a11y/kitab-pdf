@@ -49,6 +49,15 @@ impl<'a> InterpreterCache<'a> {
             object_cache: Cache::new(),
         }
     }
+
+    /// Create a cache bound to one PDF document, sharing parsed outline fonts
+    /// with other interpreter invocations for the same document.
+    pub fn new_for_document(document_id: u64) -> Self {
+        Self {
+            font_cache: FontCache::new_for_document(document_id),
+            object_cache: Cache::new(),
+        }
+    }
 }
 
 /// A per-page interpretation context that borrows shared data from an [`InterpreterCache`].

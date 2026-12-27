@@ -191,7 +191,14 @@ pub fn to_vello_tile_culled_payloads(
     bounds: &[Option<Rect>],
     payloads: Option<&(dyn ImagePayloads + Sync)>,
 ) -> Result<Scene, Unsupported> {
-    build(page, root, MaskMode::Native, Some(tile), Some(bounds), payloads)
+    build(
+        page,
+        root,
+        MaskMode::Native,
+        Some(tile),
+        Some(bounds),
+        payloads,
+    )
 }
 
 /// Whether an item paints something (and so may be culled by its own bounds).
@@ -457,7 +464,14 @@ pub fn to_vello_tile_indexed_payloads(
 ) -> Result<Scene, Unsupported> {
     let Some(items) = index.plan(page, tile) else {
         let bounds = page.item_bounds();
-        return build(page, root, MaskMode::Native, Some(tile), Some(&bounds), payloads);
+        return build(
+            page,
+            root,
+            MaskMode::Native,
+            Some(tile),
+            Some(&bounds),
+            payloads,
+        );
     };
     build_filtered(page, root, MaskMode::Native, Some(tile), items, payloads)
 }
@@ -486,7 +500,16 @@ fn build_filtered(
     // Clips and groups both push Vello layers; track group nesting separately
     // so malformed group pops cannot consume a clip layer.
     let mut groups: Vec<bool> = Vec::new();
-    draw_items(&mut scene, &items, page_rect, root, mode, &mut groups, tile, payloads)?;
+    draw_items(
+        &mut scene,
+        &items,
+        page_rect,
+        root,
+        mode,
+        &mut groups,
+        tile,
+        payloads,
+    )?;
     Ok(scene)
 }
 
@@ -663,7 +686,16 @@ fn draw_items(
                 MaskMode::LuminanceLayer => {
                     scene.push_luminance_mask_layer(Fill::NonZero, 1.0, root, &page_rect);
                     let mask_items: Vec<&Item> = mask.items.iter().collect();
-                    draw_items(scene, &mask_items, page_rect, root, mode, groups, tile, payloads)?;
+                    draw_items(
+                        scene,
+                        &mask_items,
+                        page_rect,
+                        root,
+                        mode,
+                        groups,
+                        tile,
+                        payloads,
+                    )?;
                     scene.pop_layer();
                 }
             },
@@ -710,7 +742,16 @@ fn draw_items(
                         );
                     }
                     let mask_items: Vec<&Item> = mask.items.iter().collect();
-                    draw_items(scene, &mask_items, page_rect, root, mode, groups, tile, payloads)?;
+                    draw_items(
+                        scene,
+                        &mask_items,
+                        page_rect,
+                        root,
+                        mode,
+                        groups,
+                        tile,
+                        payloads,
+                    )?;
                     if background.is_some() {
                         scene.pop_layer();
                     }
@@ -939,7 +980,8 @@ fn standalone_image(
     // A page picture may already have copied and uploaded this exact image.
     // Query only: a cold tile must not allocate a whole source to warm the cache.
     // Keep oversized sources on the crop path, where their visible part fits.
-    if width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE
+    if width <= MAX_IMAGE_SIDE
+        && height <= MAX_IMAGE_SIDE
         && let Some(blob) = payloads.and_then(|source| source.cached_blob(width, height, rgba))
     {
         return Ok(Some((image_brush_from_blob(width, height, blob), matrix)));
@@ -953,7 +995,12 @@ fn standalone_image(
         pixels.extend_from_slice(&rgba[start..start + row_bytes]);
     }
     #[cfg(feature = "copy-metrics")]
-    crate::copy_metrics::copied(copy_started, pixels.len(), true, crop_width == width && crop_height == height);
+    crate::copy_metrics::copied(
+        copy_started,
+        pixels.len(),
+        true,
+        crop_width == width && crop_height == height,
+    );
     let image = image_brush_from_pixels(crop_width, crop_height, pixels);
     // Cropped pixel (0,0) was source (x0,y0); retain the original affine,
     // including its rotation/shear, rather than rebuilding an axis-aligned one.
@@ -1233,7 +1280,10 @@ mod index_tests {
             let got = index.plan(&page, tile).unwrap();
             let expected = legacy(&page, tile, &bounds);
             assert_eq!(draws_only(got.clone()), draws_only(expected.clone()));
-            assert!(got.len() < page.items.len() / 2, "indexed tile still keeps whole page: {tile:?}");
+            assert!(
+                got.len() < page.items.len() / 2,
+                "indexed tile still keeps whole page: {tile:?}"
+            );
         }
     }
 
@@ -1245,6 +1295,10 @@ mod index_tests {
         ]);
         let index = SceneIndex::new(&page);
         assert!(!index.is_valid());
-        assert!(index.plan(&page, Rect::new(0.0, 0.0, 400.0, 400.0)).is_none());
+        assert!(
+            index
+                .plan(&page, Rect::new(0.0, 0.0, 400.0, 400.0))
+                .is_none()
+        );
     }
 }

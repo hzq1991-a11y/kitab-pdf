@@ -126,30 +126,37 @@ fn stale_generations_cancel_and_out_of_order_updates_never_rewind() {
 }
 
 #[test]
-fn fallback_count_is_not_taken_after_the_request_expires_on_the_gpu_lock() {
+fn cpu_fallback_does_not_wait_for_gpu_lock_and_counts_once() {
     let engine = PdfSceneEngine::new();
     let (doc, _) = engine.open(&fixture(), None).expect("open fixture");
     let gpu = engine.gpu.lock().unwrap();
-    let (wanted, enabled, entered) = notified_wanted();
-    // Quarter turns go to the CPU, so the request stops inside note_fallback
-    // waiting for the GPU lock before it can record the fallback.
+    // Quarter turns go to the CPU, so this must not wait on the held GPU mutex
+    // merely to record that it fell back.
     let req = RenderRequest {
         rotation: 90,
         ..request()
     };
-    let (notified, attempt) = std::thread::scope(|scope| {
-        let pending = scope.spawn(|| engine.render_on_gpu(doc, &req, &wanted));
-        let notified = entered.recv_timeout(Duration::from_secs(5)).is_ok();
-        enabled.store(false, Ordering::Release);
-        drop(gpu);
-        (notified, pending.join())
+    let wanted: Wanted = Arc::new(|| true);
+    let (sender, receiver) = mpsc::channel();
+    let attempt = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            let attempt = engine.render_on_gpu(doc, &req, &wanted);
+            sender.send(()).unwrap();
+            attempt
+        });
+        assert!(
+            receiver.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "CPU fallback must finish while the GPU lock is held"
+        );
+        pending.join().unwrap()
     });
-    assert!(notified, "the fallback path never checked the request");
-    assert!(matches!(attempt.unwrap(), GpuAttempt::Cancelled));
+    // The point of the test is that fallback completed while this was held.
+    drop(gpu);
+    assert!(matches!(attempt, GpuAttempt::Fallback));
     assert_eq!(
         engine.gpu_counts(),
-        (0, 0),
-        "a cancelled request is not a CPU fallback"
+        (0, 1),
+        "one live CPU fallback is counted once"
     );
     assert!(!engine.rendering());
     engine.close(doc);
@@ -251,4 +258,69 @@ fn router_preserves_cancellation_after_initial_acceptance_for_both_paths() {
         assert_no_work(&engine.pdf, &document);
     }
     engine.close(doc);
+}
+
+#[test]
+fn cancelled_gpu_lock_waiter_returns_before_the_holder_releases() {
+    let gpu = Arc::new(Mutex::new(Gpu::default()));
+    let held = gpu.lock().unwrap();
+    let enabled = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&enabled);
+    let wanted: Wanted = Arc::new(move || flag.load(Ordering::Acquire));
+    let (sender, receiver) = mpsc::channel();
+    let waiting_gpu = Arc::clone(&gpu);
+    let waiting_check = Arc::clone(&wanted);
+    let waiter = std::thread::spawn(move || {
+        let got_lock = lock_gpu_while(&waiting_gpu, &waiting_check).is_some();
+        sender.send(got_lock).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        receiver.try_recv().is_err(),
+        "the waiter must still be blocked while the lock is held and live"
+    );
+    enabled.store(false, Ordering::Release);
+    let got_lock = receiver
+        .recv_timeout(Duration::from_secs(1))
+        .expect("cancelled waiter must leave the GPU lock queue");
+    assert!(!got_lock, "cancelled waiter must not take the GPU lock");
+    drop(held);
+    waiter.join().unwrap();
+}
+
+#[test]
+fn cpu_policy_and_fallback_counters_never_wait_for_the_gpu_mutex() {
+    let engine = Arc::new(PdfSceneEngine::new());
+    let held = engine.gpu.lock().unwrap();
+    let check: Wanted = Arc::new(|| true);
+    let (sender, receiver) = mpsc::channel();
+    let fallback_engine = Arc::clone(&engine);
+    let fallback_check = Arc::clone(&check);
+    let fallback = std::thread::spawn(move || {
+        let attempt = fallback_engine.note_fallback("test", &fallback_check);
+        assert!(matches!(attempt, GpuAttempt::Fallback));
+        sender.send(()).unwrap();
+    });
+    assert!(
+        receiver.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "fallback accounting must not wait for an in-flight GPU render"
+    );
+    let (sender, receiver) = mpsc::channel();
+    let policy_engine = Arc::clone(&engine);
+    let policy_check = Arc::clone(&check);
+    let policy = std::thread::spawn(move || {
+        let attempt = policy_engine.note_cpu_preferred(0, &policy_check);
+        assert!(matches!(attempt, GpuAttempt::Fallback));
+        sender.send(()).unwrap();
+    });
+    assert!(
+        receiver.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "automatic CPU routing must not wait for the GPU mutex either"
+    );
+    assert_eq!(engine.gpu_policy_skips(), 1);
+    drop(held);
+    fallback.join().unwrap();
+    policy.join().unwrap();
+    assert_eq!(engine.gpu_counts(), (0, 1));
+    assert_eq!(engine.gpu_policy_skips(), 1);
 }

@@ -3,7 +3,7 @@ use crate::program::FontProgram;
 use crate::true_type::TrueTypeFont;
 use crate::type1::Type1Font;
 use hayro_cmap::BfString;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Font data and metadata for downstream use.
 #[derive(Clone)]
@@ -26,9 +26,9 @@ pub struct OutlineFontData {
 
 #[derive(Debug, Clone)]
 pub(crate) enum OutlineFont {
-    Type1(Rc<Type1Font>),
-    TrueType(Rc<TrueTypeFont>),
-    Type0(Rc<Type0Font>),
+    Type1(Arc<Type1Font>),
+    TrueType(Arc<TrueTypeFont>),
+    Type0(Arc<Type0Font>),
 }
 
 impl OutlineFont {

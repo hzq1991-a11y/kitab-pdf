@@ -526,7 +526,7 @@ mod tests {
                 transform: Affine::IDENTITY,
             },
             Item::Glyph {
-                outline: BezPath::new(),
+                outline: std::sync::Arc::new(BezPath::new()),
                 transform: Affine::IDENTITY,
                 paint: make_paint(),
             },

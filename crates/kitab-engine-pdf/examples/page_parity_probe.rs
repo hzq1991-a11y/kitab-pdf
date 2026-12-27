@@ -71,8 +71,7 @@ fn difference(actual: &Bitmap, expected: &Bitmap) -> Result<Difference, String> 
                     (x - 2..=x + 2).all(|xx| {
                         let nearby = (yy * expected.width as usize + xx) * 4;
                         (0..4).all(|channel| {
-                            expected.bgra[nearby + channel]
-                                .abs_diff(expected.bgra[b + channel])
+                            expected.bgra[nearby + channel].abs_diff(expected.bgra[b + channel])
                                 <= 1
                         })
                     })
@@ -80,7 +79,9 @@ fn difference(actual: &Bitmap, expected: &Bitmap) -> Result<Difference, String> 
                 if stable {
                     stable_pixels += 1;
                     let delta = (0..4)
-                        .map(|channel| actual.bgra[a + channel].abs_diff(expected.bgra[b + channel]))
+                        .map(|channel| {
+                            actual.bgra[a + channel].abs_diff(expected.bgra[b + channel])
+                        })
                         .max()
                         .unwrap();
                     stable_max = stable_max.max(delta);
@@ -212,8 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // every tile. Measure both in the same process, after open, no text pass.
         let (native_first, native_total, native_tiles) =
             render_grid(&native, native_doc, page, scale)?;
-        let (mupdf_first, mupdf_total, mupdf_tiles) =
-            render_grid(&mupdf, mupdf_doc, page, scale)?;
+        let (mupdf_first, mupdf_total, mupdf_tiles) = render_grid(&mupdf, mupdf_doc, page, scale)?;
         println!(
             "grid native first={native_first:.2} total={native_total:.2} ms; MuPDF first={mupdf_first:.2} total={mupdf_total:.2} ms"
         );
@@ -252,7 +252,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mupdf_text = mupdf.page_text(mupdf_doc, page).unwrap_or_default();
     let native_compact = native_text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mupdf_compact = mupdf_text.split_whitespace().collect::<Vec<_>>().join(" ");
-    std::fs::write(out.join(format!("page-{page}-text-native.txt")), &native_text)?;
+    std::fs::write(
+        out.join(format!("page-{page}-text-native.txt")),
+        &native_text,
+    )?;
     std::fs::write(out.join(format!("page-{page}-text-mupdf.txt")), &mupdf_text)?;
     println!(
         "text: native {} chars, MuPDF {} chars, equal={}",
@@ -273,7 +276,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .take(40)
                 .collect::<String>()
         };
-        println!("  first difference at {at}: native {snippet:?}", snippet = snippet(&native_compact));
+        println!(
+            "  first difference at {at}: native {snippet:?}",
+            snippet = snippet(&native_compact)
+        );
         println!("  MuPDF {snippet:?}", snippet = snippet(&mupdf_compact));
     }
 

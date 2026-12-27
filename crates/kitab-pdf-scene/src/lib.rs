@@ -10,6 +10,7 @@
 //! already carry that mapping. A renderer only has to apply a uniform scale.
 
 use kurbo::{Affine, BezPath, Rect, Shape};
+use std::sync::Arc;
 
 mod area;
 mod bitmap;
@@ -18,6 +19,7 @@ mod clips;
 pub mod device;
 pub mod diagnostics;
 mod fonts;
+mod glyph_cache;
 mod jpeg;
 #[cfg(windows)]
 mod jpeg_turbo;
@@ -28,6 +30,12 @@ pub mod text;
 
 pub use hayro::hayro_syntax;
 pub use kurbo;
+
+pub use glyph_cache::{GlyphCacheStats, clear_glyph_cache, glyph_cache_stats};
+
+pub use hayro::hayro_interpret::font::{
+    ParsedFontCacheStats, clear_parsed_font_cache, parsed_font_cache_stats, release_document_fonts,
+};
 
 pub use device::SceneDevice;
 /// The sixteen PDF blend functions. Renderers apply these with source-over composition.
@@ -215,8 +223,9 @@ pub enum Item {
     },
     /// Fill a glyph outline; `transform` maps the outline's font units onto the page.
     Glyph {
-        /// Outline in font units (1000 per em).
-        outline: BezPath,
+        /// Shared outline in font units (1000 per em); repeated uses of a glyph
+        /// point at one immutable allocation.
+        outline: Arc<BezPath>,
         /// Font-unit to page-space matrix.
         transform: Affine,
         /// Fill paint.

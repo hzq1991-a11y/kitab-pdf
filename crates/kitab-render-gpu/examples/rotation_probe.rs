@@ -2,7 +2,7 @@
 //! rotated unrotated GPU raster and the CPU rotation oracle, including tiles.
 use anyhow::{Context as _, Result};
 use kitab_pdf_scene::{device::compile_page, hayro_syntax::Pdf};
-use kitab_render_cpu::native::{render_with_transform, SceneOptions};
+use kitab_render_cpu::native::{SceneOptions, render_with_transform};
 use kitab_render_gpu::GpuRenderer;
 use std::path::PathBuf;
 use vello::kurbo::Affine;
@@ -96,8 +96,7 @@ fn main() -> Result<()> {
         .parse()
         .context("scale")?;
     let pdf = Pdf::new(std::fs::read(&input)?).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let (page, skipped) =
-        compile_page(&pdf, page_index).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let (page, skipped) = compile_page(&pdf, page_index).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     println!(
         "R5 rotation probe: {} page {} scale={} items={} skipped={}",
         input.display(),
@@ -152,7 +151,9 @@ fn main() -> Result<()> {
         ) {
             Ok(image) => image,
             Err(error) => {
-                println!("rotation={degrees}: GPU refused ({error:#}); caller must use CPU fallback");
+                println!(
+                    "rotation={degrees}: GPU refused ({error:#}); caller must use CPU fallback"
+                );
                 continue;
             }
         };
@@ -192,7 +193,12 @@ fn main() -> Result<()> {
             )
         );
         let mut tile_results = Vec::new();
-        for (tx, ty) in [(0u32, 0u32), (256, 192), (512, 0), (width as u32 / 2, height as u32 / 2)] {
+        for (tx, ty) in [
+            (0u32, 0u32),
+            (256, 192),
+            (512, 0),
+            (width as u32 / 2, height as u32 / 2),
+        ] {
             let tw = 192u32.min(width as u32).max(1);
             let th = 160u32.min(height as u32).max(1);
             if tx + tw > width as u32 || ty + th > height as u32 {

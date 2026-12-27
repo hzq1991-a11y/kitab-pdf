@@ -110,7 +110,7 @@ fn gpu_glyphs_use_nonzero_even_after_an_even_odd_fill() {
             FillRule::EvenOdd,
         ),
         Item::Glyph {
-            outline,
+            outline: std::sync::Arc::new(outline),
             transform: Affine::translate((24.0, 24.0)) * Affine::scale(2.0),
             paint: black(),
         },
@@ -202,7 +202,7 @@ fn page_space_paints_match_expanded_geometry_for_glyphs_and_strokes() {
             (
                 glyph.clone(),
                 Item::Glyph {
-                    outline: glyph.clone(),
+                    outline: std::sync::Arc::new(glyph.clone()),
                     transform,
                     paint: paint.clone(),
                 },

@@ -199,8 +199,7 @@ impl SceneIndex {
         // Parent scopes inherit the conservative union of their descendants.
         for id in (1..nodes.len()).rev() {
             if let Some(parent) = nodes[id].parent {
-                nodes[parent].coverage =
-                    coverage_union(nodes[parent].coverage, nodes[id].coverage);
+                nodes[parent].coverage = coverage_union(nodes[parent].coverage, nodes[id].coverage);
             }
         }
         let mut cells = vec![Vec::new(); (Self::GRID * Self::GRID) as usize];
@@ -360,7 +359,12 @@ impl SceneIndex {
             }
         }
         indices.sort_unstable();
-        Some(indices.into_iter().map(|index| &page.items[index]).collect())
+        Some(
+            indices
+                .into_iter()
+                .map(|index| &page.items[index])
+                .collect(),
+        )
     }
 }
 
@@ -374,7 +378,9 @@ fn axis_aligned_rect(path: &BezPath) -> Option<Rect> {
         PathEl::LineTo(p3),
         tail @ ..,
     ] = path.elements()
-    else { return None; };
+    else {
+        return None;
+    };
     match tail {
         [PathEl::ClosePath] => {}
         [PathEl::LineTo(end), PathEl::ClosePath] if end == p0 => {}
@@ -382,10 +388,18 @@ fn axis_aligned_rect(path: &BezPath) -> Option<Rect> {
     }
     let corners = [*p0, *p1, *p2, *p3];
     if corners.iter().any(|p| !p.x.is_finite() || !p.y.is_finite())
-        || corners.iter().enumerate().any(|(i, p)| corners[..i].contains(p)) { return None; }
+        || corners
+            .iter()
+            .enumerate()
+            .any(|(i, p)| corners[..i].contains(p))
+    {
+        return None;
+    }
     for i in 0..4 {
         let (a, b) = (corners[i], corners[(i + 1) % 4]);
-        if (a.x == b.x) == (a.y == b.y) { return None; }
+        if (a.x == b.x) == (a.y == b.y) {
+            return None;
+        }
     }
     Some(path.bounding_box())
 }

@@ -43,6 +43,21 @@ polarities. This was already present in the product vendor source, and is now
 listed here explicitly for upgrade/replay (R6, 2026-12-22). Do not replace this
 directory with a registry archive.
 
+## D114 — document-scoped decoded-stream cache and document identity
+
+`src/xref.rs` adds `DecodedStreamCache` (16 MiB total, 4096 entries, 4 MiB per entry),
+owned by `SomeRepr` through the existing `XRef` `Arc`. `Stream::decoded_data` looks up by
+`ObjectIdentifier` after image-filter rejection and returns cached owned bytes;
+misses decode once and insert only successful, non-empty owned results. The
+cache is LRU with tick-refreshed hits; its use queue is compacted when stale
+records dominate and cleaned during eviction, so repeated hits cannot grow
+memory without bound. It never caches an oversized entry, and is `no_std`
+compatible via `crate::sync`.
+`Pdf::new_with_password` assigns a process-unique `instance_id` used by the
+font-cache layer in `hayro-font`. Unit tests live in `xref.rs`; the standalone
+crate cannot resolve its upstream test-only dependencies offline, so product
+coverage is through `kitab-pdf-scene` regression `parsed_font_cache`.
+
 ## Tests
 
 The production `jbig2_output.rs` and `jbig2_globals_cache.rs` modules are included

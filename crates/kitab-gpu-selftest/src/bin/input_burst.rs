@@ -96,21 +96,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if rows.is_empty() || rows.len() > 1000 {
             return Err("trace needs 1..=1000 events".into());
         }
-        let first = rows[0]["mono_before_ns"].as_u64().ok_or("missing event clock")?;
+        let first = rows[0]["mono_before_ns"]
+            .as_u64()
+            .ok_or("missing event clock")?;
         let mut previous = 0;
         let mut schedule = Vec::with_capacity(rows.len());
         for row in rows {
             let kind = row["kind"].as_str().ok_or("missing event kind")?;
             let delta = row["delta"].as_i64().ok_or("missing event delta")?;
-            let offset = row["mono_before_ns"].as_u64().ok_or("missing event clock")?
-                .checked_sub(first).ok_or("event clock precedes origin")?;
+            let offset = row["mono_before_ns"]
+                .as_u64()
+                .ok_or("missing event clock")?
+                .checked_sub(first)
+                .ok_or("event clock precedes origin")?;
             let valid_delta = match kind {
                 "scroll" | "zoom-wheel" => matches!(delta, -1 | 1),
                 "zoom-wheel-units" => (-1200..=1200).contains(&delta) && delta != 0,
                 _ => false,
             };
-            if !valid_delta
-                || offset < previous || offset > 30_000_000_000 {
+            if !valid_delta || offset < previous || offset > 30_000_000_000 {
                 return Err("invalid event kind, delta or clock (maximum 30 seconds)".into());
             }
             schedule.push((kind.to_string(), delta as i32, offset));
@@ -125,17 +129,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err("--zoom-wheel-units needs --wheel-units in -1200..=1200, nonzero".into());
         }
-        (0..count.unsigned_abs()).map(|index| {
-            let delta = if kind == "zoom-wheel-units" {
-                wheel_units.unwrap_or(0)
-            } else {
-                count.signum()
-            };
-            (kind.to_string(), delta, u64::from(index) * interval * 1_000_000)
-        }).collect()
+        (0..count.unsigned_abs())
+            .map(|index| {
+                let delta = if kind == "zoom-wheel-units" {
+                    wheel_units.unwrap_or(0)
+                } else {
+                    count.signum()
+                };
+                (
+                    kind.to_string(),
+                    delta,
+                    u64::from(index) * interval * 1_000_000,
+                )
+            })
+            .collect()
     };
     let window = capture::find_window_of(pid).ok_or_else(|| format!("no window for pid {pid}"))?;
-    println!("input_burst: pid={pid} events={} output={}", schedule.len(), out.display());
+    println!(
+        "input_burst: pid={pid} events={} output={}",
+        schedule.len(),
+        out.display()
+    );
     std::io::stdout().flush()?;
 
     let origin = Instant::now();

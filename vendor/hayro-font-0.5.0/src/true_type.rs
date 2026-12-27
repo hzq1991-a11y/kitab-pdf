@@ -24,6 +24,35 @@ pub(crate) struct TrueTypeFont {
 }
 
 impl TrueTypeFont {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut bytes = size_of::<Self>()
+            + self
+                .to_unicode
+                .as_ref()
+                .map_or(0, |cmap| cmap.estimated_heap_bytes());
+        match &self.kind {
+            Kind::Embedded(embedded) => {
+                bytes += embedded.base_font.data().as_ref().as_ref().len()
+                    + embedded.widths.capacity() * size_of::<Width>()
+                    + embedded.differences.len()
+                        * (size_of::<u8>() + size_of::<String>() + 16)
+                    + embedded
+                        .differences
+                        .values()
+                        .map(String::len)
+                        .sum::<usize>()
+                    + 256 * size_of::<GlyphId>()
+                    + embedded
+                        .postscript_name
+                        .as_ref()
+                        .map_or(0, String::len);
+            }
+            Kind::Standard(standard) => bytes += standard.estimated_bytes(),
+        }
+        bytes
+    }
+
     pub(crate) fn new(dict: &Dict<'_>, loader: &FontLoader<'_>) -> Option<Self> {
         let to_unicode = read_to_unicode(dict, loader.cmap_resolver);
 

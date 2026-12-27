@@ -8,6 +8,7 @@
 use hayro::hayro_interpret::font::{GlyphId, OutlineError, OutlineGlyph};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use kurbo::BezPath;
+use std::sync::Arc;
 
 /// Counts for a single page, including recursively interpreted soft masks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,31 +47,35 @@ impl SceneDiagnostics {
         }
     }
 
-    pub fn observe_outline(
+    /// Account one glyph once its cached metadata and outline outcome are known.
+    pub(crate) fn observe_outline_outcome(
         &mut self,
-        glyph: &OutlineGlyph,
-        outline: &Result<Option<BezPath>, OutlineError>,
+        meta: OutlineMeta,
+        outline: &Result<Option<Arc<BezPath>>, OutlineError>,
     ) {
         self.outline_glyphs += 1;
-        self.ambiguous_cmap_glyphs += usize::from(glyph.has_ambiguous_cmap());
-        let visible = match glyph.as_unicode() {
-            Some(BfString::Char(ch)) => Some(is_visible_character(ch)),
-            Some(BfString::String(text)) => Some(text.chars().any(is_visible_character)),
-            None => {
-                self.unmapped_glyphs += 1;
-                None
-            }
-        };
-        if visible != Some(false) && glyph.glyph_id() == GlyphId::NOTDEF {
+        self.ambiguous_cmap_glyphs += usize::from(meta.ambiguous);
+        if meta.visible.is_none() {
+            self.unmapped_glyphs += 1;
+        }
+        if meta.missing {
             self.missing_glyphs += 1;
         }
         match outline {
-            Ok(Some(path)) if visible == Some(true) && path.elements().is_empty() => {
+            Ok(Some(path)) if meta.visible == Some(true) && path.elements().is_empty() => {
                 self.empty_visible_outlines += 1;
             }
             Err(_) => self.failed_outlines += 1,
             _ => {}
         }
+    }
+
+    pub fn observe_outline(
+        &mut self,
+        glyph: &OutlineGlyph,
+        outline: &Result<Option<Arc<BezPath>>, OutlineError>,
+    ) {
+        self.observe_outline_outcome(OutlineMeta::for_glyph(glyph), outline);
     }
 
     /// Text that paints nothing at all (Tr 3), not clipping-only Tr 7: its
@@ -116,6 +121,33 @@ impl SceneDiagnostics {
             Some("unsupported PDF compositing")
         } else {
             None
+        }
+    }
+}
+
+/// Properties of one glyph occurrence that do not depend on its outline path.
+/// The outline cache retains this summary beside cached geometry so repeated
+/// glyphs do not repeat cmap/Unicode decoding in diagnostics.
+#[derive(Clone, Copy)]
+pub(crate) struct OutlineMeta {
+    ambiguous: bool,
+    visible: Option<bool>,
+    missing: bool,
+}
+
+impl OutlineMeta {
+    pub(crate) fn for_glyph(glyph: &OutlineGlyph) -> Self {
+        let ambiguous = glyph.has_ambiguous_cmap();
+        let visible = match glyph.as_unicode() {
+            Some(BfString::Char(ch)) => Some(is_visible_character(ch)),
+            Some(BfString::String(text)) => Some(text.chars().any(is_visible_character)),
+            None => None,
+        };
+        let missing = visible != Some(false) && glyph.glyph_id() == GlyphId::NOTDEF;
+        Self {
+            ambiguous,
+            visible,
+            missing,
         }
     }
 }

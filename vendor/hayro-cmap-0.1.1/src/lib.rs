@@ -430,6 +430,42 @@ impl CMap {
         &self.metadata
     }
 
+    /// Approximate heap bytes retained by this parsed CMap (including `usecmap` bases).
+    ///
+    /// Used by bounded parsed-font caches; exact accounting is not required.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        use core::mem::size_of;
+        let mut bytes = size_of::<Self>()
+            + self
+                .metadata
+                .name
+                .as_ref()
+                .map_or(0, Vec::capacity)
+            + self._codespace_ranges.capacity() * size_of::<CodespaceRange>()
+            + self
+                .cid_ranges
+                .buckets
+                .iter()
+                .map(|bucket| bucket.capacity() * size_of::<CidRange>())
+                .sum::<usize>()
+            + self
+                .notdef_ranges
+                .buckets
+                .iter()
+                .map(|bucket| bucket.capacity() * size_of::<CidRange>())
+                .sum::<usize>()
+            + self.bf_entries.capacity() * size_of::<BfRange>()
+            + self
+                .bf_entries
+                .iter()
+                .map(|entry| entry.dst_base.capacity() * size_of::<u16>())
+                .sum::<usize>();
+        if let Some(base) = &self.base {
+            bytes += base.estimated_heap_bytes();
+        }
+        bytes
+    }
+
     /// Read a character code using the CMap's declared code spaces.
     ///
     /// Returns the original code and its byte length, even when it has no CID

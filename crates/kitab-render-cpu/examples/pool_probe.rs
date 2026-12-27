@@ -1,7 +1,7 @@
 //! R5 CPU fallback probe: overlapping two automatic multi-worker page renders.
 //! Usage: pool_probe <PDF> <0-based page> <output-width> [pairs]
 use kitab_pdf_scene::{device::compile_page, hayro_syntax::Pdf};
-use kitab_render_cpu::native::{render_with_transform_cached, SceneOptions};
+use kitab_render_cpu::native::{SceneOptions, render_with_transform_cached};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 use vello_cpu::kurbo::Affine;
@@ -18,21 +18,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scale = f64::from(output_width) / f64::from(scene.width);
     let width = output_width;
     let height = (f64::from(scene.height) * scale).round().max(1.0) as u16;
-    let options = SceneOptions { scale, white_background: true };
+    let options = SceneOptions {
+        scale,
+        white_background: true,
+    };
     let render = |record: &mut Vec<f64>| {
         let started = Instant::now();
-        let pixels = render_with_transform_cached(&scene, &options, width, height, Affine::scale(scale), None);
+        let pixels = render_with_transform_cached(
+            &scene,
+            &options,
+            width,
+            height,
+            Affine::scale(scale),
+            None,
+        );
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         record.push(elapsed);
         // Keep the returned work observable without allocating another output copy.
-        std::hint::black_box(pixels.data_as_u8_slice().iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+        std::hint::black_box(
+            pixels
+                .data_as_u8_slice()
+                .iter()
+                .fold(0u8, |a, &b| a.wrapping_add(b)),
+        );
     };
-    println!("pdf={input} page={page_index} items={} skipped={skipped} target={width}x{height} pixels={} pairs={pairs} pid={}",
-        scene.items.len(), u64::from(width) * u64::from(height), std::process::id());
+    println!(
+        "pdf={input} page={page_index} items={} skipped={skipped} target={width}x{height} pixels={} pairs={pairs} pid={}",
+        scene.items.len(),
+        u64::from(width) * u64::from(height),
+        std::process::id()
+    );
     let mut warm = Vec::new();
     render(&mut warm);
     let mut sequential = Vec::with_capacity(pairs);
-    for _ in 0..pairs { render(&mut sequential); }
+    for _ in 0..pairs {
+        render(&mut sequential);
+    }
     let mut pair_walls = Vec::with_capacity(pairs);
     for _ in 0..pairs {
         let barrier = Barrier::new(3);
@@ -57,8 +78,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     sequential.sort_by(f64::total_cmp);
     pair_walls.sort_by(f64::total_cmp);
     let median = |v: &[f64]| v[v.len() / 2];
-    println!("warm_ms={:.3} sequential_median_ms={:.3} pair_wall_median_ms={:.3} overlap_ratio={:.3} all_sequential_ms={sequential:.3?} all_pair_wall_ms={pair_walls:.3?}",
-        warm[0], median(&sequential), median(&pair_walls), median(&sequential) / median(&pair_walls));
+    println!(
+        "warm_ms={:.3} sequential_median_ms={:.3} pair_wall_median_ms={:.3} overlap_ratio={:.3} all_sequential_ms={sequential:.3?} all_pair_wall_ms={pair_walls:.3?}",
+        warm[0],
+        median(&sequential),
+        median(&pair_walls),
+        median(&sequential) / median(&pair_walls)
+    );
     if let Ok(hold) = std::env::var("KITAB_POOL_PROBE_SLEEP_MS") {
         let hold: u64 = hold.parse()?;
         std::thread::sleep(std::time::Duration::from_millis(2200));

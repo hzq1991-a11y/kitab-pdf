@@ -37,10 +37,11 @@ use rustc_hash::FxHashMap;
 use skrifa::ScalerFont;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::ops::Deref;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 mod cid;
 mod generated;
@@ -269,10 +270,12 @@ impl<'a> Font<'a> {
 
     fn new(dict: &Dict<'a>, loader: &FontLoader<'_>) -> Option<Self> {
         let f_type = match dict.get::<Name<'_>>(SUBTYPE)?.deref() {
-            TYPE1 | MM_TYPE1 => FontType::Type1(Rc::new(Type1Font::new(dict, loader)?)),
+            TYPE1 | MM_TYPE1 => FontType::Type1(Arc::new(Type1Font::new(dict, loader)?)),
             // PDFBOX-5463: PDF viewers seem to accept OpenType as well.
-            TRUE_TYPE | OPEN_TYPE => FontType::TrueType(Rc::new(TrueTypeFont::new(dict, loader)?)),
-            TYPE0 => FontType::Type0(Rc::new(Type0Font::new(dict, loader)?)),
+            TRUE_TYPE | OPEN_TYPE => {
+                FontType::TrueType(Arc::new(TrueTypeFont::new(dict, loader)?))
+            }
+            TYPE0 => FontType::Type0(Arc::new(Type0Font::new(dict, loader)?)),
             TYPE3 => FontType::Type3(Rc::new(Type3Font::new(dict, loader.cmap_resolver)?)),
             _ => return None,
         };
@@ -283,19 +286,254 @@ impl<'a> Font<'a> {
     fn new_standard(standard_font: StandardFont, loader: &ProgramLoader<'_>) -> Option<Self> {
         let font = Type1Font::new_standard(standard_font, loader)?;
 
-        Some(Self(FontType::Type1(Rc::new(font))))
+        Some(Self(FontType::Type1(Arc::new(font))))
     }
 }
 
 /// A cache for the fonts of a document and the font programs they use, so that each of
 /// them is only loaded once.
-#[derive(Clone, Default)]
-pub struct FontCache<'a>(Rc<FontCacheInner<'a>>);
+///
+/// With [`Self::new_for_document`], successfully parsed outline fonts are also kept in
+/// a bounded, shared LRU keyed by the PDF's process-unique instance id, so compiling
+/// another page of the same document does not re-parse the same font dictionaries,
+/// `/W` arrays or ToUnicode CMaps. Type3 fonts are document-borrowed and are never shared.
+#[derive(Clone)]
+pub struct FontCache<'a> {
+    inner: Rc<FontCacheInner<'a>>,
+    document: Option<u64>,
+}
+
+impl Default for FontCache<'_> {
+    fn default() -> Self {
+        Self {
+            inner: Rc::new(FontCacheInner::default()),
+            document: None,
+        }
+    }
+}
+
+fn resolver_ptr<T: ?Sized>(resolver: &Arc<T>) -> usize {
+    Arc::as_ptr(resolver) as *const () as usize
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ParsedFontKey {
+    document: u64,
+    dict: u128,
+    font_resolver: usize,
+    cmap_resolver: usize,
+}
+
+#[derive(Clone)]
+enum CachedOutlineFont {
+    Type1(Arc<Type1Font>),
+    TrueType(Arc<TrueTypeFont>),
+    Type0(Arc<Type0Font>),
+}
+
+impl CachedOutlineFont {
+    fn from_font(font: &Font<'_>) -> Option<Self> {
+        match &font.0 {
+            FontType::Type1(font) => Some(Self::Type1(Arc::clone(font))),
+            FontType::TrueType(font) => Some(Self::TrueType(Arc::clone(font))),
+            FontType::Type0(font) => Some(Self::Type0(Arc::clone(font))),
+            FontType::Type3(_) => None,
+        }
+    }
+
+    fn into_font<'a>(self) -> Font<'a> {
+        Font(match self {
+            Self::Type1(font) => FontType::Type1(font),
+            Self::TrueType(font) => FontType::TrueType(font),
+            Self::Type0(font) => FontType::Type0(font),
+        })
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Type1(font) => font.estimated_bytes(),
+            Self::TrueType(font) => font.estimated_bytes(),
+            Self::Type0(font) => font.estimated_bytes(),
+        }
+    }
+}
+
+struct ParsedFontEntry {
+    font: CachedOutlineFont,
+    bytes: usize,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct ParsedFontCache {
+    entries: FxHashMap<ParsedFontKey, ParsedFontEntry>,
+    order: VecDeque<(ParsedFontKey, u64)>,
+    bytes: usize,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+    inserts: u64,
+    evictions: u64,
+}
+
+/// Counters and occupancy of the shared parsed-outline-font cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParsedFontCacheStats {
+    /// Font lookups answered by a cached parsed outline font.
+    pub hits: u64,
+    /// Document-scoped font lookups that were not cached.
+    pub misses: u64,
+    /// Parsed fonts inserted into the cache.
+    pub inserts: u64,
+    /// Entries evicted by the byte or entry-count budget.
+    pub evictions: u64,
+    /// Cached parsed fonts.
+    pub entries: usize,
+    /// Approximate bytes retained (programs, widths, maps and CMaps).
+    pub bytes: usize,
+}
+
+const PARSED_FONT_CACHE_BUDGET: usize = 48 * 1024 * 1024;
+const PARSED_FONT_CACHE_MAX_ENTRY: usize = 24 * 1024 * 1024;
+const PARSED_FONT_CACHE_MAX_ENTRIES: usize = 512;
+
+static PARSED_FONT_CACHE: LazyLock<Mutex<ParsedFontCache>> =
+    LazyLock::new(|| Mutex::new(ParsedFontCache::default()));
+
+fn compact_parsed_font_order(cache: &mut ParsedFontCache) {
+    let entries = &cache.entries;
+    cache
+        .order
+        .retain(|(key, tick)| entries.get(key).is_some_and(|entry| entry.tick == *tick));
+}
+
+fn parsed_font_cache_get(key: ParsedFontKey) -> Option<CachedOutlineFont> {
+    let mut cache = PARSED_FONT_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(entry) = cache.entries.get(&key) else {
+        cache.misses += 1;
+        return None;
+    };
+    let font = entry.font.clone();
+    cache.hits += 1;
+    cache.tick += 1;
+    let tick = cache.tick;
+    if let Some(entry) = cache.entries.get_mut(&key) {
+        entry.tick = tick;
+    }
+    cache.order.push_back((key, tick));
+    if cache.order.len() > cache.entries.len().saturating_mul(2) + 64 {
+        compact_parsed_font_order(&mut cache);
+    }
+    Some(font)
+}
+
+fn parsed_font_cache_insert(key: ParsedFontKey, font: CachedOutlineFont) {
+    let bytes = font.estimated_bytes();
+    if bytes > PARSED_FONT_CACHE_MAX_ENTRY {
+        return;
+    }
+    let mut cache = PARSED_FONT_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.entries.contains_key(&key) {
+        return;
+    }
+    if cache.order.len() > cache.entries.len().saturating_mul(2) + 64 {
+        compact_parsed_font_order(&mut cache);
+    }
+    while cache.bytes + bytes > PARSED_FONT_CACHE_BUDGET
+        || cache.entries.len() >= PARSED_FONT_CACHE_MAX_ENTRIES
+    {
+        let Some((candidate, candidate_tick)) = cache.order.pop_front() else {
+            break;
+        };
+        let current = cache.entries.get(&candidate).map(|entry| entry.tick);
+        if current == Some(candidate_tick)
+            && let Some(removed) = cache.entries.remove(&candidate)
+        {
+            cache.bytes -= removed.bytes;
+            cache.evictions += 1;
+        }
+    }
+    cache.tick += 1;
+    let tick = cache.tick;
+    cache.bytes += bytes;
+    cache.entries.insert(
+        key,
+        ParsedFontEntry {
+            font,
+            bytes,
+            tick,
+        },
+    );
+    cache.inserts += 1;
+    cache.order.push_back((key, tick));
+}
+
+/// Snapshot the shared parsed-outline-font cache counters and occupancy.
+pub fn parsed_font_cache_stats() -> ParsedFontCacheStats {
+    let cache = PARSED_FONT_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    ParsedFontCacheStats {
+        hits: cache.hits,
+        misses: cache.misses,
+        inserts: cache.inserts,
+        evictions: cache.evictions,
+        entries: cache.entries.len(),
+        bytes: cache.bytes,
+    }
+}
+
+/// Drop every parsed outline font and reset the counters.
+///
+/// For probes and tests that want a cold cache baseline.
+pub fn clear_parsed_font_cache() {
+    let mut cache = PARSED_FONT_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *cache = ParsedFontCache::default();
+}
+
+/// Drop every parsed font cached for a closed document.
+///
+/// The cache is bounded even without this call; releasing on document close returns
+/// retained font programs and CMaps immediately.
+pub fn release_document_fonts(document: u64) {
+    let mut cache = PARSED_FONT_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let before = cache.bytes;
+    cache.entries.retain(|key, _| key.document != document);
+    cache.bytes = cache
+        .entries
+        .values()
+        .map(|entry| entry.bytes)
+        .sum::<usize>();
+    // The removed document may own most of the use records even though the
+    // remaining live entries fit below both budgets.
+    compact_parsed_font_order(&mut cache);
+    debug_assert!(cache.bytes <= before);
+}
 
 impl<'a> FontCache<'a> {
     /// Create a new, empty cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a cache for one PDF document.
+    ///
+    /// `document` must be unique for the lifetime of the process (for example
+    /// `Pdf::instance_id()`). Parsed outline fonts then persist across interpreter
+    /// invocations for that document, bounded by the shared LRU.
+    pub fn new_for_document(document: u64) -> Self {
+        Self {
+            inner: Rc::new(FontCacheInner::default()),
+            document: Some(document),
+        }
     }
 
     /// Return the font described by a font dictionary.
@@ -307,8 +545,32 @@ impl<'a> FontCache<'a> {
     ) -> Option<Font<'a>> {
         let key = dict.cache_key();
 
-        if let Some(font) = self.0.fonts.borrow().get(&key) {
+        if let Some(font) = self.inner.fonts.borrow().get(&key) {
             return font.clone();
+        }
+
+        if let Some(document) = self.document {
+            let parsed_key = ParsedFontKey {
+                document,
+                dict: key,
+                font_resolver: resolver_ptr(font_resolver),
+                cmap_resolver: resolver_ptr(cmap_resolver),
+            };
+            if let Some(cached) = parsed_font_cache_get(parsed_key) {
+                let font = Some(cached.into_font());
+                self.inner.fonts.borrow_mut().insert(key, font.clone());
+                return font;
+            }
+            let loader = FontLoader {
+                programs: self.program_loader(font_resolver),
+                cmap_resolver,
+            };
+            let font = Font::new(dict, &loader);
+            if let Some(cached) = font.as_ref().and_then(CachedOutlineFont::from_font) {
+                parsed_font_cache_insert(parsed_key, cached);
+            }
+            self.inner.fonts.borrow_mut().insert(key, font.clone());
+            return font;
         }
 
         let loader = FontLoader {
@@ -316,7 +578,7 @@ impl<'a> FontCache<'a> {
             cmap_resolver,
         };
         let font = Font::new(dict, &loader);
-        self.0.fonts.borrow_mut().insert(key, font.clone());
+        self.inner.fonts.borrow_mut().insert(key, font.clone());
 
         font
     }
@@ -333,7 +595,7 @@ impl<'a> FontCache<'a> {
     fn program_loader<'l>(&'l self, font_resolver: &'l FontResolverFn) -> ProgramLoader<'l> {
         ProgramLoader {
             font_resolver,
-            cache: &self.0.programs,
+            cache: &self.inner.programs,
         }
     }
 }
@@ -775,9 +1037,9 @@ impl ProgramLoader<'_> {
 
 #[derive(Clone, Debug)]
 enum FontType<'a> {
-    Type1(Rc<Type1Font>),
-    TrueType(Rc<TrueTypeFont>),
-    Type0(Rc<Type0Font>),
+    Type1(Arc<Type1Font>),
+    TrueType(Arc<TrueTypeFont>),
+    Type0(Arc<Type0Font>),
     Type3(Rc<Type3Font<'a>>),
 }
 

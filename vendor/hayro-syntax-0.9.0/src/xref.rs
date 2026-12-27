@@ -18,12 +18,12 @@ use crate::object::{Object, ObjectLike};
 use crate::pdf::PdfVersion;
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt};
-use crate::sync::{Arc, FxHashMap, RwLock, RwLockExt};
+use crate::sync::{Arc, FxHashMap, Mutex, MutexExt, RwLock, RwLockExt};
 use crate::trivia::is_white_space_character;
 use crate::util::findr_needle;
 use crate::{PdfData, object};
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::max;
@@ -293,6 +293,7 @@ impl XRef {
             metadata: Arc::new(Metadata::default()),
             trailer_data,
             password: password.to_vec(),
+            decoded_streams: Arc::new(DecodedStreamCache::default()),
         })));
 
         // We read the trailer twice, once to determine the encryption used and then a second
@@ -402,6 +403,19 @@ impl XRef {
         match &self.0 {
             Inner::Dummy => unreachable!(),
             Inner::Some(r) => &r.metadata,
+        }
+    }
+
+    pub(crate) fn cached_decoded_stream(&self, id: ObjectIdentifier) -> Option<Arc<Vec<u8>>> {
+        match &self.0 {
+            Inner::Dummy => None,
+            Inner::Some(repr) => repr.decoded_streams.get(id),
+        }
+    }
+
+    pub(crate) fn cache_decoded_stream(&self, id: ObjectIdentifier, data: Arc<Vec<u8>>) {
+        if let Inner::Some(repr) = &self.0 {
+            repr.decoded_streams.insert(id, data);
         }
     }
 
@@ -688,6 +702,165 @@ struct SomeRepr {
     has_ocgs: bool,
     password: Vec<u8>,
     trailer_data: TrailerData,
+    /// Decoded non-image stream bytes, shared by every page compiled from this document.
+    decoded_streams: Arc<DecodedStreamCache>,
+}
+
+/// A bounded, shared LRU of decoded streams.
+///
+/// Embedded font programs are Flate streams that cost milliseconds to inflate and are
+/// requested once per compiled page. Keeping the decoded bytes for the lifetime of the
+/// document turns every later page's font load into a lookup. Content streams and
+/// CMaps share the same cache; images do not go through `decoded_data`.
+const DECODED_STREAM_CACHE_BUDGET: usize = 16 * 1024 * 1024;
+const DECODED_STREAM_CACHE_MAX_ENTRY: usize = 4 * 1024 * 1024;
+const DECODED_STREAM_CACHE_MAX_ENTRIES: usize = 4096;
+
+struct DecodedStreamEntry {
+    data: Arc<Vec<u8>>,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct DecodedStreamCacheInner {
+    entries: FxHashMap<ObjectIdentifier, DecodedStreamEntry>,
+    /// Latest `(id, tick)` uses; stale records are discarded when evicting.
+    order: VecDeque<(ObjectIdentifier, u64)>,
+    bytes: usize,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct DecodedStreamCache {
+    inner: Mutex<DecodedStreamCacheInner>,
+}
+
+impl core::fmt::Debug for DecodedStreamCache {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let inner = self.inner.get();
+        f.debug_struct("DecodedStreamCache")
+            .field("entries", &inner.entries.len())
+            .field("bytes", &inner.bytes)
+            .finish()
+    }
+}
+
+impl DecodedStreamCache {
+    fn compact_order(inner: &mut DecodedStreamCacheInner) {
+        let entries = &inner.entries;
+        inner
+            .order
+            .retain(|(id, tick)| entries.get(id).is_some_and(|entry| entry.tick == *tick));
+    }
+
+    fn get(&self, id: ObjectIdentifier) -> Option<Arc<Vec<u8>>> {
+        let mut inner = self.inner.get();
+        inner.tick += 1;
+        let tick = inner.tick;
+        let entry = inner.entries.get_mut(&id)?;
+        let data = entry.data.clone();
+        entry.tick = tick;
+        inner.order.push_back((id, tick));
+        // Hits refresh recency without allocating an unbounded history. Compact
+        // only when stale records clearly dominate the live entry count.
+        if inner.order.len() > inner.entries.len().saturating_mul(2) + 64 {
+            Self::compact_order(&mut inner);
+        }
+        Some(data)
+    }
+
+    fn insert(&self, id: ObjectIdentifier, data: Arc<Vec<u8>>) {
+        let len = data.len();
+        if len > DECODED_STREAM_CACHE_BUDGET.min(DECODED_STREAM_CACHE_MAX_ENTRY) {
+            return;
+        }
+        let mut inner = self.inner.get();
+        if inner.entries.contains_key(&id) {
+            return;
+        }
+        if inner.order.len() > inner.entries.len().saturating_mul(2) + 64 {
+            Self::compact_order(&mut inner);
+        }
+        while inner.bytes + len > DECODED_STREAM_CACHE_BUDGET
+            || inner.entries.len() >= DECODED_STREAM_CACHE_MAX_ENTRIES
+        {
+            let Some((candidate, candidate_tick)) = inner.order.pop_front() else {
+                break;
+            };
+            let current = inner.entries.get(&candidate).map(|entry| entry.tick);
+            if current == Some(candidate_tick)
+                && let Some(removed) = inner.entries.remove(&candidate)
+            {
+                inner.bytes -= removed.data.len();
+            }
+        }
+        inner.tick += 1;
+        let tick = inner.tick;
+        inner.bytes += len;
+        inner
+            .entries
+            .insert(id, DecodedStreamEntry { data, tick });
+        inner.order.push_back((id, tick));
+    }
+}
+
+#[cfg(test)]
+mod decoded_stream_cache_tests {
+    use super::*;
+
+    fn object(number: u32) -> ObjectIdentifier {
+        ObjectIdentifier::new(number, 0)
+    }
+
+    fn stream(len: usize, fill: u8) -> Arc<Vec<u8>> {
+        Arc::new(vec![fill; len])
+    }
+
+    #[test]
+    fn hits_refresh_and_the_byte_budget_evicts_the_least_recent_use() {
+        let cache = DecodedStreamCache::default();
+        let six_mib = 6 * 1024 * 1024;
+        cache.insert(object(1), stream(six_mib, 1));
+        cache.insert(object(2), stream(six_mib, 2));
+        assert!(cache.get(object(1)).is_some());
+        cache.insert(object(3), stream(six_mib, 3));
+
+        assert!(cache.get(object(1)).is_some(), "recently used stream was evicted");
+        assert!(cache.get(object(2)).is_none(), "least recently used stream stayed");
+        assert!(cache.get(object(3)).is_some());
+        assert_eq!(cache.inner.get().bytes, 2 * six_mib);
+    }
+
+    #[test]
+    fn oversized_streams_are_not_retained() {
+        let cache = DecodedStreamCache::default();
+        let too_large = DECODED_STREAM_CACHE_MAX_ENTRY + 1;
+        cache.insert(object(1), stream(too_large, 1));
+        assert!(cache.get(object(1)).is_none());
+        assert_eq!(cache.inner.get().bytes, 0);
+    }
+
+    #[test]
+    fn repeated_hits_keep_the_order_queue_bounded() {
+        let cache = DecodedStreamCache::default();
+        cache.insert(object(1), stream(1024, 1));
+        for _ in 0..100_000 {
+            assert!(cache.get(object(1)).is_some());
+        }
+        let inner = cache.inner.get();
+        assert!(inner.order.len() <= inner.entries.len() * 2 + 65);
+    }
+
+    #[test]
+    fn entry_count_is_bounded_even_below_the_byte_budget() {
+        let cache = DecodedStreamCache::default();
+        for number in 1..=(DECODED_STREAM_CACHE_MAX_ENTRIES as u32 + 16) {
+            cache.insert(object(number), stream(8, number as u8));
+        }
+        let inner = cache.inner.get();
+        assert_eq!(inner.entries.len(), DECODED_STREAM_CACHE_MAX_ENTRIES);
+        assert!(inner.order.len() <= inner.entries.len() * 2 + 65);
+    }
 }
 
 #[derive(Debug, Clone)]

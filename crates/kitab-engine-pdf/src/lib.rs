@@ -18,13 +18,16 @@ use kitab_pdf_scene::device::{DEFAULT_DETAIL, SceneInfo, compile_page_at_when};
 use kitab_pdf_scene::hayro_syntax::Pdf;
 use kitab_pdf_scene::text::{GlyphChar, LinkRef, page_links, reading_chars};
 use kitab_render_cpu::image_cache::{ImageCacheArena, ImagePixmapCache};
-use kitab_render_cpu::native::{SceneOptions, render_into_cached, render_with_transform_cached};
+use kitab_render_cpu::native::{
+    SceneOptions, render_into_cached_when, render_with_transform_cached_when,
+    render_with_transform_indexed_cached_when,
+};
 use kitab_ui::engine::{
     DocEngine, DocHandle, ExportKind, Exported, PageOp, SignRequest, TrustedCert, Wanted,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod area_cache;
@@ -185,6 +188,9 @@ mod gpu_cache_tests;
 mod rendering_tests;
 
 #[cfg(test)]
+mod adaptive_policy_tests;
+
+#[cfg(test)]
 mod deep_zoom_tests;
 
 #[cfg(test)]
@@ -211,8 +217,6 @@ struct Gpu {
     unavailable: bool,
     /// How many pages it has drawn, for the trace log and the tests.
     pages: u64,
-    /// Pages it refused (soft mask, budget, device failure) and the CPU drew.
-    fallbacks: u64,
     /// When the renderer last drew something. An idle one gives its page
     /// textures back after a while (and the device itself after a long while):
     /// those are the only ways to give the driver back what vello and wgpu keep
@@ -461,6 +465,14 @@ struct Doc {
     >,
 }
 
+impl Drop for Doc {
+    fn drop(&mut self) {
+        // Parsed outline fonts are shared across pages of this document only.
+        // Release this document's share as soon as its last handle goes away.
+        kitab_pdf_scene::release_document_fonts(self.pdf.instance_id());
+    }
+}
+
 /// Cancellation is distinct from a GPU failure: cancelled work must not start a CPU draw.
 enum GpuAttempt {
     Rendered(SharedPage),
@@ -480,6 +492,30 @@ fn request_is_current(
         && wanted()
 }
 
+/// Take the engine-wide GPU lock without parking a cancelled request on it.
+///
+/// A software-adapter frame or a chunked vector page can keep the lock for
+/// hundreds of milliseconds. A request that was superseded while it waited must
+/// stop here instead of occupying a background worker (and taking the lock
+/// ahead of a visible request) just to observe its own cancellation.
+fn lock_gpu_while<'a>(
+    gpu: &'a Mutex<Gpu>,
+    check: &Wanted,
+) -> Option<std::sync::MutexGuard<'a, Gpu>> {
+    loop {
+        if !check() {
+            return None;
+        }
+        match gpu.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+        }
+    }
+}
+
 /// A synchronous render may wait for a scene, the CPU pool or the GPU lock.
 /// Count it before those waits and balance every exit, including unwinding.
 struct RenderInFlight<'a>(&'a AtomicU64);
@@ -497,11 +533,86 @@ impl Drop for RenderInFlight<'_> {
     }
 }
 
+/// Which rasterizer `render_shared` should prefer for PDF pages.
+///
+/// `Auto` keeps GPU-first rendering for small pages and discrete GPUs. On an
+/// integrated or software adapter, a whole page that has more than the
+/// single-scene drawing ceiling and contains no images is sent straight to
+/// the native CPU rasterizer instead of paying for a chunked Vello encode and
+/// GPU wait. Existing GPU result-cache hits are still served first.
+///
+/// `KITAB_PDF_RENDERER=auto|gpu|cpu` selects the initial policy. `gpu` keeps
+/// the old GPU-first behavior and `cpu` bypasses the GPU for PDF pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RendererPolicy {
+    Auto = 0,
+    Gpu = 1,
+    Cpu = 2,
+}
+
+impl RendererPolicy {
+    fn code(self) -> u8 {
+        self as u8
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Gpu,
+            2 => Self::Cpu,
+            _ => Self::Auto,
+        }
+    }
+
+    fn from_env() -> Self {
+        let Some(value) = std::env::var_os("KITAB_PDF_RENDERER") else {
+            return Self::Auto;
+        };
+        match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "gpu" => Self::Gpu,
+            "cpu" => Self::Cpu,
+            other => {
+                trace_gpu(&format!(
+                    "renderer: unknown KITAB_PDF_RENDERER={other:?}, using auto"
+                ));
+                Self::Auto
+            }
+        }
+    }
+}
+
+/// The automatic route is deliberately narrow: it must be a whole-page
+/// vector request on an adapter that shares memory with the CPU, large enough
+/// that the GPU's single-scene ceiling forces chunking, with no raster images
+/// that the CPU would have to copy/premultiply for every draw. Everything else
+/// keeps the established GPU-first route. D116 measured this case (ZZZ4 page 7,
+/// 101,149 vector items, no images) at 69–120 ms on the native CPU rasterizer
+/// versus 146–228 ms through the chunked GPU path on an Intel integrated GPU.
+fn auto_prefers_cpu(
+    policy: RendererPolicy,
+    integrated_or_software: bool,
+    scene_items: usize,
+    scene_has_images: bool,
+    tile_request: bool,
+) -> bool {
+    policy == RendererPolicy::Auto
+        && integrated_or_software
+        && !tile_request
+        && scene_items > kitab_render_gpu::scene::MAX_ITEMS
+        && !scene_has_images
+}
+
 /// Renders PDFs through `kitab-pdf-scene` instead of MuPDF.
 pub struct PdfSceneEngine {
     next: AtomicU64,
     docs: Mutex<HashMap<DocHandle, Arc<Doc>>>,
     gpu: Arc<Mutex<Gpu>>,
+    /// GPU fallbacks and automatic CPU routing are counted outside the GPU
+    /// mutex: a fallback must not wait for a long render merely to increment a
+    /// diagnostic, and the CPU route must stay independent of the GPU lock.
+    gpu_fallbacks: AtomicU64,
+    gpu_policy_skips: AtomicU64,
     rendering: AtomicU64,
     /// Low bits hold options; upper bits are a monotonically increasing revision.
     /// Publishing settings never waits for scene compilation or GPU submission.
@@ -520,6 +631,8 @@ pub struct PdfSceneEngine {
     /// Pixel payloads shared across GPU encodings of the same scene (D1).
     /// `KITAB_PDF_GPU_BLOB_CACHE=0` disables reuse for same-binary A/B runs.
     gpu_blobs: kitab_render_gpu::image_blob_cache::ImageBlobCache,
+    /// Backend preference, stored as a `RendererPolicy` discriminator.
+    renderer_policy: AtomicU8,
 }
 
 /// Concurrent scene compilations across the engine. One compile is tens of
@@ -566,6 +679,8 @@ impl Default for PdfSceneEngine {
             next: AtomicU64::new(0),
             docs: Mutex::new(HashMap::new()),
             gpu: Arc::new(Mutex::new(Gpu::default())),
+            gpu_fallbacks: AtomicU64::new(0),
+            gpu_policy_skips: AtomicU64::new(0),
             rendering: AtomicU64::new(0),
             image_settings: Arc::new(AtomicU64::new(0)),
             scene_admission: scene_flight::HeavyAdmission::new(SCENE_ADMISSION),
@@ -576,6 +691,7 @@ impl Default for PdfSceneEngine {
             image_cache: ImageCacheArena::from_env(),
             share_image_cache: share_image_cache(),
             gpu_blobs: kitab_render_gpu::image_blob_cache::ImageBlobCache::from_env(),
+            renderer_policy: AtomicU8::new(RendererPolicy::from_env().code()),
         }
     }
 }
@@ -592,6 +708,17 @@ impl PdfSceneEngine {
         let engine = Self::new();
         engine.gpu.lock().unwrap().window_luid = Some(luid);
         engine
+    }
+
+    /// Which backend policy new PDF render requests follow.
+    pub fn renderer_policy(&self) -> RendererPolicy {
+        RendererPolicy::from_code(self.renderer_policy.load(Ordering::Acquire))
+    }
+
+    /// Override the backend policy for this engine. Existing cached GPU pages
+    /// remain eligible under `Auto`; `Cpu` bypasses the GPU entirely.
+    pub fn set_renderer_policy(&self, policy: RendererPolicy) {
+        self.renderer_policy.store(policy.code(), Ordering::Release);
     }
 
     /// Reuse counters and retained bytes of the engine-wide image cache.
@@ -799,16 +926,26 @@ impl PdfSceneEngine {
         let bitmap = match req.tile {
             Some(tile) => {
                 let index = tile_index(&doc, req.page, &scene);
-                render_tile_bitmap(
+                render_tile_bitmap_when(
                     &scene,
                     scale,
                     req.rotation,
                     tile,
                     &doc.image_cache,
                     index.as_deref(),
+                    Some(&scene_check),
                 )?
             }
-            None => render_page_bitmap(&scene, scale, req.rotation, &doc.image_cache),
+            None => render_page_bitmap_when(
+                &scene,
+                scale,
+                req.rotation,
+                &doc.image_cache,
+                Some(&scene_check),
+            ),
+        };
+        let Some(bitmap) = bitmap else {
+            return Ok(None);
         };
         if request_is_current(&doc, &req, check.as_ref()) {
             Ok(Some(bitmap))
@@ -891,7 +1028,9 @@ impl PdfSceneEngine {
         let mut timing =
             pipeline_trace::Trace::new("gpu", doc, req.page, key.image_settings, scale);
         let cache_allowed = std::env::var_os("KITAB_PDF_NO_GPU_CACHE").is_none();
-        if let Ok(mut gpu) = timing.measure("gpu_cache_lock_wait", || self.gpu.lock()) {
+        if let Some(mut gpu) =
+            timing.measure("gpu_cache_lock_wait", || lock_gpu_while(&self.gpu, check))
+        {
             if !request_is_current(doc, req, check.as_ref()) {
                 return GpuAttempt::Cancelled;
             }
@@ -948,10 +1087,17 @@ impl PdfSceneEngine {
         // Opening the renderer costs ~0.7 s, so this thread never does it: ask
         // for a background warm-up and let this page, and the ones that arrive
         // while it opens, be drawn by the CPU.
-        let ready = timing
-            .measure("gpu_ready_lock_wait", || self.gpu.lock())
-            .map(|gpu| request_is_current(doc, req, check.as_ref()) && gpu.renderer.is_some())
-            .unwrap_or(false);
+        let (ready, integrated_or_software) = timing
+            .measure("gpu_ready_lock_wait", || lock_gpu_while(&self.gpu, check))
+            .map(|gpu| {
+                (
+                    request_is_current(doc, req, check.as_ref()) && gpu.renderer.is_some(),
+                    gpu.renderer
+                        .as_ref()
+                        .is_some_and(|renderer| renderer.is_integrated_or_software()),
+                )
+            })
+            .unwrap_or((false, false));
         if !request_is_current(doc, req, check.as_ref()) {
             return GpuAttempt::Cancelled;
         }
@@ -962,6 +1108,15 @@ impl PdfSceneEngine {
             ));
             warm_in_background(&self.gpu);
             return GpuAttempt::Fallback;
+        }
+        if auto_prefers_cpu(
+            self.renderer_policy(),
+            integrated_or_software,
+            scene.items.len(),
+            scene_has_images(doc, req.page, &scene),
+            req.tile.is_some(),
+        ) {
+            return self.note_cpu_preferred(req.page, check);
         }
         let scene =
             match self.shared_area(doc, req.page, scene, scale, key.image_settings, interest) {
@@ -989,10 +1144,11 @@ impl PdfSceneEngine {
         } else {
             None
         };
-        let mut gpu = match timing.measure("gpu_render_lock_wait", || self.gpu.lock()) {
-            Ok(gpu) => gpu,
-            Err(_) => return GpuAttempt::Fallback,
-        };
+        let mut gpu =
+            match timing.measure("gpu_render_lock_wait", || lock_gpu_while(&self.gpu, check)) {
+                Some(gpu) => gpu,
+                None => return GpuAttempt::Cancelled,
+            };
         if !request_is_current(doc, req, check.as_ref()) {
             return GpuAttempt::Cancelled;
         }
@@ -1099,7 +1255,10 @@ impl PdfSceneEngine {
             let stages = renderer.last_render_timings();
             if stages.prepare_ns != 0 {
                 timing.record("gpu_renderer_prepare", u128::from(stages.prepare_ns));
-                timing.record("gpu_renderer_encode_submit", u128::from(stages.encode_submit_ns));
+                timing.record(
+                    "gpu_renderer_encode_submit",
+                    u128::from(stages.encode_submit_ns),
+                );
                 timing.record("gpu_renderer_wait", u128::from(stages.wait_ns));
             }
         }
@@ -1148,36 +1307,54 @@ impl PdfSceneEngine {
                 // `Unsupported::SoftMask` lands here (and so would a lost
                 // device): the page is drawn on the CPU instead of failing.
                 trace_gpu(&format!("gpu: page {} fell back ({error:#})", req.page));
-                gpu.fallbacks += 1;
+                self.gpu_fallbacks.fetch_add(1, Ordering::Relaxed);
                 GpuAttempt::Fallback
             }
         }
     }
 
     fn note_fallback(&self, reason: &str, check: &Wanted) -> GpuAttempt {
-        trace_gpu(&format!("gpu: page fell back ({reason})"));
-        if let Ok(mut gpu) = self.gpu.lock() {
-            // The request can expire while this waits for the lock. Counting it
-            // would report a fallback that render_bitmap then never draws.
-            if !check() {
-                return GpuAttempt::Cancelled;
-            }
-            gpu.fallbacks += 1;
+        if !check() {
+            return GpuAttempt::Cancelled;
         }
+        trace_gpu(&format!("gpu: page fell back ({reason})"));
+        // A fallback is about to draw on the CPU. Counting it must never wait
+        // for the GPU lock held by an in-flight GPU render.
+        self.gpu_fallbacks.fetch_add(1, Ordering::Relaxed);
+        GpuAttempt::Fallback
+    }
+
+    /// Route this request to the CPU by policy, without trying the GPU.
+    fn note_cpu_preferred(&self, page: u32, check: &Wanted) -> GpuAttempt {
+        if !check() {
+            return GpuAttempt::Cancelled;
+        }
+        trace_gpu(&format!(
+            "gpu: page {page} sent to the CPU by the automatic renderer policy"
+        ));
+        // The whole point of this route is not to participate in GPU work,
+        // including waiting on its mutex for diagnostics.
+        self.gpu_policy_skips.fetch_add(1, Ordering::Relaxed);
         GpuAttempt::Fallback
     }
 
     /// Pages the GPU drew, and pages it handed back to the CPU.
     pub fn gpu_counts(&self) -> (u64, u64) {
-        self.gpu
-            .lock()
-            .map(|gpu| (gpu.pages, gpu.fallbacks))
-            .unwrap_or((0, 0))
+        let pages = self.gpu.lock().map(|gpu| gpu.pages).unwrap_or(0);
+        (pages, self.gpu_fallbacks.load(Ordering::Relaxed))
     }
 
     /// Completed requests reused without encoding, rasterizing or allocating.
     pub fn gpu_cache_hits(&self) -> u64 {
         self.gpu.lock().map(|gpu| gpu.cache_hits).unwrap_or(0)
+    }
+
+    /// Whole pages deliberately sent to the CPU by [`RendererPolicy::Auto`].
+    ///
+    /// These do not appear in the fallback half of [`Self::gpu_counts`]:
+    /// nothing failed, the CPU was predicted (and on D116 measured) faster.
+    pub fn gpu_policy_skips(&self) -> u64 {
+        self.gpu_policy_skips.load(Ordering::Relaxed)
     }
 
     /// Enable exact result reuse for this engine. Benchmarks can disable it to
@@ -1383,6 +1560,12 @@ impl DocEngine for PdfSceneEngine {
         if !check() {
             return Ok(None);
         }
+        if self.renderer_policy() == RendererPolicy::Cpu {
+            return kitab_pdf_scene::sampling::with_nearest(image_settings & 4 != 0, || {
+                self.render_bitmap(doc, req, &check)
+                    .map(|rendered| rendered.map(Rendered::Bytes))
+            });
+        }
         kitab_pdf_scene::sampling::with_nearest(image_settings & 4 != 0, || {
             match self.render_on_gpu(doc, &req, &check) {
                 GpuAttempt::Rendered(shared) if check() => Ok(Some(Rendered::Shared(shared))),
@@ -1573,7 +1756,23 @@ fn render_tile_bitmap(
     image_cache: &ImagePixmapCache,
     index: Option<&kitab_pdf_scene::SceneIndex>,
 ) -> Result<Bitmap, String> {
+    let bitmap = render_tile_bitmap_when(scene, scale, rotation, tile, image_cache, index, None)?;
+    bitmap.ok_or_else(|| "an uncancelled tile render produced no bitmap".to_string())
+}
+
+fn render_tile_bitmap_when(
+    scene: &Arc<kitab_pdf_scene::PageScene>,
+    scale: f64,
+    rotation: u16,
+    tile: kitab_core::TilePx,
+    image_cache: &ImagePixmapCache,
+    index: Option<&kitab_pdf_scene::SceneIndex>,
+    wanted: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<Option<Bitmap>, String> {
     use kitab_pdf_scene::kurbo::Affine;
+    if wanted.is_some_and(|wanted| !wanted()) {
+        return Ok(None);
+    }
     let width = u16::try_from(tile.w).ok().filter(|width| *width > 0);
     let height = u16::try_from(tile.h).ok().filter(|height| *height > 0);
     let (Some(width), Some(height)) = (width, height) else {
@@ -1586,8 +1785,8 @@ fn render_tile_bitmap(
         scale,
         white_background: true,
     };
-    Ok(into_bitmap(if let Some(index) = index {
-        kitab_render_cpu::native::render_with_transform_indexed_cached(
+    let pixmap = if let Some(index) = index {
+        render_with_transform_indexed_cached_when(
             scene,
             &options,
             width,
@@ -1595,17 +1794,20 @@ fn render_tile_bitmap(
             base,
             Some(image_cache),
             index,
+            wanted,
         )
     } else {
-        render_with_transform_cached(
+        render_with_transform_cached_when(
             scene,
             &options,
             width,
             height,
             base,
             Some(image_cache),
+            wanted,
         )
-    }))
+    };
+    Ok(pixmap.map(into_bitmap))
 }
 
 /// Whether a page carries annotations whose appearance hayro does not draw.
@@ -1710,6 +1912,38 @@ impl<F: DocEngine> RoutingEngine<F> {
         self.pdf.warm_gpu_in_background();
     }
 
+    /// Open the PDF GPU renderer synchronously (probes and tests that need a
+    /// deterministic ready renderer; the app uses [`Self::warm_gpu`]).
+    pub fn warm_gpu_now(&self) {
+        self.pdf.warm_gpu();
+    }
+
+    /// Which PDF rasterizer policy this router follows.
+    pub fn renderer_policy(&self) -> RendererPolicy {
+        self.pdf.renderer_policy()
+    }
+
+    /// Override the PDF rasterizer policy (for example from a preference or
+    /// a benchmark); see [`RendererPolicy`].
+    pub fn set_renderer_policy(&self, policy: RendererPolicy) {
+        self.pdf.set_renderer_policy(policy);
+    }
+
+    /// GPU-rendered pages and GPU fallbacks for this router's PDF engine.
+    pub fn gpu_counts(&self) -> (u64, u64) {
+        self.pdf.gpu_counts()
+    }
+
+    /// Whole pages routed to the CPU by the automatic policy on this router.
+    pub fn gpu_policy_skips(&self) -> u64 {
+        self.pdf.gpu_policy_skips()
+    }
+
+    /// Cached GPU pages returned without drawing on this router.
+    pub fn gpu_cache_hits(&self) -> u64 {
+        self.pdf.gpu_cache_hits()
+    }
+
     /// The fallback engine's handle for the PDF behind `doc`, opened on first use.
     ///
     /// Pages that need appearances hayro cannot draw (annotations, decisions D14) are
@@ -1737,7 +1971,8 @@ impl<F: DocEngine> RoutingEngine<F> {
                 true,
             )
         } else {
-            self.fallback.open(&document.path, document.password.as_deref())
+            self.fallback
+                .open(&document.path, document.password.as_deref())
         };
         let (handle, _info) = opened.ok()?;
         if document.closed.load(Ordering::Acquire) {
@@ -2282,12 +2517,9 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
             }
             return Ok(result);
         }
-        let (handle, info) = self.fallback.open_styled_released(
-            path,
-            password,
-            style,
-            release_file,
-        )?;
+        let (handle, info) =
+            self.fallback
+                .open_styled_released(path, password, style, release_file)?;
         self.remember(handle, Owner::Fallback);
         Ok((handle, info))
     }
@@ -2572,6 +2804,22 @@ impl SceneCache {
                 self.image_bytes = self.image_bytes.saturating_sub(old.info.image_bytes);
             }
         }
+    }
+}
+
+/// Whether the compiled scene holds raster pixels. `SceneInfo::scaled_images`
+/// only counts images decoded below source resolution, so use the recorded
+/// image byte total instead: zero means every item is vector/colour only.
+/// This reads the metadata of the exact cached scene the caller holds; on a
+/// missing/evicted entry it returns conservatively `true` and leaves rendering
+/// on the established GPU-first route.
+fn scene_has_images(doc: &Doc, page: u32, scene: &Arc<kitab_pdf_scene::PageScene>) -> bool {
+    let Ok(cache) = doc.scenes.lock() else {
+        return true;
+    };
+    match cache.pages.get(&page) {
+        Some(cached) if Arc::ptr_eq(&cached.scene, scene) => cached.info.image_bytes != 0,
+        _ => true,
     }
 }
 
@@ -2863,6 +3111,20 @@ fn render_page_bitmap(
     rotation: u16,
     image_cache: &ImagePixmapCache,
 ) -> Bitmap {
+    render_page_bitmap_when(scene, scale, rotation, image_cache, None)
+        .expect("an uncancelled page render produces a bitmap")
+}
+
+fn render_page_bitmap_when(
+    scene: &Arc<kitab_pdf_scene::PageScene>,
+    scale: f64,
+    rotation: u16,
+    image_cache: &ImagePixmapCache,
+    wanted: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Option<Bitmap> {
+    if wanted.is_some_and(|wanted| !wanted()) {
+        return None;
+    }
     let (page_width, page_height, rotate) = rotated_page(scene, rotation);
     let (scale, width, height) = page_render_size(page_width, page_height, scale);
     let options = SceneOptions {
@@ -2872,7 +3134,7 @@ fn render_page_bitmap(
     let mut bitmap = if rotation % 360 == 0 {
         // The usual path still writes straight into the buffer kitab receives.
         let mut bgra = vec![0u8; usize::from(width) * usize::from(height) * 4];
-        render_into_cached(scene, &options, &mut bgra, image_cache);
+        render_into_cached_when(scene, &options, &mut bgra, image_cache, wanted)?;
         swap_red_blue(&mut bgra);
         Bitmap {
             width: u32::from(width),
@@ -2880,18 +3142,19 @@ fn render_page_bitmap(
             bgra,
         }
     } else {
-        into_bitmap(render_with_transform_cached(
+        into_bitmap(render_with_transform_cached_when(
             scene,
             &options,
             width,
             height,
             kitab_pdf_scene::kurbo::Affine::scale(scale) * rotate,
             Some(image_cache),
-        ))
+            wanted,
+        )?)
     };
     // Match the GPU coverage curve for monochrome whole-page stand-ins.
     if let Some(ink) = scene.monochrome_ink() {
         text_contrast(&mut bitmap.bgra, ink);
     }
-    bitmap
+    Some(bitmap)
 }

@@ -151,12 +151,17 @@ fn cached_image_survives_intervening_solid_only_renders() {
     for _ in 0..4 {
         let empty = renderer.render_page(&solid, 1.0).unwrap();
         let blank = renderer.read_pixels(&empty).unwrap();
-        assert_ne!(reference, blank, "the reference must contain visible image ink");
+        assert_ne!(
+            reference, blank,
+            "the reference must contain visible image ink"
+        );
         let next = renderer
             .render_page_with_check_payloads(&page, 1.0, None, &|| true, Some(&payloads))
             .unwrap();
-        assert!(renderer.read_pixels(&next).unwrap() == reference,
-            "a solid-only request must not erase cached image pixels");
+        assert!(
+            renderer.read_pixels(&next).unwrap() == reference,
+            "a solid-only request must not erase cached image pixels"
+        );
     }
 }
 
@@ -180,7 +185,10 @@ fn a_cached_tile_keeps_the_original_blob_and_a_miss_keeps_a_small_crop() {
     let warm = encode();
     let warm_images = images(&warm);
     assert_eq!(warm_images.len(), 1);
-    assert_eq!((warm_images[0].width, warm_images[0].height), (WIDTH, HEIGHT));
+    assert_eq!(
+        (warm_images[0].width, warm_images[0].height),
+        (WIDTH, HEIGHT)
+    );
     assert_eq!(
         warm_images[0].data.id(),
         payloads.blobs.values().next().unwrap().id(),
@@ -302,7 +310,10 @@ fn assert_same_gpu_pixels(legacy: &[u8], reused: &[u8], label: &str) {
         // Crop vs original uses a differently translated f32 inverse brush
         // transform. Allow one final UNORM rounding level, never sparse large
         // errors hidden by an image-wide average.
-        assert!(delta <= 1, "{label}: byte {index} differs by {delta}: {a} -> {b}");
+        assert!(
+            delta <= 1,
+            "{label}: byte {index} differs by {delta}: {a} -> {b}"
+        );
     }
     eprintln!("{label}: GPU max delta={maximum}, changed channels={changed}");
 }
@@ -368,7 +379,10 @@ fn assert_cpu_interior(
             }
         }
     }
-    assert!(tested >= 100, "{label}: only {tested} interior pixels compared");
+    assert!(
+        tested >= 100,
+        "{label}: only {tested} interior pixels compared"
+    );
     assert!(ink >= 25, "{label}: only {ink} visible reference pixels");
     eprintln!("{label}: CPU interior pixels={tested}, max delta={maximum}");
 }
@@ -401,17 +415,31 @@ fn cached_color_alpha_tiles_preserve_sampling_affines_and_true_image_edges() {
                         let center = affine(matrix) * Point::new(source.0, source.1);
                         let size = (40, 36);
                         let origin = (
-                            (center.x * scale - f64::from(size.0) / 2.0).max(0.0).floor() as u32,
-                            (center.y * scale - f64::from(size.1) / 2.0).max(0.0).floor() as u32,
+                            (center.x * scale - f64::from(size.0) / 2.0)
+                                .max(0.0)
+                                .floor() as u32,
+                            (center.y * scale - f64::from(size.1) / 2.0)
+                                .max(0.0)
+                                .floor() as u32,
                         );
-                        let label = format!("nearest={nearest}/matrix={matrix_index}/scale={scale}/edge={edge_index}");
+                        let label = format!(
+                            "nearest={nearest}/matrix={matrix_index}/scale={scale}/edge={edge_index}"
+                        );
                         payloads.enable(false);
                         let legacy = gpu_tile(&mut renderer, &page, &payloads, scale, origin, size);
                         let before = payloads.hits.load(Ordering::Relaxed);
                         payloads.enable(true);
                         let reused = gpu_tile(&mut renderer, &page, &payloads, scale, origin, size);
-                        assert_eq!(payloads.hits.load(Ordering::Relaxed) - before, 1, "{label}: cached branch not exercised");
-                        assert_eq!(payloads.creates.load(Ordering::Relaxed), 0, "{label}: unexpected whole-image creation");
+                        assert_eq!(
+                            payloads.hits.load(Ordering::Relaxed) - before,
+                            1,
+                            "{label}: cached branch not exercised"
+                        );
+                        assert_eq!(
+                            payloads.creates.load(Ordering::Relaxed),
+                            0,
+                            "{label}: unexpected whole-image creation"
+                        );
                         assert_same_gpu_pixels(&legacy, &reused, &label);
                         // CPU premultiplies each u8 texel before filtering; GPU
                         // filters floating-point premultiplied values. Two
@@ -472,7 +500,11 @@ fn cached_images_inside_nested_alpha_and_gray_luminosity_masks_keep_the_backdrop
     let matrix = [1.0, 0.25, 0.375, 1.0, 12.375, 11.625];
     let page = masked_page(matrix);
     let payloads = Payloads::new(&page);
-    assert_eq!(payloads.blobs.len(), 3, "source, alpha content and nested gray content");
+    assert_eq!(
+        payloads.blobs.len(),
+        3,
+        "source, alpha content and nested gray content"
+    );
     for nearest in [false, true] {
         sampling::with_nearest(nearest, || {
             for (scale, origin) in [(1.0, (35, 32)), (1.3125, (45, 42))] {
@@ -483,7 +515,11 @@ fn cached_images_inside_nested_alpha_and_gray_luminosity_masks_keep_the_backdrop
                 let before = payloads.hits.load(Ordering::Relaxed);
                 payloads.enable(true);
                 let reused = gpu_tile(&mut renderer, &page, &payloads, scale, origin, size);
-                assert_eq!(payloads.hits.load(Ordering::Relaxed) - before, 3, "{label}: all nested image lookups must hit");
+                assert_eq!(
+                    payloads.hits.load(Ordering::Relaxed) - before,
+                    3,
+                    "{label}: all nested image lookups must hit"
+                );
                 assert_eq!(payloads.creates.load(Ordering::Relaxed), 0);
                 assert_same_gpu_pixels(&legacy, &reused, &label);
                 // Source and two masks add two u8 coverage/composite roundings

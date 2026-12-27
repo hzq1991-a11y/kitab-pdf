@@ -414,11 +414,11 @@ fn pdf_doc_char(byte: u8) -> char {
 }
 
 fn run_device<'a>(
-    _pdf: &'a Pdf,
+    pdf: &'a Pdf,
     page: &Page<'a>,
     device: &mut impl Device<'a>,
 ) -> Result<(), SceneError> {
-    let cache = InterpreterCache::new();
+    let cache = InterpreterCache::new_for_document(pdf.instance_id());
     let transform = page.initial_transform(true).to_kurbo();
     let crop_box = page.intersected_crop_box().to_kurbo();
     let mut state = Context::new(

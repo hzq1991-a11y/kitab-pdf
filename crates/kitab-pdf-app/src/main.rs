@@ -328,7 +328,10 @@ impl Library for FileLibrary {
         // win no matter which detached task runs first.
         let mut db = self.db.lock().unwrap_or_else(|poison| poison.into_inner());
         {
-            let mut orders = self.orders.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut orders = self
+                .orders
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             let latest = orders.states.entry(path.clone()).or_insert(0);
             if order <= *latest {
                 trace(&format!(
@@ -557,7 +560,10 @@ impl Library for FileLibrary {
     fn save_session_ordered(&self, tabs: Vec<SessionTab>, order: u64) {
         let mut db = self.db.lock().unwrap_or_else(|poison| poison.into_inner());
         {
-            let mut orders = self.orders.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut orders = self
+                .orders
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             if order <= orders.session {
                 trace(&format!(
                     "library: ignored older session order={order} latest={}",
@@ -1259,7 +1265,11 @@ mod tests {
         library.save_state_ordered(&doc, older, older_ticket); // late older snapshot
         {
             let db = library.db.lock().unwrap();
-            let entry = db.docs.iter().find(|entry| entry.path == canonical(&doc)).unwrap();
+            let entry = db
+                .docs
+                .iter()
+                .find(|entry| entry.path == canonical(&doc))
+                .unwrap();
             assert_eq!(entry.state.unwrap().page, 40);
             assert_eq!(entry.progress, 0.8);
         }
@@ -1267,7 +1277,11 @@ mod tests {
         library.save_state_ordered(&doc, older, scrolled_back_ticket);
         {
             let db = library.db.lock().unwrap();
-            let entry = db.docs.iter().find(|entry| entry.path == canonical(&doc)).unwrap();
+            let entry = db
+                .docs
+                .iter()
+                .find(|entry| entry.path == canonical(&doc))
+                .unwrap();
             assert_eq!(entry.state.unwrap().page, 3);
             assert_eq!(entry.progress, 0.06);
         }
@@ -1310,7 +1324,10 @@ mod tests {
         let closed_state = state(31, 0.39);
         let final_tabs = tabs_new.clone();
         library.save_on_quit(
-            vec![(closed_doc.clone(), closed_state), (doc.clone(), final_state)],
+            vec![
+                (closed_doc.clone(), closed_state),
+                (doc.clone(), final_state),
+            ],
             Some(final_tabs.clone()),
         );
         library.save_state_ordered(&doc, older, stale_state_ticket);
@@ -1319,10 +1336,18 @@ mod tests {
         assert_eq!(reopened.last_session(), final_tabs);
         {
             let db = reopened.db.lock().unwrap();
-            let entry = db.docs.iter().find(|entry| entry.path == canonical(&doc)).unwrap();
+            let entry = db
+                .docs
+                .iter()
+                .find(|entry| entry.path == canonical(&doc))
+                .unwrap();
             assert_eq!(entry.state.unwrap().page, 77);
             assert_eq!(entry.progress, 0.95);
-            let entry = db.docs.iter().find(|entry| entry.path == canonical(&closed_doc)).unwrap();
+            let entry = db
+                .docs
+                .iter()
+                .find(|entry| entry.path == canonical(&closed_doc))
+                .unwrap();
             assert_eq!(entry.state.unwrap().page, 31);
             assert_eq!(entry.progress, 0.39);
         }

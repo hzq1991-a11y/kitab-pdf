@@ -121,7 +121,7 @@ fn assert_ink_and_text(pdf: &Pdf, expected: &str) -> Vec<BezPath> {
                     "empty/missing substitute outline: {bounds:?}"
                 );
                 assert!(outline.segments().count() > 3, "missing glyph ink");
-                Some(outline.clone())
+                Some(outline.as_ref().clone())
             }
             _ => None,
         })
@@ -271,7 +271,13 @@ fn supplied_vertical_fixture_has_rotated_text_axes() {
     let pdf = Pdf::new(std::fs::read(path).unwrap()).unwrap();
     let chars = reading_chars(&pdf, 0).unwrap();
     let vertical = chars.iter().filter(|ch| ch.vertical).count();
-    assert!(vertical > 500, "rotated columns were not detected: {vertical}");
-    let first_line = chars.iter().filter(|ch| ch.line == chars[0].line).collect::<Vec<_>>();
+    assert!(
+        vertical > 500,
+        "rotated columns were not detected: {vertical}"
+    );
+    let first_line = chars
+        .iter()
+        .filter(|ch| ch.line == chars[0].line)
+        .collect::<Vec<_>>();
     assert!(first_line.windows(2).all(|pair| pair[0].y <= pair[1].y));
 }

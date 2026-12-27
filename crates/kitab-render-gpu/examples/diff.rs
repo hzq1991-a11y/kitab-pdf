@@ -397,6 +397,7 @@ fn flatten_glyphs(mut scene: kitab_pdf_scene::PageScene) -> kitab_pdf_scene::Pag
                 transform,
                 paint,
             } => {
+                let mut outline = std::sync::Arc::unwrap_or_clone(outline);
                 outline.apply_affine(transform);
                 Item::Fill {
                     path: outline,

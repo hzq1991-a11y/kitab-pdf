@@ -737,8 +737,10 @@ impl<'a> Device<'a> for SceneDevice<'_> {
                 }
                 if let Glyph::Outline(outline) = &**glyph {
                     if glyph_run.clips_text() {
-                        self.diagnostics
-                            .observe_outline(outline, &outline.try_outline());
+                        let _ = crate::glyph_cache::glyph_outline_observed(
+                            outline,
+                            &mut self.diagnostics,
+                        );
                     } else {
                         self.diagnostics.observe_invisible_outline(outline);
                     }
@@ -795,8 +797,12 @@ impl<'a> Device<'a> for SceneDevice<'_> {
             }
             match &**glyph {
                 Glyph::Outline(outline) => {
-                    let path = outline.try_outline();
-                    self.diagnostics.observe_outline(outline, &path);
+                    // Repeated glyphs on a page (and across pages of a book)
+                    // share one decoded outline. The cache only stores
+                    // successful decodes, so diagnostics and drawing see the
+                    // same result as an uncached `try_outline`.
+                    let path =
+                        crate::glyph_cache::glyph_outline_observed(outline, &mut self.diagnostics);
                     let Ok(Some(outline)) = path else {
                         continue;
                     };
@@ -826,7 +832,7 @@ impl<'a> Device<'a> for SceneDevice<'_> {
                         // PDF stroke widths live in text/user space, rather than
                         // normalized font units. Apply the glyph placement first,
                         // then let the full CTM transform both path and stroke.
-                        let path = glyph.transform() * outline;
+                        let path = glyph.transform() * &*outline;
                         self.draw_path(&path, props.clone(), draw_mode);
                     }
                 }
@@ -1311,7 +1317,7 @@ fn compile_page_at_inner<'check>(
                 .observe_warning(warning);
         })
     };
-    let cache = hayro::hayro_interpret::InterpreterCache::new();
+    let cache = hayro::hayro_interpret::InterpreterCache::new_for_document(pdf.instance_id());
     let mut context = hayro::hayro_interpret::Context::new(
         transform,
         crop_box.to_kurbo(),

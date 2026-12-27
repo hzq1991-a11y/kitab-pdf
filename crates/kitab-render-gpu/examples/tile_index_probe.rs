@@ -20,14 +20,17 @@ fn median(values: &mut [f64]) -> f64 {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let path = PathBuf::from(args.next().context("usage: tile_index_probe <pdf> <page> <scale>")?);
+    let path = PathBuf::from(
+        args.next()
+            .context("usage: tile_index_probe <pdf> <page> <scale>")?,
+    );
     let page: usize = args.next().context("page?")?.parse()?;
     let scale: f64 = args.next().context("scale?")?.parse()?;
     let rounds: usize = args.next().map_or(Ok(5), |s| s.parse())?;
     let started = Instant::now();
     let pdf = Pdf::new(std::fs::read(&path)?).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let (page_scene, skipped, _) = compile_page_at(&pdf, page, scale as f32)
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let (page_scene, skipped, _) =
+        compile_page_at(&pdf, page, scale as f32).map_err(|error| anyhow::anyhow!("{error:?}"))?;
     let compile_ms = started.elapsed().as_secs_f64() * 1000.0;
     let started = Instant::now();
     let bounds = page_scene.item_bounds();
@@ -80,16 +83,12 @@ fn main() -> Result<()> {
         // Warm blobs/payloads before taking the preparation timings.
         for _ in 0..rounds {
             let start = Instant::now();
-            let old = scene::to_vello_tile_culled_payloads(
-                &page_scene, root, area, &bounds, None,
-            );
+            let old = scene::to_vello_tile_culled_payloads(&page_scene, root, area, &bounds, None);
             if old.is_ok() {
                 legacy_us.push(start.elapsed().as_secs_f64() * 1_000_000.0);
             }
             let start = Instant::now();
-            let new = scene::to_vello_tile_indexed_payloads(
-                &page_scene, root, area, &index, None,
-            );
+            let new = scene::to_vello_tile_indexed_payloads(&page_scene, root, area, &index, None);
             if new.is_ok() {
                 indexed_us.push(start.elapsed().as_secs_f64() * 1_000_000.0);
             }
@@ -162,9 +161,7 @@ fn main() -> Result<()> {
                 );
             }
         }
-        println!(
-            "tile {x:>4},{y:>4} legacy keeps {items:>6} items and {clips:>5} clip pushes"
-        );
+        println!("tile {x:>4},{y:>4} legacy keeps {items:>6} items and {clips:>5} clip pushes");
     }
     println!(
         "prepare legacy median {:.3} ms ({} samples), indexed median {:.3} ms ({} samples); tiles {} compared {compared} exact {exact} max_diff {max_diff} both_reject {same_error} mismatched {mismatched_error}; legacy kept-items sum {old_items}",
@@ -177,6 +174,9 @@ fn main() -> Result<()> {
     // The legacy path itself is not byte-repeatable on this adapter (observed
     // a one-channel, one-level rounding difference), so parity allows that
     // same one-level rounding envelope while requiring identical rejections.
-    anyhow::ensure!(max_diff <= 1 && mismatched_error == 0, "indexed GPU tiles differ from legacy");
+    anyhow::ensure!(
+        max_diff <= 1 && mismatched_error == 0,
+        "indexed GPU tiles differ from legacy"
+    );
     Ok(())
 }

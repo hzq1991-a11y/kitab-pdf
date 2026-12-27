@@ -10,6 +10,7 @@ use crate::object::{Array, ObjectIdentifier};
 use crate::object::{Object, ObjectLike, ObjectRefLike};
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt, Skippable};
+use crate::sync::Arc;
 use crate::trivia::is_white_space_character;
 use crate::util::find_needle;
 use alloc::borrow::Cow;
@@ -189,7 +190,27 @@ impl<'a> Stream<'a> {
             return Err(DecodeFailure::ImageDecode);
         }
 
-        self.decoded()
+        // Font programs and other non-image streams are requested again for every
+        // page compiled from this document. Their decoded bytes do not depend on
+        // the consumer, so reuse them until the document is dropped.
+        let Some(id) = self.dict.obj_id() else {
+            return self.decoded();
+        };
+        let xref = self.dict.ctx().xref();
+        if let Some(data) = xref.cached_decoded_stream(id) {
+            return Ok(Cow::Owned((*data).clone()));
+        }
+        match self.decoded()? {
+            Cow::Borrowed(bytes) => Ok(Cow::Borrowed(bytes)),
+            Cow::Owned(bytes) => {
+                if bytes.is_empty() {
+                    return Ok(Cow::Owned(bytes));
+                }
+                let shared = Arc::new(bytes);
+                xref.cache_decoded_stream(id, Arc::clone(&shared));
+                Ok(Cow::Owned((*shared).clone()))
+            }
+        }
     }
 
     /// Return the decoded data of the stream, and return image metadata

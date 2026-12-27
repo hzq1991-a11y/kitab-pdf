@@ -265,7 +265,13 @@ fn build_chunk(
     payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
 ) -> Result<vello::Scene, Unsupported> {
     let root = Affine::translate((-f64::from(x), -f64::from(y))) * Affine::scale(scale);
-    scene::to_vello_tile_culled_payloads(page, root, chunk_area(scale, (x, y, w, h)), bounds, payloads)
+    scene::to_vello_tile_culled_payloads(
+        page,
+        root,
+        chunk_area(scale, (x, y, w, h)),
+        bounds,
+        payloads,
+    )
 }
 
 /// Build independent rectangles on a reusable pool. Indexed collection preserves
@@ -347,8 +353,18 @@ fn tile_page_area(root: Affine, size: (u32, u32)) -> Rect {
     let inverse = root.inverse();
     let right = f64::from(size.0);
     let bottom = f64::from(size.1);
-    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for (x, y) in [(-2.0, -2.0), (right + 2.0, -2.0), (right + 2.0, bottom + 2.0), (-2.0, bottom + 2.0)] {
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for (x, y) in [
+        (-2.0, -2.0),
+        (right + 2.0, -2.0),
+        (right + 2.0, bottom + 2.0),
+        (-2.0, bottom + 2.0),
+    ] {
         let point = inverse * vello::kurbo::Point::new(x, y);
         bounds[0] = bounds[0].min(point.x);
         bounds[1] = bounds[1].min(point.y);
@@ -413,12 +429,14 @@ impl GpuRenderer {
                     .into_iter()
                     .find(|adapter| {
                         // SAFETY: only read the descriptor while holding the HAL guard.
-                        let Some(hal) = (unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }) else {
+                        let Some(hal) = (unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() })
+                        else {
                             return false;
                         };
                         unsafe { hal.raw_adapter().GetDesc1() }.is_ok_and(|desc| {
                             let id = desc.AdapterLuid;
-                            luid != 0 && (u64::from(id.LowPart) | ((id.HighPart as u64) << 32)) == luid
+                            luid != 0
+                                && (u64::from(id.LowPart) | ((id.HighPart as u64) << 32)) == luid
                         })
                     })
                     .with_context(|| format!("no DX12 adapter matching window LUID {luid:#x}"))?
@@ -476,6 +494,18 @@ impl GpuRenderer {
     /// Which adapter the renderer runs on ("NVIDIA GeForce ... (Dx12)").
     pub fn adapter(&self) -> &wgpu::AdapterInfo {
         &self.info
+    }
+
+    /// Whether this adapter shares memory and raster capacity with the CPU
+    /// rather than being a dedicated GPU. Dense pure-vector pages can be
+    /// cheaper on the native CPU rasterizer here (D116: an Intel integrated
+    /// adapter spent 146–228 ms waiting for chunked Vello work, while direct
+    /// CPU rasterization took 69–120 ms).
+    pub fn is_integrated_or_software(&self) -> bool {
+        matches!(
+            self.info.device_type,
+            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+        )
     }
 
     /// The Direct3D 12 device vello draws on, for callers that upload their own
@@ -750,9 +780,9 @@ impl GpuRenderer {
         let area = tile_page_area(root, size);
         let prepare_started = std::time::Instant::now();
         let vello_scene = match bounds {
-            Some(bounds) => scene::to_vello_tile_culled_payloads(
-                page, root, area, bounds, payloads,
-            )?,
+            Some(bounds) => {
+                scene::to_vello_tile_culled_payloads(page, root, area, bounds, payloads)?
+            }
             None => scene::to_vello_tile(page, root, area)?,
         };
         self.last_render_timings.prepare_ns = prepare_started.elapsed().as_nanos() as u64;
@@ -783,8 +813,7 @@ impl GpuRenderer {
             f64::from(origin.0 + size.0) / scale + pad,
             f64::from(origin.1 + size.1) / scale + pad,
         );
-        let vello_scene =
-            scene::to_vello_tile_indexed_payloads(page, root, area, index, payloads)?;
+        let vello_scene = scene::to_vello_tile_indexed_payloads(page, root, area, index, payloads)?;
         check_current(check)?;
         self.render_scene_into_checked(&vello_scene, size.0.max(1), size.1.max(1), check)
     }
@@ -1130,8 +1159,7 @@ impl GpuRenderer {
                 },
             )
             .context("vello render");
-        self.last_render_timings.encode_submit_ns +=
-            encode_started.elapsed().as_nanos() as u64;
+        self.last_render_timings.encode_submit_ns += encode_started.elapsed().as_nanos() as u64;
         let wait_started = std::time::Instant::now();
         let waited = self
             .device
@@ -1714,8 +1742,14 @@ mod rotation_transform_tests {
         for (degrees, expected) in [
             (0, [(0.0, 0.0), (100.0, 0.0), (100.0, 200.0), (0.0, 200.0)]),
             (90, [(200.0, 0.0), (200.0, 100.0), (0.0, 100.0), (0.0, 0.0)]),
-            (180, [(100.0, 200.0), (0.0, 200.0), (0.0, 0.0), (100.0, 0.0)]),
-            (270, [(0.0, 100.0), (0.0, 0.0), (200.0, 0.0), (200.0, 100.0)]),
+            (
+                180,
+                [(100.0, 200.0), (0.0, 200.0), (0.0, 0.0), (100.0, 0.0)],
+            ),
+            (
+                270,
+                [(0.0, 100.0), (0.0, 0.0), (200.0, 0.0), (200.0, 100.0)],
+            ),
         ] {
             let transform = quarter_turn(width, height, degrees).unwrap();
             for ((x, y), (ex, ey)) in [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)]
@@ -1723,8 +1757,12 @@ mod rotation_transform_tests {
                 .zip(expected)
             {
                 let point = transform * Point::new(x, y);
-                assert!((point.x - ex).abs() < 1e-9 && (point.y - ey).abs() < 1e-9,
-                    "rotation={degrees} ({x},{y}) -> ({},{}) expected ({ex},{ey})", point.x, point.y);
+                assert!(
+                    (point.x - ex).abs() < 1e-9 && (point.y - ey).abs() < 1e-9,
+                    "rotation={degrees} ({x},{y}) -> ({},{}) expected ({ex},{ey})",
+                    point.x,
+                    point.y
+                );
             }
         }
         assert!(quarter_turn(width, height, 45).is_err());
@@ -1744,7 +1782,10 @@ mod rotation_transform_tests {
             (270, (303, 151)),
             (450, (303, 151)),
         ] {
-            assert_eq!(rotated_device_size(&page, 1.495, degrees).unwrap(), expected);
+            assert_eq!(
+                rotated_device_size(&page, 1.495, degrees).unwrap(),
+                expected
+            );
         }
     }
 
@@ -1767,9 +1808,15 @@ mod rotation_transform_tests {
                 (width / 2.0, height / 2.0),
             ] {
                 let page = root.inverse() * Point::new(x, y);
-                assert!(page.x >= area.x0 - 1e-9 && page.x <= area.x1 + 1e-9
-                    && page.y >= area.y0 - 1e-9 && page.y <= area.y1 + 1e-9,
-                    "rotation={degrees} point=({x},{y}) page=({},{}) area={area:?}", page.x, page.y);
+                assert!(
+                    page.x >= area.x0 - 1e-9
+                        && page.x <= area.x1 + 1e-9
+                        && page.y >= area.y0 - 1e-9
+                        && page.y <= area.y1 + 1e-9,
+                    "rotation={degrees} point=({x},{y}) page=({},{}) area={area:?}",
+                    page.x,
+                    page.y
+                );
             }
         }
     }

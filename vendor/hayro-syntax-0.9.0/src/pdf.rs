@@ -17,7 +17,12 @@ pub struct Pdf {
     header_version: PdfVersion,
     pages: CachedPages,
     data: PdfData,
+    instance_id: u64,
 }
+
+/// Distinguishes live and closed documents so cross-page caches keyed by
+/// document-local object identifiers cannot mix two PDFs.
+static NEXT_INSTANCE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// An error that occurred while loading a PDF file.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -65,7 +70,16 @@ impl Pdf {
             header_version: version,
             pages,
             data,
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         })
+    }
+
+    /// Return a process-unique identifier for this open document.
+    ///
+    /// The identifier is never reused after the document is dropped, so caches
+    /// that outlive a single compile can safely include it in their keys.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// Return the number of objects present in the PDF file.

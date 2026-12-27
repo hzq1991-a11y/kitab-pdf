@@ -77,9 +77,23 @@ fn main() {
                 let pixels = support::read_shared(image.handle, image.width, image.height);
                 let hash = hash(&pixels);
                 if let Some(dir) = std::env::var_os("KITAB_GPU_PIXEL_REFERENCES") {
-                    let tile = req.tile.map_or_else(|| "whole".to_string(), |t| format!("{}-{}-{}-{}", t.x,t.y,t.w,t.h));
-                    let key = format!("{}-{:08x}-{tile}-{}.png", req.page,req.scale.to_bits(),image.mask.is_some());
-                    pixel_diff = support::compare_pixels(&PathBuf::from(dir).join(key), &pixels, image.width,image.height,image.mask.is_some());
+                    let tile = req.tile.map_or_else(
+                        || "whole".to_string(),
+                        |t| format!("{}-{}-{}-{}", t.x, t.y, t.w, t.h),
+                    );
+                    let key = format!(
+                        "{}-{:08x}-{tile}-{}.png",
+                        req.page,
+                        req.scale.to_bits(),
+                        image.mask.is_some()
+                    );
+                    pixel_diff = support::compare_pixels(
+                        &PathBuf::from(dir).join(key),
+                        &pixels,
+                        image.width,
+                        image.height,
+                        image.mask.is_some(),
+                    );
                 }
                 if req.page == page && req.tile.is_none() && req.scale == scale {
                     if let Some(reference) = &whole_reference {
@@ -89,20 +103,24 @@ fn main() {
                         let mut over_one = 0usize;
                         let mut sum = 0u64;
                         let mut alpha_changed = 0usize;
-                        for (index, (a,b)) in reference.iter().zip(&pixels).enumerate() {
+                        for (index, (a, b)) in reference.iter().zip(&pixels).enumerate() {
                             let d = a.abs_diff(*b);
                             max = max.max(d);
                             changed += usize::from(d != 0);
                             over_one += usize::from(d > 1);
                             sum += u64::from(d);
-                            if !image.mask.is_some() && index % 4 == 3 { alpha_changed += usize::from(d != 0); }
+                            if !image.mask.is_some() && index % 4 == 3 {
+                                alpha_changed += usize::from(d != 0);
+                            }
                         }
                         whole_diffs.push(serde_json::json!({"label":label,"max":max,"changed_channels":changed,"over_one":over_one,"sum":sum,"alpha_changed":alpha_changed,"bytes":pixels.len()}));
                         if changed != 0 && std::env::var_os("KITAB_GPU_DUMP_DIFF").is_some() {
                             std::fs::write(format!("{out}.reference.raw"), reference).unwrap();
                             std::fs::write(format!("{out}.changed.raw"), &pixels).unwrap();
                         }
-                    } else { whole_reference = Some(pixels.clone()); }
+                    } else {
+                        whole_reference = Some(pixels.clone());
+                    }
                 }
                 let ink = if image.mask.is_some() {
                     pixels.iter().filter(|c| **c > 15).count()
@@ -175,7 +193,13 @@ fn main() {
             scale
         };
         engine.set_gpu_cache_enabled(true);
-        rows.push(sample("reader-picture", RenderRequest { scale: picture_scale, ..whole }));
+        rows.push(sample(
+            "reader-picture",
+            RenderRequest {
+                scale: picture_scale,
+                ..whole
+            },
+        ));
         let churn = args.get(11).is_some_and(|x| x == "churn");
         if churn && info.page_count > 1 {
             // Uncached tiles of other PDF pages occupy the atlas without
@@ -184,17 +208,20 @@ fn main() {
             for index in 1..=4u32 {
                 let other = (page + index) % info.page_count;
                 let other_size = info.page_sizes[other as usize];
-                rows.push(sample("reader-intervening", RenderRequest {
-                    page: other,
-                    scale: 1.0,
-                    tile: Some(TilePx {
-                        x: (other_size.w * 0.25) as u32,
-                        y: (other_size.h * 0.3) as u32,
-                        w: 512,
-                        h: 512,
-                    }),
-                    ..whole
-                }));
+                rows.push(sample(
+                    "reader-intervening",
+                    RenderRequest {
+                        page: other,
+                        scale: 1.0,
+                        tile: Some(TilePx {
+                            x: (other_size.w * 0.25) as u32,
+                            y: (other_size.h * 0.3) as u32,
+                            w: 512,
+                            h: 512,
+                        }),
+                        ..whole
+                    },
+                ));
             }
         }
         if deep {
@@ -216,7 +243,11 @@ fn main() {
                         }),
                         ..whole
                     };
-                    let label = if ty < visible_rows { "reader-visible" } else { "reader-scroll" };
+                    let label = if ty < visible_rows {
+                        "reader-visible"
+                    } else {
+                        "reader-scroll"
+                    };
                     rows.push(sample(label, req));
                     last = req;
                 }
@@ -244,24 +275,40 @@ fn main() {
         engine.set_gpu_cache_enabled(true);
         rows.push(sample("zoom-warm", whole));
         for &zoom_scale in &scales {
-            rows.push(sample("zoom", RenderRequest { scale: zoom_scale, ..whole }));
+            rows.push(sample(
+                "zoom",
+                RenderRequest {
+                    scale: zoom_scale,
+                    ..whole
+                },
+            ));
         }
         for &zoom_scale in &scales {
-            rows.push(sample("zoom-hit", RenderRequest { scale: zoom_scale, ..whole }));
+            rows.push(sample(
+                "zoom-hit",
+                RenderRequest {
+                    scale: zoom_scale,
+                    ..whole
+                },
+            ));
         }
         engine.set_gpu_cache_enabled(false);
         engine.set_gpu_cache_enabled(true);
         let first = rows.len();
         for &zoom_scale in &scales {
-            rows.push(sample("zoom-redraw", RenderRequest { scale: zoom_scale, ..whole }));
+            rows.push(sample(
+                "zoom-redraw",
+                RenderRequest {
+                    scale: zoom_scale,
+                    ..whole
+                },
+            ));
         }
         let pass = &rows[first..];
-        let total = |field: &str| -> f64 {
-            pass.iter().filter_map(|row| row.get(field)?.as_f64()).sum()
-        };
-        let count = |field: &str| -> u64 {
-            pass.iter().filter_map(|row| row.get(field)?.as_u64()).sum()
-        };
+        let total =
+            |field: &str| -> f64 { pass.iter().filter_map(|row| row.get(field)?.as_f64()).sum() };
+        let count =
+            |field: &str| -> u64 { pass.iter().filter_map(|row| row.get(field)?.as_u64()).sum() };
         let wall = total("wall_ms");
         let copy = total("full_ms") + total("crop_ms");
         let full_count = count("full_count");

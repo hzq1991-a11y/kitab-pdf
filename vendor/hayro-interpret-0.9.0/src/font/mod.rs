@@ -17,6 +17,7 @@ mod type3;
 pub use hayro_font::{
     FallbackFontQuery, FontData, FontQuery, FontStretch, GlyphId, GlyphIdentifier, HintingCache,
     OutlineError, OutlineFontData, OutlineGlyph, StandardFont,
+    ParsedFontCacheStats, clear_parsed_font_cache, parsed_font_cache_stats, release_document_fonts,
 };
 pub(crate) use hayro_font::{Font, FontCache, FontGlyph, UNITS_PER_EM};
 

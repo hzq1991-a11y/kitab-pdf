@@ -77,27 +77,50 @@ pub fn read_shared(handle: u64, width: u32, height: u32) -> Vec<u8> {
     }
 }
 
-pub fn compare_pixels(path: &std::path::Path, pixels: &[u8], width: u32, height: u32, mask: bool) -> serde_json::Value {
+pub fn compare_pixels(
+    path: &std::path::Path,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    mask: bool,
+) -> serde_json::Value {
     if !path.is_file() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        image::save_buffer(path, pixels, width, height, if mask { image::ColorType::L8 } else { image::ColorType::Rgba8 }).unwrap();
+        image::save_buffer(
+            path,
+            pixels,
+            width,
+            height,
+            if mask {
+                image::ColorType::L8
+            } else {
+                image::ColorType::Rgba8
+            },
+        )
+        .unwrap();
     }
     let reference = image::open(path).unwrap();
-    assert_eq!((reference.width(),reference.height()), (width,height));
-    let reference = if mask { reference.into_luma8().into_raw() } else { reference.into_rgba8().into_raw() };
+    assert_eq!((reference.width(), reference.height()), (width, height));
+    let reference = if mask {
+        reference.into_luma8().into_raw()
+    } else {
+        reference.into_rgba8().into_raw()
+    };
     assert_eq!(reference.len(), pixels.len());
     let mut max = 0u8;
     let mut changed = 0usize;
     let mut over_one = 0usize;
     let mut alpha_changed = 0usize;
     let mut sum = 0u64;
-    for (index,(a,b)) in reference.iter().zip(pixels).enumerate() {
-        let d=a.abs_diff(*b);
-        max=max.max(d);
-        changed+=usize::from(d!=0);
-        over_one+=usize::from(d>1);
-        sum+=u64::from(d);
-        if !mask && index%4==3 { alpha_changed+=usize::from(d!=0); }
+    for (index, (a, b)) in reference.iter().zip(pixels).enumerate() {
+        let d = a.abs_diff(*b);
+        max = max.max(d);
+        changed += usize::from(d != 0);
+        over_one += usize::from(d > 1);
+        sum += u64::from(d);
+        if !mask && index % 4 == 3 {
+            alpha_changed += usize::from(d != 0);
+        }
     }
     serde_json::json!({"max":max,"changed_channels":changed,"over_one":over_one,"sum":sum,"bytes":pixels.len(),"alpha_changed":alpha_changed})
 }

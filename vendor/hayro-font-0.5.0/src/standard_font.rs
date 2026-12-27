@@ -189,6 +189,16 @@ pub(crate) struct StandardKind {
 }
 
 impl StandardKind {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + self.program.data().as_ref().as_ref().len()
+            + self.widths.capacity() * size_of::<Width>()
+            + self.encodings.len() * (size_of::<u8>() + size_of::<String>() + 16)
+            + self.encodings.values().map(String::len).sum::<usize>()
+            + 256 * size_of::<GlyphId>()
+    }
+
     pub(crate) fn new(dict: &Dict<'_>, loader: &ProgramLoader<'_>) -> Option<Self> {
         let descriptor = dict.get::<Dict<'_>>(FONT_DESC).unwrap_or_default();
         let (font, exact) = select_standard_font(dict, &descriptor)?;

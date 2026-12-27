@@ -16,10 +16,9 @@ use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Array, Object};
 use kurbo::Vec2;
 use rustc_hash::FxHashMap;
-use std::cell::RefCell;
 use std::fmt;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 pub(crate) struct Type0Font {
@@ -92,11 +91,10 @@ impl Type0Font {
             CharacterFallback {
                 resolver: loader.programs.font_resolver.clone(),
                 query,
-                glyphs: RefCell::new(FxHashMap::default()),
-                programs: RefCell::new(FxHashMap::default()),
+                glyphs: Mutex::new(FxHashMap::default()),
+                programs: Mutex::new(FxHashMap::default()),
             }
         });
-
         let default_width = descendant_font.get::<f32>(DW).unwrap_or(1000.0);
         let dw2 = descendant_font
             .get::<[f32; 2]>(DW2)
@@ -129,7 +127,6 @@ impl Type0Font {
                 to_unicode_is_cid_indexed = true;
             }
         }
-
         let postscript_name = dict
             .get::<Name<'_>>(BASE_FONT)
             .map(|n| strip_subset_prefix(n.as_str()).to_string());
@@ -159,6 +156,26 @@ impl Type0Font {
 
     pub(crate) fn map_code(&self, code: u32) -> GlyphId {
         self.map_code_inner(code, None)
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut bytes = size_of::<Self>()
+            + self.program.data().as_ref().as_ref().len()
+            + self.encoding.estimated_heap_bytes()
+            + self
+                .to_unicode
+                .as_ref()
+                .map_or(0, |cmap| cmap.estimated_heap_bytes())
+            + self.widths.len() * (size_of::<u32>() + size_of::<f32>() + 16)
+            + self.widths2.len() * (size_of::<u32>() + size_of::<[f32; 3]>() + 16)
+            + self.postscript_name.as_ref().map_or(0, String::len)
+            + self.character_fallback.as_ref().map_or(0, |_| 512);
+        if let CidToGIdMap::Mapped { forward, inverse } = &self.cid_to_gid_map {
+            bytes += forward.capacity() * size_of::<u16>()
+                + inverse.len() * (size_of::<GlyphId>() + size_of::<u16>() + 16);
+        }
+        bytes
     }
 
     pub(crate) fn map_code_with_len(&self, code: u32, byte_len: usize) -> GlyphId {
@@ -258,22 +275,34 @@ impl Type0Font {
         let (character, selector) =
             single_character(self.char_code_to_unicode_with_len(code, byte_len)?)?;
         let key = (character, selector);
-        if let Some(cached) = source.glyphs.borrow().get(&key) {
-            return cached.clone();
+        let cached = source
+            .glyphs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(cached) = cached {
+            return cached;
         }
         let result = (|| {
             let mut query = source.query.clone();
             query.required_unicode = Some(character);
             let (data, index) = (source.resolver)(&FontQuery::Fallback(query))?;
             let program_key = (Arc::as_ptr(&data) as *const () as usize, index);
-            let cached = source.programs.borrow().get(&program_key).cloned();
+            let cached = source
+                .programs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&program_key)
+                .cloned();
             let program = match cached {
                 Some(program) => program,
                 None => {
                     let program = FontProgram::new(data, index)?;
                     source
                         .programs
-                        .borrow_mut()
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
                         .insert(program_key, program.clone());
                     program
                 }
@@ -281,7 +310,11 @@ impl Type0Font {
             let glyph = map_character(&program, character, selector)?;
             (glyph != GlyphId::NOTDEF).then_some((program, glyph))
         })();
-        source.glyphs.borrow_mut().insert(key, result.clone());
+        source
+            .glyphs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key, result.clone());
         result
     }
 
@@ -538,8 +571,8 @@ fn map_character(
 struct CharacterFallback {
     resolver: FontResolverFn,
     query: FallbackFontQuery,
-    glyphs: RefCell<FxHashMap<(char, Option<char>), Option<(FontProgram, GlyphId)>>>,
-    programs: RefCell<FxHashMap<(usize, u32), FontProgram>>,
+    glyphs: Mutex<FxHashMap<(char, Option<char>), Option<(FontProgram, GlyphId)>>>,
+    programs: Mutex<FxHashMap<(usize, u32), FontProgram>>,
 }
 
 impl fmt::Debug for CharacterFallback {

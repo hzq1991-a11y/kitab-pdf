@@ -69,7 +69,7 @@ fn page(mask: MaskScene, nested: bool, blend: BlendMode) -> PageScene {
     // Overlapping glyphs belong to one source and must not receive the mask twice.
     for x in [10.0, 30.0] {
         items.push(Item::Glyph {
-            outline: Rect::new(0.0, 0.0, 48.0, 54.0).to_path(0.1),
+            outline: std::sync::Arc::new(Rect::new(0.0, 0.0, 48.0, 54.0).to_path(0.1)),
             transform: Affine::translate((x, 13.0)),
             paint: Paint::Solid(Color::from_rgba8(180, 60, 20, 255)),
         });
