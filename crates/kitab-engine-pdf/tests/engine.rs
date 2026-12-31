@@ -561,6 +561,69 @@ fn reports_which_pages_need_the_fallback() {
 }
 
 #[test]
+fn annotation_without_an_appearance_stays_on_the_pdf_engine() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../示例 3.pdf");
+    if !path.is_file() {
+        return;
+    }
+    let marker = MarkerEngine::default();
+    let engine = kitab_engine_pdf::RoutingEngine::new(PdfSceneEngine::new(), marker.clone());
+    let (handle, _info) = engine.open(&path, None).unwrap();
+    assert!(
+        marker.rendered.lock().unwrap().is_empty(),
+        "a CAD Square annotation without /AP must not force MuPDF rendering"
+    );
+    let bitmap = render_page(&engine, handle);
+    assert_ne!(
+        (bitmap.width, bitmap.height),
+        (4, 4),
+        "the PDF engine should have drawn this page"
+    );
+    assert!(
+        marker.rendered.lock().unwrap().is_empty(),
+        "rendering the page should stay on the PDF engine"
+    );
+    engine.close(handle);
+}
+
+#[test]
+fn released_pdf_fallback_does_not_lock_the_source_file() {
+    let Some(src) = fixture_named("03-forms.pdf") else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("kitab-d120-release-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("forms.pdf");
+    let away = dir.join("forms.away");
+    std::fs::copy(&src, &path).unwrap();
+    let engine =
+        kitab_engine_pdf::RoutingEngine::new(PdfSceneEngine::new(), MupdfEngine::new(1));
+    let (handle, _info) = engine
+        .open_styled_released(&path, None, kitab_core::BookStyle::default(), true)
+        .unwrap();
+    // Widget appearances make this page use the lazily opened MuPDF fallback.
+    let _bitmap = engine
+        .render(
+            handle,
+            RenderRequest {
+                page: 0,
+                scale: 1.0,
+                rotation: 0,
+                tile: None,
+                generation: 0,
+            },
+        )
+        .unwrap()
+        .expect("the widget page renders through the fallback");
+    assert!(
+        std::fs::rename(&path, &away).is_ok(),
+        "an open released PDF must not keep its source locked after fallback rendering"
+    );
+    engine.close(handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn zoom_renders_reuse_the_compiled_scene() {
     let Some(path) = fixture_named("01-text-outline.pdf") else {
         return;

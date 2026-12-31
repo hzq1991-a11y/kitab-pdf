@@ -289,6 +289,10 @@ pub enum Error {
     #[cfg(feature = "wgpu")]
     #[error("Failed to async map a buffer")]
     BufferAsyncError(#[from] wgpu::BufferAsyncError),
+    /// A bump-allocated buffer overflowed during coarse rasterization.
+    #[cfg(feature = "wgpu")]
+    #[error("Vello bumped buffer overflow (failed stages {0:#x})")]
+    BufferOverflow(u32),
     /// Failed to download an internal buffer for debug visualization.
     #[cfg(feature = "wgpu")]
     #[cfg(feature = "debug_layers")]
@@ -526,6 +530,38 @@ impl Renderer {
         Ok(())
     }
 
+    /// Like [`Self::render_to_texture`], but reports bump-buffer overflow
+    /// instead of silently drawing from truncated buffers.
+    ///
+    /// This waits for the coarse stage's bump counters before recording the
+    /// fine stage, so it is meant for whole-page renders where a retry can
+    /// split the scene into smaller pieces; tiles and chunks should keep
+    /// using [`Self::render_to_texture`].
+    pub fn render_to_texture_checked(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        scene: &Scene,
+        texture: &TextureView,
+        params: &RenderParams,
+    ) -> Result<()> {
+        let result = util::block_on_wgpu(
+            device,
+            self.render_to_texture_async_internal(device, queue, scene, texture, params, true),
+        )?;
+        let Some(bump) = result.bump else {
+            return Err(Error::BufferOverflow(0));
+        };
+        if bump.failed != 0 {
+            return Err(Error::BufferOverflow(bump.failed));
+        }
+        let missing = self.resolver.missing_images();
+        if missing != 0 {
+            return Err(Error::ImageAtlasFull(missing));
+        }
+        Ok(())
+    }
+
     /// Overwrite `image` with `texture`.
     ///
     /// Most users should prefer [`register_texture`](Self::register_texture), which
@@ -670,7 +706,14 @@ impl Renderer {
         }
 
         let result = self
-            .render_to_texture_async_internal(device, queue, scene, texture, params)
+            .render_to_texture_async_internal(
+                device,
+                queue,
+                scene,
+                texture,
+                params,
+                cfg!(feature = "debug_layers"),
+            )
             .await?;
 
         #[cfg(feature = "debug_layers")]
@@ -737,13 +780,10 @@ impl Renderer {
         scene: &Scene,
         texture: &TextureView,
         params: &RenderParams,
+        robust: bool,
     ) -> Result<RenderResult> {
         let mut render = Render::new();
         let encoding = scene.encoding();
-        // TODO: turn this on; the download feature interacts with CPU dispatch.
-        // Currently this is always enabled when the `debug_layers` setting is enabled as the bump
-        // counts are used for debug visualiation.
-        let robust = cfg!(feature = "debug_layers");
         let recording = render.render_encoding_coarse(
             encoding,
             &mut self.resolver,

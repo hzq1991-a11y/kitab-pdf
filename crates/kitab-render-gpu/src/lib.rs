@@ -245,6 +245,15 @@ pub struct GpuRenderer {
     device: wgpu::Device,
 }
 
+fn is_buffer_overflow(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<vello::Error>(),
+            Some(vello::Error::BufferOverflow(_))
+        )
+    })
+}
+
 /// A leaf's rectangle in page units, padded so a shape just outside the leaf
 /// still contributes its antialiasing to the edge pixels.
 fn chunk_area(scale: f64, (x, y, w, h): (u32, u32, u32, u32)) -> Rect {
@@ -600,6 +609,7 @@ impl GpuRenderer {
                     width,
                     height,
                     bounds.expect("checked"),
+                    false,
                     check,
                     payloads,
                 );
@@ -607,7 +617,17 @@ impl GpuRenderer {
                 result
             }
             Err(error) => Err(error.into()),
-            Ok(vello_scene) => self.render_scene_into_checked(&vello_scene, width, height, check),
+            Ok(vello_scene) => self.render_whole_scene_into_checked(
+                &vello_scene,
+                page,
+                scale,
+                rotation,
+                width,
+                height,
+                bounds,
+                check,
+                payloads,
+            ),
         }
     }
 
@@ -621,6 +641,7 @@ impl GpuRenderer {
         width: u32,
         height: u32,
         bounds: &[Option<Rect>],
+        guard_overflow: bool,
         check: &RenderCheck<'_>,
         payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
     ) -> Result<PageImage> {
@@ -644,6 +665,7 @@ impl GpuRenderer {
                 &mut batch,
                 check,
                 payloads,
+                guard_overflow,
             )?;
             check_current(check)?;
             self.flush_chunk_batch(&target.texture, &mut scratch, &mut batch)?;
@@ -895,7 +917,14 @@ impl GpuRenderer {
             _ => interop::create_shared_texture(&self.device, width, height)?,
         };
         let rendered = (|| {
-            self.draw_into(&vello_scene, width, height, &scratch)?;
+            if let Err(error) = self.draw_into_checked(&vello_scene, width, height, &scratch) {
+                if !is_buffer_overflow(&error) {
+                    return Err(error);
+                }
+                self.draw_page_chunks_into(
+                    page, scale, width, height, &scratch, check, payloads,
+                )?;
+            }
             check_current(check)?;
             let mask = interop::create_shared_texture_with(
                 &self.device,
@@ -1095,6 +1124,104 @@ impl GpuRenderer {
         Ok(())
     }
 
+    /// Draw a whole-page scene, splitting it into chunks when Vello reports
+    /// that its bump-allocated instruction buffer overflowed. Whole-page
+    /// scenes are the only ones large enough to hit the fixed ptcl buffer;
+    /// tiles and ordinary chunks keep the cheaper unchecked path.
+    #[allow(clippy::too_many_arguments)]
+    fn render_whole_scene_into_checked(
+        &mut self,
+        vello_scene: &vello::Scene,
+        page: &PageScene,
+        scale: f64,
+        rotation: u16,
+        width: u32,
+        height: u32,
+        bounds: Option<&[Option<Rect>]>,
+        check: &RenderCheck<'_>,
+        payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
+    ) -> Result<PageImage> {
+        check_current(check)?;
+        let shared = match self.draw_scene_checked(vello_scene, width, height) {
+            Ok(shared) => shared,
+            Err(error) if is_buffer_overflow(&error) && rotation % 360 == 0 => {
+                let owned;
+                let rects = match bounds {
+                    Some(bounds) => bounds,
+                    None => {
+                        owned = page.item_bounds();
+                        &owned
+                    }
+                };
+                return self.render_page_chunked(
+                    page, scale, width, height, rects, true, check, payloads,
+                );
+            }
+            Err(error) => return Err(error),
+        };
+        #[cfg(test)]
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint(RenderStage::PageComplete);
+        }
+        check_current(check)?;
+        let handle = shared.handle;
+        self.register_page(handle, shared, width, height, 4);
+        Ok(PageImage {
+            handle,
+            width,
+            height,
+            mask: None,
+        })
+    }
+
+    /// Draw all chunks of a page into an existing RGBA target. Used when a
+    /// masked whole-page scene overflowed, before the coverage pass reads it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_page_chunks_into(
+        &mut self,
+        page: &PageScene,
+        scale: f64,
+        width: u32,
+        height: u32,
+        target: &interop::SharedTexture,
+        check: &RenderCheck<'_>,
+        payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
+    ) -> Result<()> {
+        let bounds = page.item_bounds();
+        let mut scratch = chunk::ChunkTextures::default();
+        let mut batch = Vec::with_capacity(Self::CHUNK_BATCH);
+        let prepared = (|| {
+            let leaves = self.collect_chunks(
+                page,
+                scale,
+                width,
+                height,
+                &bounds,
+                &target.texture,
+                &mut scratch,
+                &mut batch,
+                check,
+                payloads,
+                true,
+            )?;
+            check_current(check)?;
+            self.flush_chunk_batch(&target.texture, &mut scratch, &mut batch)?;
+            Ok::<_, anyhow::Error>(leaves)
+        })();
+        let waited = self
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .context("waiting for the chunked mask page");
+        self.last_chunk_stats = scratch.stats;
+        prepared?;
+        waited?;
+        check_current(check)?;
+        Ok(())
+    }
+
     /// Draw an already-built scene, publishing only a complete, current texture.
     fn render_scene_into_checked(
         &mut self,
@@ -1129,6 +1256,18 @@ impl GpuRenderer {
     ) -> Result<interop::SharedTexture> {
         let shared = interop::create_shared_texture(&self.device, width, height)?;
         self.draw_into(vello_scene, width, height, &shared)?;
+        Ok(shared)
+    }
+
+    /// [`Self::draw_scene`] with overflow detection for a whole-page scene.
+    fn draw_scene_checked(
+        &mut self,
+        vello_scene: &vello::Scene,
+        width: u32,
+        height: u32,
+    ) -> Result<interop::SharedTexture> {
+        let shared = interop::create_shared_texture(&self.device, width, height)?;
+        self.draw_into_checked(vello_scene, width, height, &shared)?;
         Ok(shared)
     }
 
@@ -1174,6 +1313,50 @@ impl GpuRenderer {
         Ok(())
     }
 
+    /// [`Self::draw_into`] wrapping Vello's checked render: a silent ptcl (or
+    /// other bump buffer) overflow becomes an error the caller can retry in
+    /// chunks or hand to the CPU renderer, never an all-black page.
+    fn draw_into_checked(
+        &mut self,
+        vello_scene: &vello::Scene,
+        width: u32,
+        height: u32,
+        shared: &interop::SharedTexture,
+    ) -> Result<()> {
+        let view = shared
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let started = std::time::Instant::now();
+        let rendered = self
+            .renderer
+            .render_to_texture_checked(
+                &self.device,
+                &self.queue,
+                vello_scene,
+                &view,
+                &vello::RenderParams {
+                    base_color: Color::WHITE,
+                    width,
+                    height,
+                    antialiasing_method: vello::AaConfig::Area,
+                },
+            )
+            .context("vello checked render");
+        self.last_render_timings.encode_submit_ns += started.elapsed().as_nanos() as u64;
+        let wait_started = std::time::Instant::now();
+        let waited = self
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .context("waiting for the rendered checked page");
+        self.last_render_timings.wait_ns += wait_started.elapsed().as_nanos() as u64;
+        rendered?;
+        waited?;
+        Ok(())
+    }
+
     /// Leaf rectangles keep their scratch alive until the batch's copies have
     /// been submitted; a fourth draw would need a new allocation anyway.
     const CHUNK_BATCH: usize = 3;
@@ -1194,6 +1377,7 @@ impl GpuRenderer {
         batch: &mut Vec<ChunkBatchItem>,
         check: &RenderCheck<'_>,
         payloads: Option<&(dyn scene::ImagePayloads + Sync)>,
+        guard_overflow: bool,
     ) -> Result<usize> {
         let mut leaves = 0usize;
         let mut frontier = vec![(0u32, 0u32, width, height)];
@@ -1227,8 +1411,27 @@ impl GpuRenderer {
             )?) {
                 match product {
                     Ok(scene) => {
-                        self.render_chunk(&scene, rect, target, scratch, batch, check)?;
-                        leaves += 1;
+                        match self.render_chunk(
+                            &scene,
+                            rect,
+                            target,
+                            scratch,
+                            batch,
+                            check,
+                            guard_overflow,
+                        ) {
+                            Ok(()) => leaves += 1,
+                            Err(error)
+                                if guard_overflow
+                                    && is_buffer_overflow(&error)
+                                    && rect.2 > 32
+                                    && rect.3 > 32 =>
+                            {
+                                check_current(check)?;
+                                frontier.push(rect);
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                     Err(Unsupported::TooComplex) => frontier.push(rect),
                     Err(error) => return Err(error.into()),
@@ -1245,8 +1448,27 @@ impl GpuRenderer {
             )?) {
                 match product {
                     Ok(scene) => {
-                        self.render_chunk(&scene, rect, target, scratch, batch, check)?;
-                        leaves += 1;
+                        match self.render_chunk(
+                            &scene,
+                            rect,
+                            target,
+                            scratch,
+                            batch,
+                            check,
+                            guard_overflow,
+                        ) {
+                            Ok(()) => leaves += 1,
+                            Err(error)
+                                if guard_overflow
+                                    && is_buffer_overflow(&error)
+                                    && rect.2 > 32
+                                    && rect.3 > 32 =>
+                            {
+                                check_current(check)?;
+                                frontier.push(rect);
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -1266,7 +1488,15 @@ impl GpuRenderer {
                 payloads,
             )?) {
                 let scene = product?;
-                self.render_chunk(&scene, rect, target, scratch, batch, check)?;
+                self.render_chunk(
+                    &scene,
+                    rect,
+                    target,
+                    scratch,
+                    batch,
+                    check,
+                    guard_overflow,
+                )?;
                 leaves += 1;
             }
         }
@@ -1282,29 +1512,40 @@ impl GpuRenderer {
         scratch: &mut chunk::ChunkTextures,
         batch: &mut Vec<ChunkBatchItem>,
         check: &RenderCheck<'_>,
+        guard_overflow: bool,
     ) -> Result<()> {
         check_current(check)?;
         let started = std::time::Instant::now();
         let lease = scratch.acquire(&self.device, w, h);
-        let rendered = self
-            .renderer
-            .render_to_texture(
+        let params = vello::RenderParams {
+            base_color: Color::WHITE,
+            // The scratch is rounded up to share a texture with its
+            // neighbours; only the leaf's rectangle is copied out.
+            width: lease.render_width,
+            height: lease.render_height,
+            antialiasing_method: vello::AaConfig::Area,
+        };
+        let rendered = if guard_overflow {
+            self.renderer.render_to_texture_checked(
                 &self.device,
                 &self.queue,
                 scene,
                 &lease.view,
-                &vello::RenderParams {
-                    base_color: Color::WHITE,
-                    // The scratch is rounded up to share a texture with its
-                    // neighbours; only the leaf's rectangle is copied out.
-                    width: lease.render_width,
-                    height: lease.render_height,
-                    antialiasing_method: vello::AaConfig::Area,
-                },
+                &params,
             )
-            .context("vello chunk render");
+        } else {
+            self.renderer.render_to_texture(
+                &self.device,
+                &self.queue,
+                scene,
+                &lease.view,
+                &params,
+            )
+        }
+        .context("vello chunk render");
         scratch.stats.render_us += started.elapsed().as_micros() as u64;
         scratch.stats.chunks += 1;
+        rendered?;
         batch.push(ChunkBatchItem {
             scratch: lease,
             x,
@@ -1312,7 +1553,6 @@ impl GpuRenderer {
             width: w,
             height: h,
         });
-        rendered?;
         #[cfg(test)]
         if let Some(checkpoint) = &self.checkpoint {
             checkpoint(RenderStage::ChunkSubmitted);

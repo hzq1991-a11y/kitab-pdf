@@ -1812,9 +1812,13 @@ fn render_tile_bitmap_when(
 
 /// Whether a page carries annotations whose appearance hayro does not draw.
 ///
-/// Link annotations do not count: they have no appearance, so the page renders the same
-/// without them and does not need the fallback engine. Widgets, highlights, stamps and
-/// everything else do, because their appearance streams are not part of the page content.
+/// Only annotations with an appearance dictionary matter: their appearance streams are
+/// not part of the page content and MuPDF has to composite them. An annotation without
+/// `/AP` (links, CAD-exported `Square` placeholders carrying hidden SHX text, ...) has
+/// nothing for MuPDF to draw; sending the page there would instead make it synthesize a
+/// default border around the annotation rectangle, which is not part of the page. Widget
+/// annotations keep going through the fallback even when `/AP` is missing because forms
+/// need their generated field appearance.
 fn has_annotation_appearance(raw: &kitab_pdf_scene::hayro_syntax::object::Dict<'_>) -> bool {
     use kitab_pdf_scene::hayro_syntax::object::{Array, Dict, Name};
 
@@ -1822,9 +1826,10 @@ fn has_annotation_appearance(raw: &kitab_pdf_scene::hayro_syntax::object::Dict<'
         return false;
     };
     annots.iter::<Dict<'_>>().any(|annot| {
-        annot
+        let subtype = annot
             .get::<Name<'_>>(b"Subtype")
-            .is_none_or(|name| name.as_str() != "Link")
+            .map(|name| name.as_str().to_owned());
+        subtype.as_deref() == Some("Widget") || annot.get::<Dict<'_>>(b"AP").is_some()
     })
 }
 
@@ -2513,7 +2518,10 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
             // for form pages while the rest of the document stays on hayro/GPU.
             let result = self.open(path, password)?;
             if release_file && let Ok(mut docs) = self.released_docs.lock() {
-                docs.insert(result.0);
+                // Fallback lookup receives the PDF engine's stripped handle,
+                // not the router's PDF-flagged public handle. Remember the
+                // same key here or every lazy fallback reopens the live file.
+                docs.insert(Self::strip_pdf_bit(result.0));
             }
             return Ok(result);
         }
@@ -2638,6 +2646,7 @@ impl<F: DocEngine> DocEngine for RoutingEngine<F> {
             self.close_fallback_doc(pdf_handle);
             if let Ok(mut docs) = self.released_docs.lock() {
                 docs.remove(&doc);
+                docs.remove(&pdf_handle);
             }
         } else {
             self.fallback.close(doc);
